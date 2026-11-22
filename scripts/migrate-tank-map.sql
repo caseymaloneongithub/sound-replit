@@ -84,3 +84,59 @@ UPDATE vessels SET shape = CASE WHEN kind = 'brite' THEN 'conical' WHEN capacity
 -- once each, while a vessel still carries an old figure.
 UPDATE vessels SET capacity_gal = 500 WHERE id = 'fv1' AND shape = 'tote' AND capacity_gal IN (310, 330);
 UPDATE vessels SET capacity_gal = 260 WHERE kind = 'fermenter' AND shape = 'pot' AND capacity_gal = 217;
+
+-- The Brewing and Production tabs (owner, 2026-11-22).
+-- How much starter a tank holds, when a batch left a known amount behind.
+ALTER TABLE vessels ADD COLUMN IF NOT EXISTS starter_gal numeric(6,2);
+-- The fridge holds half-barrels and sixtels: 'half' | 'sixth'; null reads as half.
+ALTER TABLE vessel_fills ADD COLUMN IF NOT EXISTS keg_size text;
+-- Readings taken on a batch: pH, and total sugar in grams per litre.
+CREATE TABLE IF NOT EXISTS vessel_fill_readings (
+  id varchar PRIMARY KEY DEFAULT gen_random_uuid(),
+  fill_id varchar NOT NULL REFERENCES vessel_fills(id) ON DELETE CASCADE,
+  taken_at timestamptz NOT NULL DEFAULT now(),
+  ph numeric(4,2),
+  sugar_gl numeric(6,2),
+  note text,
+  created_by_user_id varchar REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS vessel_fill_readings_fill_idx ON vessel_fill_readings(fill_id, taken_at);
+-- The week's work on the floor: brew, drain, can, keg, clean, and anything else the owner
+-- lists. Checking one off records the tank event and the inventory production it stands for.
+CREATE TABLE IF NOT EXISTS floor_tasks (
+  id varchar PRIMARY KEY DEFAULT gen_random_uuid(),
+  due_date date NOT NULL,
+  kind text NOT NULL,
+  area text NOT NULL,
+  vessel_id varchar REFERENCES vessels(id),
+  to_vessel_id varchar REFERENCES vessels(id),
+  flavor_id varchar REFERENCES flavors(id),
+  gallons numeric(7,2),
+  cases integer,
+  half_barrels integer,
+  sixtels integer,
+  title text,
+  notes text,
+  display_order integer NOT NULL DEFAULT 0,
+  done_at timestamptz,
+  done_by_user_id varchar REFERENCES users(id),
+  result jsonb,
+  fill_id varchar REFERENCES vessel_fills(id) ON DELETE SET NULL,
+  production_id varchar REFERENCES productions(id) ON DELETE SET NULL,
+  created_by_user_id varchar REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS floor_tasks_due_idx ON floor_tasks(due_date);
+-- A Keg recipe per flavor, feeding its sixth-barrel keg stock, so that kegging is a production
+-- the way canning is (there was none: keg stock only ever went down). No materials yet; the
+-- owner can add caps or tags on the Recipes page. Skipped where a recipe already feeds the keg.
+INSERT INTO processes (title, unit, standard_batch, flavor_id, finished_product_id, is_active)
+SELECT 'Keg:' || f.name, 'keg', 1, f.id, p.id, true
+FROM products p
+JOIN flavors f ON f.id = p.flavor_id
+WHERE p.container = 'keg-sixth' AND p.is_active AND f.is_active AND f.name <> 'Mixed'
+  AND NOT EXISTS (
+    SELECT 1 FROM processes x
+    WHERE x.deleted_at IS NULL AND (x.finished_product_id = p.id OR (x.flavor_id = f.id AND x.title ILIKE 'keg%'))
+  );

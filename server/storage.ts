@@ -1266,12 +1266,15 @@ export class PostgresStorage implements IStorage {
    * without a transaction, so a failure left a batch on record with its materials only
    * partly deducted.
    */
-  async createProduction(data: InsertProduction): Promise<Production> {
-    return await db.transaction(async (tx) => {
+  async createProduction(data: InsertProduction, executor?: Parameters<Parameters<typeof db.transaction>[0]>[0]): Promise<Production> {
+    const run = async (tx: NonNullable<typeof executor>) => {
       const [created] = await tx.insert(productions).values(data).returning();
       await this.applyProductionStock(tx, created);
       return created;
-    });
+    };
+    // Given a transaction (the floor checklists record a tank event and its production
+    // together), the batch is logged inside it; otherwise in one of its own.
+    return executor ? run(executor) : db.transaction(run);
   }
 
   /**

@@ -1,0 +1,714 @@
+/**
+ * The week's checklist on a tab (owner, 2026-11-22): "a weekly checklist for brewing and
+ * draining that I populate ... a weekly checklist for canning and kegging". Tasks are
+ * listed by day; tapping one's circle checks it off, and for a brew, a drain, a canning
+ * or a kegging that opens a short confirmation of the amounts, because checking it off
+ * records the tank event and logs the production in the inventory (server/floor-tasks.ts).
+ * Where the week as planned can't work, the task says why (shared/floor-tasks.ts planWeek).
+ */
+import { useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { AlertTriangle, Check, Loader2, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { useToast } from "@/hooks/use-toast";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
+import { refreshStockViews } from "@/lib/stock-views";
+import { GALLONS_PER_CASE } from "@shared/profitability";
+import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type KegSize, type Leaves, type TankMapData, type TankMapVessel } from "@shared/tank-map";
+import {
+  AREA_CHECKLIST_TITLES,
+  AREA_KINDS,
+  TASK_KIND_LABELS,
+  kegsWord,
+  taskGallonsOut,
+  taskProblem,
+  taskText,
+  type FloorTask,
+  type FloorTasksData,
+  type TaskArea,
+  type TaskFields,
+  type TaskKind,
+  type WeekPlan,
+} from "@shared/floor-tasks";
+import {
+  FLOOR_TASKS_URL,
+  FlavorDot,
+  FlavorSelect,
+  LeavesPicker,
+  TANK_MAP_KEY,
+  TOUCH,
+  calendarDayWord,
+  dateWord,
+  fromInput,
+  gal,
+  leavesChoice,
+  leavesOptions,
+  timeWord,
+  todayInput,
+} from "./shared";
+
+type Recipes = FloorTasksData["recipes"];
+type Run = { method: string; url: string; body?: unknown; done: string };
+
+const one = (n: number) => Number(n.toFixed(1));
+
+/** What checking a task off will record, in a line. */
+function recordsLine(t: FloorTask, recipes: Recipes): string | null {
+  const r = t.flavorId ? recipes[t.flavorId] ?? {} : {};
+  switch (t.kind) {
+    case "brew":
+      return r.brew ? `Fills ${t.vesselName} and logs ${r.brew}` : `Fills ${t.vesselName}; ${t.flavorName} has no Brew recipe, so nothing is logged`;
+    case "drain":
+      return "Moves the batch on the map";
+    case "can": {
+      const g = gal(one(taskGallonsOut(t)));
+      if (!t.flavorId) return `Takes ${g} and logs the Can recipe`;
+      return r.can ? `Takes ${g} and logs ${r.can}` : `Takes ${g}; ${t.flavorName} has no Can recipe, so nothing is logged`;
+    }
+    case "keg":
+      if (t.vesselKind === "fridge") return "Adds the sixtels to sale stock";
+      if (t.vesselKind === "brite") {
+        return t.sixtels && t.halfBarrels ? "Sixtels go to sale stock, half-barrels to the fridge"
+          : t.sixtels ? "Sixtels go to sale stock" : "Half-barrels go to the fridge";
+      }
+      return "Kegs go to the fridge to chill and carbonate";
+    case "clean":
+      return `Marks ${t.vesselName} clean`;
+    case "other":
+      return null;
+  }
+}
+
+/** What a checked-off task recorded, in a line. */
+function doneLine(t: FloorTask): string {
+  const r = t.result ?? {};
+  const who = `Done ${t.doneAt ? `${dateWord(t.doneAt)}, ${timeWord(t.doneAt)}` : ""}${t.doneByName ? ` by ${t.doneByName}` : ""}`;
+  if (r.markOnly) return `${who} · marked done, nothing recorded`;
+  let what = "";
+  if (t.kind === "brew") what = `${gal(r.gallons ?? 0)} brewed, ${gal(r.tankGallons ?? 0)} in the tank`;
+  else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
+  else if (t.kind === "can") what = `${r.cases ?? 0} cases, ${gal(r.gallonsOut ?? 0)}`;
+  else if (t.kind === "keg") {
+    what = t.vesselKind === "fridge"
+      ? `${kegCountWord(r.sixtels ?? 0, "sixth")} to sale stock${r.halfBarrels ? ` from ${kegCountWord(r.halfBarrels, "half")}` : ""}`
+      : `${kegsWord(r.halfBarrels, r.sixtels)}${r.kegsTo === "fridge" ? " to the fridge" : r.kegsTo === "sale" ? " to sale stock" : r.kegsTo === "both" ? ": sixtels to sale stock, half-barrels to the fridge" : ""}`;
+  }
+  const logged = r.recipeTitle ? ` · ${r.recipeTitle} logged` : r.noRecipe ? " · nothing logged in the inventory" : "";
+  return [who, what].filter(Boolean).join(" · ") + logged;
+}
+
+/** The tanks a kind of task can be about, on its tab. */
+function vesselChoices(kind: TaskKind, area: TaskArea, vessels: TankMapVessel[]): TankMapVessel[] {
+  const fermenters = vessels.filter((v) => v.kind === "fermenter");
+  const brites = vessels.filter((v) => v.kind === "brite");
+  const fridges = vessels.filter((v) => v.kind === "fridge");
+  switch (kind) {
+    case "brew":
+    case "drain":
+      return fermenters;
+    case "can":
+      return brites;
+    case "keg":
+      return area === "brewing" ? fermenters : [...brites, ...fridges];
+    case "clean":
+      return area === "brewing" ? fermenters : brites;
+    default:
+      return [];
+  }
+}
+
+const numOrNull = (s: string) => (s.trim() === "" || !Number.isFinite(Number(s)) ? null : Number(s));
+const intOrNull = (s: string) => (s.trim() === "" || !Number.isInteger(Number(s)) ? null : Number(s));
+
+/** Add a task to the list, or change one that isn't done. */
+function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
+  area: TaskArea;
+  data: FloorTasksData;
+  map: TankMapData;
+  initial: FloorTask | null;
+  pending: boolean;
+  onSubmit: (fields: TaskFields) => void;
+  onClose: () => void;
+}) {
+  const kinds = AREA_KINDS[area];
+  const firstVessel = (k: TaskKind) => {
+    const choices = vesselChoices(k, area, map.vessels);
+    // A drain, a canning or a kegging is most likely about a tank with something in it;
+    // a brew about an empty one that is ready, a cleaning about one that is waiting for it.
+    const empty = choices.filter((v) => v.fills.length === 0);
+    const likely = k === "drain" || k === "can" || k === "keg" ? choices.find((v) => v.fills.length > 0)
+      : k === "brew" ? empty.find((v) => v.status !== "needs_cleaning") ?? empty[0]
+      : k === "clean" ? empty.find((v) => v.status === "needs_cleaning")
+      : undefined;
+    return likely ?? choices[0];
+  };
+  const batchFlavor = (vesselId: string) => {
+    const v = map.vessels.find((x) => x.id === vesselId);
+    return v && v.kind !== "fridge" ? v.fills[0]?.flavorId ?? "" : "";
+  };
+  const [kind, setKind] = useState<TaskKind>(initial?.kind ?? kinds[0]);
+  const [dueDate, setDueDate] = useState(initial?.dueDate ?? (data.days.includes(data.today) ? data.today : data.days[0]));
+  const [vesselId, setVesselId] = useState(initial?.vesselId ?? firstVessel(initial?.kind ?? kinds[0])?.id ?? "");
+  const [toVesselId, setToVesselId] = useState(initial?.toVesselId ?? "later");
+  // A brew goes onto the starter its tank holds; anything else is about the batch in the tank.
+  const flavorFor = (k: TaskKind, v: TankMapVessel | undefined) =>
+    k === "brew" ? (v && !v.fills.length && v.status === "starter" ? v.starterFlavorId ?? "" : "") : batchFlavor(v?.id ?? "");
+  const [flavorId, setFlavorId] = useState(initial?.flavorId ?? flavorFor(kinds[0], firstVessel(kinds[0])));
+  const [gallons, setGallons] = useState(initial?.gallons != null ? String(initial.gallons) : "");
+  const [cases, setCases] = useState(initial?.cases != null ? String(initial.cases) : "");
+  const [halves, setHalves] = useState(initial?.halfBarrels != null ? String(initial.halfBarrels) : "");
+  const [sixths, setSixths] = useState(initial?.sixtels != null ? String(initial.sixtels) : "");
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [notes, setNotes] = useState(initial?.notes ?? "");
+  const choices = vesselChoices(kind, area, map.vessels);
+  const vessel = map.vessels.find((v) => v.id === vesselId);
+  const fromFridge = kind === "keg" && vessel?.kind === "fridge";
+  const pickKind = (k: TaskKind) => {
+    setKind(k);
+    const v = firstVessel(k);
+    setVesselId(v?.id ?? "");
+    setFlavorId(flavorFor(k, v));
+  };
+  const pickVessel = (id: string) => {
+    setVesselId(id);
+    const v = map.vessels.find((x) => x.id === id);
+    if (kind === "brew") {
+      if (v?.status === "starter" && v.starterFlavorId) setFlavorId(v.starterFlavorId);
+    } else if (batchFlavor(id)) setFlavorId(batchFlavor(id));
+  };
+  const fields: TaskFields = {
+    dueDate,
+    kind,
+    area,
+    vesselId: kind === "other" ? null : vesselId || null,
+    toVesselId: kind === "drain" && toVesselId !== "later" ? toVesselId : null,
+    flavorId: kind === "clean" || kind === "other" ? null : flavorId || null,
+    gallons: kind === "brew" || kind === "drain" ? numOrNull(gallons) : null,
+    cases: kind === "can" ? intOrNull(cases) : null,
+    halfBarrels: kind === "keg" ? intOrNull(halves) : null,
+    sixtels: kind === "keg" ? intOrNull(sixths) : null,
+    title: kind === "other" ? title.trim() || null : null,
+    notes: notes.trim() || null,
+  };
+  const problem = taskProblem(fields) ?? (fromFridge && !flavorId ? "Pick the flavor of the kegs" : null);
+  return (
+    <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="task-dialog">
+      <DialogHeader>
+        <DialogTitle>{initial ? "Change the task" : `Add to ${AREA_CHECKLIST_TITLES[area].toLowerCase()}`}</DialogTitle>
+        <DialogDescription>It goes on the week's list. Checking it off records what was done.</DialogDescription>
+      </DialogHeader>
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!problem) onSubmit(fields);
+        }}
+      >
+        <div className="flex flex-wrap gap-2">
+          {kinds.map((k) => (
+            <Button key={k} type="button" variant={kind === k ? "default" : "outline"} onClick={() => pickKind(k)} data-testid={`task-kind-${k}`}>
+              {TASK_KIND_LABELS[k]}
+            </Button>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <Label htmlFor="task-day">Day</Label>
+            <Input id="task-day" className={TOUCH} type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} data-testid="input-task-day" />
+          </div>
+          {kind !== "other" && (
+            <div className="space-y-1">
+              <Label>{kind === "brew" ? "Into" : kind === "clean" ? "Tank" : "From"}</Label>
+              <Select value={vesselId} onValueChange={pickVessel}>
+                <SelectTrigger className={TOUCH} data-testid="select-task-vessel"><SelectValue placeholder="Tank" /></SelectTrigger>
+                <SelectContent>
+                  {choices.map((v) => (
+                    <SelectItem key={v.id} value={v.id}>
+                      {v.name}{v.kind !== "fridge" && v.fills[0] ? ` · ${v.fills[0].flavorName}, ${gal(v.fills[0].volumeGal ?? 0)}` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+        </div>
+        {kind === "other" && (
+          <div className="space-y-1">
+            <Label htmlFor="task-title">What needs doing</Label>
+            <Input id="task-title" className={TOUCH} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={120} data-testid="input-task-title" />
+          </div>
+        )}
+        {(kind === "brew" || kind === "drain" || kind === "can" || kind === "keg") && (
+          <div className="space-y-1">
+            <Label>Flavor{kind !== "brew" && !fromFridge && <span className="font-normal text-muted-foreground"> (what will be in the tank that day)</span>}</Label>
+            <FlavorSelect value={flavorId} onChange={setFlavorId} flavors={map.flavors} className={TOUCH} testId="select-task-flavor" />
+          </div>
+        )}
+        {kind === "brew" && (
+          <div className="space-y-1">
+            <Label htmlFor="task-gallons">Gallons of fresh tea</Label>
+            <Input id="task-gallons" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={gallons} onChange={(e) => setGallons(e.target.value)} data-testid="input-task-gallons" />
+          </div>
+        )}
+        {kind === "drain" && (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label>To</Label>
+              <Select value={toVesselId} onValueChange={setToVesselId}>
+                <SelectTrigger className={TOUCH} data-testid="select-task-to"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="later">Decide on the day</SelectItem>
+                  {map.vessels.filter((v) => v.kind === "brite").map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="task-drain-gallons">Gallons</Label>
+              <Input id="task-drain-gallons" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={gallons} onChange={(e) => setGallons(e.target.value)} placeholder="All of it" />
+            </div>
+          </div>
+        )}
+        {kind === "can" && (
+          <div className="space-y-1">
+            <Label htmlFor="task-cases">Cases</Label>
+            <Input id="task-cases" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={cases} onChange={(e) => setCases(e.target.value)} data-testid="input-task-cases" />
+            {intOrNull(cases) ? <p className="text-xs text-muted-foreground">That takes {gal(one(Number(cases) * GALLONS_PER_CASE))}.</p> : null}
+          </div>
+        )}
+        {kind === "keg" && (
+          <div className="space-y-1">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="task-halves">{fromFridge ? "Half-barrels to use" : "Half-barrels"}</Label>
+                <Input id="task-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={halves} onChange={(e) => setHalves(e.target.value)} data-testid="input-task-halves" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="task-sixths">{fromFridge ? "Sixtels for sale" : "Sixtels"}</Label>
+                <Input id="task-sixths" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={sixths} onChange={(e) => setSixths(e.target.value)}
+                  placeholder={fromFridge && intOrNull(halves) ? String(Number(halves) * SIXTELS_PER_HALF_BARREL) : ""} data-testid="input-task-sixths" />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {fromFridge
+                ? "Sixtels in the fridge go to sale stock as they are. With half-barrels, the sixtels are filled from them, three each."
+                : vessel?.kind === "brite"
+                  ? "From a brite, sixtels go to sale stock and half-barrels to the fridge."
+                  : "From a fermenter, the kegs go to the fridge to chill and carbonate."}
+            </p>
+          </div>
+        )}
+        <div className="space-y-1">
+          <Label htmlFor="task-notes">Notes</Label>
+          <Textarea id="task-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+        {problem && <p className="text-sm text-muted-foreground" data-testid="text-task-problem">{problem}{/[.?!]$/.test(problem) ? "" : "."}</p>}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" className={TOUCH} onClick={onClose}>Cancel</Button>
+          <Button type="submit" className={TOUCH} disabled={!!problem || pending} data-testid="button-save-task">
+            {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{initial ? "Save" : "Add task"}
+          </Button>
+        </div>
+      </form>
+    </DialogContent>
+  );
+}
+
+/** Check a task off: confirm the amounts as they turned out, then record. */
+function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
+  task: FloorTask;
+  data: FloorTasksData;
+  map: TankMapData;
+  pending: boolean;
+  onRecord: (body: Record<string, unknown>) => void;
+  onClose: () => void;
+}) {
+  const vessel = map.vessels.find((v) => v.id === task.vesselId) ?? null;
+  const batch = vessel && vessel.kind !== "fridge" ? vessel.fills[0] ?? null : null;
+  const have = batch?.volumeGal ?? 0;
+  const [date, setDate] = useState(todayInput());
+  const [notes, setNotes] = useState("");
+  const [picked, setPicked] = useState<Leaves | null>(null);
+  // Brew: the fresh tea, and what the tank holds afterwards.
+  const [fresh, setFresh] = useState(task.gallons !== null ? String(task.gallons) : "");
+  const [totalTyped, setTotalTyped] = useState<string | null>(null);
+  // Drain: where to, and how much.
+  const emptyBrites = map.vessels.filter((v) => v.kind === "brite" && v.fills.length === 0);
+  const [toId, setToId] = useState(() =>
+    task.toVesselId && emptyBrites.some((v) => v.id === task.toVesselId) ? task.toVesselId : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
+  const [movedTyped, setMovedTyped] = useState<string | null>(task.kind === "drain" && task.gallons !== null ? String(task.gallons) : null);
+  // Can: the cases, and the gallons they took.
+  const [cases, setCases] = useState(task.cases !== null ? String(task.cases) : "");
+  const [outTyped, setOutTyped] = useState<string | null>(null);
+  // Keg: how many of each.
+  const fromFridge = task.kind === "keg" && vessel?.kind === "fridge";
+  const fridgeSize: KegSize = task.halfBarrels ? "half" : "sixth";
+  const [halves, setHalves] = useState(String(task.halfBarrels ?? 0));
+  const [sixths, setSixths] = useState(String(task.sixtels ?? (fromFridge && task.halfBarrels ? task.halfBarrels * SIXTELS_PER_HALF_BARREL : 0)));
+
+  const recipes = (flavorId: string | null | undefined) => (flavorId ? data.recipes[flavorId] ?? {} : {});
+  let problem: string | null = null;
+  let body: Record<string, unknown> = {};
+  let remaining = 0;
+  let needsLeaves = false;
+  const lines: string[] = [];
+
+  if (!vessel && task.kind !== "other") problem = "That tank is no longer on the map.";
+  else if (task.kind === "brew" && vessel) {
+    const freshN = Number(fresh);
+    const sameBatch = batch && batch.flavorId === task.flavorId ? batch : null;
+    const starter = !batch && vessel.status === "starter" && vessel.starterFlavorId === task.flavorId ? vessel.starterGal ?? 0 : 0;
+    const defaultTotal = (sameBatch?.volumeGal ?? 0) + starter + (Number.isFinite(freshN) ? freshN : 0);
+    const totalN = totalTyped === null ? defaultTotal : Number(totalTyped);
+    if (batch && !sameBatch) problem = `${vessel.name} holds ${batch.flavorName}. Drain it first.`;
+    else if (!(freshN > 0)) problem = "How many gallons of fresh tea?";
+    else if (!(totalN >= freshN - REMAINDER_GALLONS)) problem = "The tank can't hold less than what was brewed.";
+    else if (vessel.capacityGal && totalN > vessel.capacityGal + REMAINDER_GALLONS) problem = `${vessel.name} holds ${gal(vessel.capacityGal)}.`;
+    body = { gallons: freshN, tankGallons: totalN };
+    if (sameBatch) lines.push(`Adds to the ${gal(sameBatch.volumeGal ?? 0)} of ${sameBatch.flavorName} already in ${vessel.name}.`);
+    else if (starter > 0) lines.push(`Goes onto ${gal(starter)} of ${vessel.starterFlavorName} starter.`);
+    else if (vessel.status === "starter" && vessel.starterFlavorId === task.flavorId) lines.push(`Goes onto the ${vessel.starterFlavorName} starter: add its gallons to what is in the tank.`);
+    else if (vessel.status === "needs_cleaning" && !batch) lines.push(`${vessel.name} is marked as needing cleaning.`);
+    const brewRecipe = recipes(task.flavorId).brew;
+    lines.push(brewRecipe ? `Logs ${brewRecipe} for ${Number.isFinite(freshN) ? gal(freshN) : "the gallons"} of fresh tea, which draws the ingredients.` : `${task.flavorName} has no Brew recipe, so nothing is logged in the inventory.`);
+  } else if (task.kind === "drain" && vessel) {
+    const dest = map.vessels.find((v) => v.id === toId);
+    const defaultMoved = dest?.capacityGal ? Math.min(have, dest.capacityGal) : have;
+    const movedN = movedTyped === null ? defaultMoved : Number(movedTyped);
+    remaining = have - movedN;
+    needsLeaves = true;
+    if (!batch) problem = `${vessel.name} has nothing in it.`;
+    else if (!dest) problem = emptyBrites.length ? "Pick the brite it went to." : "Every brite is holding something.";
+    else if (!(movedN > 0)) problem = "How many gallons moved?";
+    else if (movedN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}.`;
+    else if (dest.capacityGal && movedN > dest.capacityGal + REMAINDER_GALLONS) problem = `${dest.name} holds ${gal(dest.capacityGal)}.`;
+    body = { toVesselId: toId, gallons: movedN };
+    if (dest?.status === "needs_cleaning") lines.push(`${dest.name} is marked as needing cleaning.`);
+  } else if (task.kind === "can" && vessel) {
+    const casesN = Number(cases);
+    const outN = outTyped === null ? one(casesN * GALLONS_PER_CASE) : Number(outTyped);
+    remaining = have - outN;
+    needsLeaves = true;
+    if (!batch) problem = `${vessel.name} has nothing in it.`;
+    else if (!(Number.isInteger(casesN) && casesN > 0)) problem = "How many cases?";
+    else if (!(outN > 0)) problem = "How many gallons did they take?";
+    else if (outN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}; ${casesN} cases take ${gal(outN)}.`;
+    body = { cases: casesN, gallonsOut: outN };
+    if (batch && task.flavorId && batch.flavorId !== task.flavorId) lines.push(`${vessel.name} holds ${batch.flavorName}, not ${task.flavorName}: it is recorded as ${batch.flavorName}.`);
+    const canRecipe = recipes(batch?.flavorId).can;
+    if (batch) lines.push(canRecipe ? `Logs ${canRecipe} for the cases: cans, ends, boxes and stickers are drawn, and the cases go to stock.` : `${batch.flavorName} has no Can recipe, so nothing is logged in the inventory.`);
+  } else if (task.kind === "keg" && vessel && !fromFridge) {
+    const h = Number(halves) || 0;
+    const s = Number(sixths) || 0;
+    const out = h * KEG_GALLONS.half + s * KEG_GALLONS.sixth;
+    remaining = have - out;
+    needsLeaves = true;
+    if (!batch) problem = `${vessel.name} has nothing in it.`;
+    else if (!(Number.isInteger(h) && Number.isInteger(s) && h >= 0 && s >= 0 && h + s > 0)) problem = "How many kegs were filled?";
+    else if (out > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}; those kegs take ${gal(one(out))}.`;
+    body = { halfBarrels: h, sixtels: s };
+    if (h + s > 0) lines.push(`That is ${gal(one(out))}.`);
+    if (vessel.kind === "brite") {
+      const kegRecipe = recipes(batch?.flavorId).keg;
+      if (s > 0) lines.push(kegRecipe ? `The sixtels go to sale stock (${kegRecipe}).` : "The sixtels go to sale stock, but this flavor has no Keg recipe, so the stock is not raised.");
+      if (h > 0) lines.push("The half-barrels go to the fridge.");
+    } else lines.push("From a fermenter they go to the fridge to chill and carbonate. Move sixtels to sale stock from there.");
+  } else if (task.kind === "keg" && vessel && fromFridge) {
+    const groups = vessel.fills.filter((f) => f.flavorId === task.flavorId && (f.kegSize ?? "half") === fridgeSize);
+    const haveKegs = groups.reduce((sum, f) => sum + (f.kegs ?? 0), 0);
+    const h = Number(halves) || 0;
+    const s = Number(sixths) || 0;
+    if (fridgeSize === "half") {
+      if (!(Number.isInteger(h) && h > 0)) problem = "How many half-barrels were used?";
+      else if (h > haveKegs) problem = `The fridge has ${kegCountWord(haveKegs, "half")} of ${task.flavorName}.`;
+      else if (!(Number.isInteger(s) && s > 0)) problem = "How many sixtels were filled?";
+      else if (s > h * SIXTELS_PER_HALF_BARREL) problem = "A half-barrel fills three sixtels.";
+      body = { halfBarrels: h, sixtels: s };
+    } else {
+      if (!(Number.isInteger(s) && s > 0)) problem = "How many sixtels?";
+      else if (s > haveKegs) problem = `The fridge has ${kegCountWord(haveKegs, "sixth")} of ${task.flavorName}.`;
+      body = { sixtels: s };
+    }
+    lines.push(`The fridge has ${kegCountWord(haveKegs, fridgeSize)} of ${task.flavorName}.`);
+    lines.push(recipes(task.flavorId).keg ? `Adds the sixtels to sale stock (${recipes(task.flavorId).keg}).` : "This flavor has no Keg recipe, so sale stock is not raised.");
+  }
+
+  const leavesList = needsLeaves && vessel && batch ? leavesOptions(vessel, batch.flavorName, Number.isFinite(remaining) ? remaining : 0) : [];
+  const leaves = needsLeaves && vessel && batch ? leavesChoice(picked, leavesList, vessel) : undefined;
+  if (!problem && needsLeaves && leaves === null && vessel) problem = `Say what ${vessel.name} is afterwards.`;
+  const record = () => onRecord({ ...body, ...(leaves ? { leaves } : {}), at: date === todayInput() ? undefined : fromInput(date), notes: notes.trim() || null });
+
+  return (
+    <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="complete-dialog">
+      <DialogHeader>
+        <DialogTitle>{taskText(task)}</DialogTitle>
+        <DialogDescription>Check the amounts as they turned out. Recording updates the tank map and the inventory together.</DialogDescription>
+      </DialogHeader>
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!problem) record();
+        }}
+      >
+        {task.kind === "brew" && (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label htmlFor="done-fresh">Fresh tea, gallons</Label>
+              <Input id="done-fresh" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={fresh} onChange={(e) => setFresh(e.target.value)} data-testid="input-done-fresh" />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="done-total">In the tank after</Label>
+              <Input id="done-total" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
+                value={totalTyped ?? String(body.tankGallons ?? "")} onChange={(e) => setTotalTyped(e.target.value)} data-testid="input-done-total" />
+            </div>
+          </div>
+        )}
+        {task.kind === "drain" && (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label>To</Label>
+              <Select value={toId} onValueChange={(id) => { setToId(id); setMovedTyped(null); }}>
+                <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
+                <SelectContent>
+                  {emptyBrites.map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}{v.status === "needs_cleaning" ? " · needs cleaning" : ""}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="done-moved">Gallons moved</Label>
+              <Input id="done-moved" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
+                value={movedTyped ?? String(body.gallons ?? "")} onChange={(e) => setMovedTyped(e.target.value)} data-testid="input-done-moved" />
+            </div>
+          </div>
+        )}
+        {task.kind === "can" && (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label htmlFor="done-cases">Cases</Label>
+              <Input id="done-cases" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={cases} onChange={(e) => setCases(e.target.value)} data-testid="input-done-cases" />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="done-out">Gallons taken</Label>
+              <Input id="done-out" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
+                value={outTyped ?? String(body.gallonsOut ?? "")} onChange={(e) => setOutTyped(e.target.value)} data-testid="input-done-out" />
+            </div>
+          </div>
+        )}
+        {task.kind === "keg" && (
+          <div className="grid grid-cols-2 gap-3">
+            {(!fromFridge || fridgeSize === "half") && (
+              <div className="space-y-1">
+                <Label htmlFor="done-halves">{fromFridge ? "Half-barrels used" : "Half-barrels"}</Label>
+                <Input id="done-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={halves} onChange={(e) => setHalves(e.target.value)} data-testid="input-done-halves" />
+              </div>
+            )}
+            <div className="space-y-1">
+              <Label htmlFor="done-sixths">{fromFridge ? (fridgeSize === "half" ? "Sixtels filled" : "Sixtels to sale stock") : "Sixtels"}</Label>
+              <Input id="done-sixths" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={sixths} onChange={(e) => setSixths(e.target.value)} data-testid="input-done-sixths" />
+            </div>
+          </div>
+        )}
+        {needsLeaves && vessel && batch && <LeavesPicker vessel={vessel} options={leavesList} value={leaves ?? null} onPick={setPicked} />}
+        <ul className="space-y-0.5 text-sm text-muted-foreground" data-testid="text-done-lines">
+          {lines.map((l) => <li key={l}>{l}</li>)}
+        </ul>
+        <div className="grid grid-cols-[9.5rem_minmax(0,1fr)] gap-3">
+          <div className="space-y-1">
+            <Label htmlFor="done-date">Done on</Label>
+            <Input id="done-date" className={TOUCH} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="done-notes">Notes</Label>
+            <Input id="done-notes" className={TOUCH} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={500} />
+          </div>
+        </div>
+        {problem && <p className="text-sm text-amber-700 dark:text-amber-400" data-testid="text-done-problem">{problem}</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="ghost" className={TOUCH} onClick={onClose}>Cancel</Button>
+          <Button type="button" variant="outline" className={TOUCH} disabled={pending} title="It was already entered another way: check it off and record nothing"
+            onClick={() => onRecord({ markOnly: true })} data-testid="button-mark-only">
+            Just mark done
+          </Button>
+          <Button type="submit" className={TOUCH} disabled={!!problem || pending} data-testid="button-record">
+            {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Record
+          </Button>
+        </div>
+      </form>
+    </DialogContent>
+  );
+}
+
+export function WeekChecklist({ area, data, map, plan, isAdmin }: {
+  area: TaskArea;
+  data: FloorTasksData;
+  map: TankMapData;
+  plan: WeekPlan | null;
+  isAdmin: boolean;
+}) {
+  const { toast } = useToast();
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<FloorTask | null>(null);
+  const [completing, setCompleting] = useState<FloorTask | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+
+  const run = useMutation({
+    mutationFn: async (a: Run) => {
+      await apiRequest(a.method, a.url, a.body);
+      return a;
+    },
+    onSuccess: (a) => {
+      // A checked-off task moves tanks, materials and finished stock: every screen that shows them is refreshed.
+      queryClient.invalidateQueries({ queryKey: [FLOOR_TASKS_URL] });
+      queryClient.invalidateQueries({ queryKey: TANK_MAP_KEY });
+      queryClient.invalidateQueries({ queryKey: ["/api/productions"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/products"] });
+      refreshStockViews();
+      toast({ title: a.done });
+      setAdding(false);
+      setEditing(null);
+      setCompleting(null);
+      setConfirmDelete(null);
+    },
+    onError: (e) => toast({ title: "That didn't save", description: apiErrorMessage(e, "Something went wrong"), variant: "destructive" }),
+  });
+  const pending = run.isPending;
+
+  const mine = data.tasks.filter((t) => t.area === area);
+  const groups = [
+    { key: "earlier", label: "Earlier, still open", tasks: mine.filter((t) => t.dueDate < data.mondayISO) },
+    ...data.days.map((d) => ({ key: d, label: `${calendarDayWord(d)}${d === data.today ? " · today" : ""}`, tasks: mine.filter((t) => t.dueDate === d) })),
+  ].filter((g) => g.tasks.length > 0);
+
+  const tap = (t: FloorTask) => {
+    if (t.doneAt || pending) return;
+    // Cleaning and plain to-dos have nothing to confirm; the rest record amounts.
+    if (t.kind === "other" || t.kind === "clean") {
+      run.mutate({ method: "POST", url: `${FLOOR_TASKS_URL}/${t.id}/complete`, body: {}, done: t.kind === "clean" ? `${t.vesselName} is clean` : "Checked off" });
+    } else setCompleting(t);
+  };
+
+  return (
+    <Card data-testid={`checklist-${area}`}>
+      <CardContent className="p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-base font-semibold">{AREA_CHECKLIST_TITLES[area]}</div>
+          <Button variant="outline" className={TOUCH} onClick={() => setAdding(true)} data-testid={`button-add-task-${area}`}>
+            <Plus className="mr-1.5 h-4 w-4" />Add task
+          </Button>
+        </div>
+        {!groups.length && <p className="mt-3 text-sm text-muted-foreground">Nothing on this week's list yet.</p>}
+        {groups.map((g) => (
+          <div key={g.key} className="mt-3">
+            <div className={`text-xs font-semibold uppercase tracking-wide ${g.key === data.today ? "text-foreground" : "text-muted-foreground"}`}>{g.label}</div>
+            <ul className="divide-y">
+              {g.tasks.map((t) => {
+                const done = !!t.doneAt;
+                const warnings = done ? [] : plan?.warnings[t.id] ?? [];
+                const late = !done && t.dueDate < data.today;
+                // Under its own day a late task only needs the word; in the earlier group it needs its day.
+                const dueNote = t.dueDate < data.mondayISO
+                  ? late ? `was due ${calendarDayWord(t.dueDate, "EEE, MMM d")}` : t.dueDate === data.today ? "due today" : `due ${calendarDayWord(t.dueDate, "EEE, MMM d")}`
+                  : late ? "overdue" : null;
+                const records = [recordsLine(t, data.recipes), dueNote].filter(Boolean).join(" · ");
+                const canReopen = isAdmin && done && (t.result?.markOnly || t.kind === "other" || t.kind === "clean" || (!t.fillId && !t.productionId));
+                return (
+                  <li key={t.id} className="flex items-start gap-3 py-2.5" data-testid={`task-${t.id}`}>
+                    <button
+                      type="button"
+                      onClick={() => tap(t)}
+                      disabled={done || pending}
+                      aria-label={done ? "Done" : `Check off: ${taskText(t)}`}
+                      className={`mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${done ? "border-emerald-600 bg-emerald-600 text-white" : "border-muted-foreground/40 hover:border-foreground"}`}
+                      data-testid={`check-${t.id}`}
+                    >
+                      {done && <Check className="h-6 w-6" />}
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className={`text-base leading-snug ${done ? "text-muted-foreground" : ""}`}>
+                        {t.flavorName && <FlavorDot name={t.flavorName} />}{taskText(t)}
+                      </div>
+                      {done ? (
+                        <div className="text-xs text-muted-foreground" data-testid={`done-line-${t.id}`}>{doneLine(t)}</div>
+                      ) : (
+                        <>
+                          {records && <div className="text-xs text-muted-foreground">{records}</div>}
+                          {warnings.map((w) => (
+                            <div key={w} className="mt-0.5 flex items-start gap-1 text-xs font-medium text-amber-700 dark:text-amber-400" data-testid={`warning-${t.id}`}>
+                              <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />{w}
+                            </div>
+                          ))}
+                        </>
+                      )}
+                      {t.notes && <div className="text-xs italic text-muted-foreground">{t.notes}</div>}
+                    </div>
+                    {isAdmin && (
+                      <div className="flex shrink-0 items-center">
+                        {canReopen && (
+                          <Button variant="ghost" size="icon" className="h-9 w-9 text-muted-foreground" aria-label="Uncheck" title="Uncheck" disabled={pending}
+                            onClick={() => run.mutate({ method: "POST", url: `${FLOOR_TASKS_URL}/${t.id}/reopen`, body: {}, done: "Unchecked" })} data-testid={`button-reopen-${t.id}`}>
+                            <RotateCcw className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {!done && (
+                          <Button variant="ghost" size="icon" className="h-9 w-9 text-muted-foreground" aria-label="Change" onClick={() => setEditing(t)} data-testid={`button-edit-task-${t.id}`}>
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {confirmDelete === t.id ? (
+                          <Button variant="destructive" size="sm" disabled={pending}
+                            onClick={() => run.mutate({ method: "DELETE", url: `${FLOOR_TASKS_URL}/${t.id}`, done: "Task removed" })} data-testid={`button-delete-task-confirm-${t.id}`}>
+                            Remove
+                          </Button>
+                        ) : (
+                          <Button variant="ghost" size="icon" className="h-9 w-9 text-muted-foreground" aria-label="Remove from the list" onClick={() => setConfirmDelete(t.id)} data-testid={`button-delete-task-${t.id}`}>
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </CardContent>
+
+      <Dialog open={adding || !!editing} onOpenChange={(o) => { if (!o) { setAdding(false); setEditing(null); } }}>
+        {(adding || editing) && (
+          <TaskDialog
+            key={editing?.id ?? "new"}
+            area={area}
+            data={data}
+            map={map}
+            initial={editing}
+            pending={pending}
+            onClose={() => { setAdding(false); setEditing(null); }}
+            onSubmit={(fields) => run.mutate(editing
+              ? { method: "PATCH", url: `${FLOOR_TASKS_URL}/${editing.id}`, body: fields, done: "Task saved" }
+              : { method: "POST", url: FLOOR_TASKS_URL, body: fields, done: "Added to the list" })}
+          />
+        )}
+      </Dialog>
+      <Dialog open={!!completing} onOpenChange={(o) => !o && setCompleting(null)}>
+        {completing && (
+          <CompleteDialog
+            key={completing.id}
+            task={completing}
+            data={data}
+            map={map}
+            pending={pending}
+            onClose={() => setCompleting(null)}
+            onRecord={(body) => run.mutate({ method: "POST", url: `${FLOOR_TASKS_URL}/${completing.id}/complete`, body, done: body.markOnly ? "Checked off" : "Recorded" })}
+          />
+        )}
+      </Dialog>
+    </Card>
+  );
+}

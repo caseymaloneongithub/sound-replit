@@ -1352,6 +1352,7 @@ export const vessels = pgTable("vessels", {
   // (owner, 2026-11-22). Kept while a batch is in the tank and shown again once it is empty.
   status: text("status"),
   starterFlavorId: varchar("starter_flavor_id").references(() => flavors.id), // the starter it holds, when status is 'starter'
+  starterGal: decimal("starter_gal", { precision: 6, scale: 2 }), // how much starter, when a batch left a known amount behind
   statusAt: timestamp("status_at", { withTimezone: true }),
   displayOrder: integer("display_order").notNull().default(0),
   isActive: boolean("is_active").notNull().default(true),
@@ -1369,7 +1370,9 @@ export const vesselFills = pgTable("vessel_fills", {
   // own filled_at is its brew date, so this is null there.
   brewedAt: timestamp("brewed_at", { withTimezone: true }),
   volumeGal: decimal("volume_gal", { precision: 6, scale: 2 }), // tanks: gallons in it now
-  kegs: integer("kegs"), // the fridge: half-barrel kegs in it now
+  kegs: integer("kegs"), // the fridge: kegs in it now
+  // The fridge holds half-barrels and sixtels (owner, 2026-11-22): 'half' | 'sixth'; null reads as half.
+  kegSize: text("keg_size"),
   // The amount as it went in; volume_gal / kegs shrink as parts move on or leave.
   volumeGalIn: decimal("volume_gal_in", { precision: 6, scale: 2 }),
   kegsIn: integer("kegs_in"),
@@ -1382,3 +1385,47 @@ export const vesselFills = pgTable("vessel_fills", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 export type VesselFill = typeof vesselFills.$inferSelect;
+
+// Readings taken on a batch (owner, 2026-11-22): pH, and total sugar in grams per litre.
+// A reading belongs to the fill it was taken on and is read back along the batch's moves
+// (vessel_fills.from_fill_id), so a brite shows what was measured in the fermenter.
+export const vesselFillReadings = pgTable("vessel_fill_readings", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  fillId: varchar("fill_id").notNull().references(() => vesselFills.id, { onDelete: "cascade" }),
+  takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
+  ph: decimal("ph", { precision: 4, scale: 2 }),
+  sugarGl: decimal("sugar_gl", { precision: 6, scale: 2 }),
+  note: text("note"),
+  createdByUserId: varchar("created_by_user_id").references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type VesselFillReading = typeof vesselFillReadings.$inferSelect;
+
+// The week's work on the floor (owner, 2026-11-22: "a weekly checklist for brewing and
+// draining that I populate ... a weekly checklist for canning and kegging"). Checking a task
+// off records what was done on the tank map and logs the production in the inventory, and
+// the task keeps what it recorded. Words, shapes and the week's plan: shared/floor-tasks.ts.
+export const floorTasks = pgTable("floor_tasks", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  dueDate: date("due_date").notNull(), // the brewery's calendar day
+  kind: text("kind").notNull(), // 'brew' | 'drain' | 'can' | 'keg' | 'clean' | 'other'
+  area: text("area").notNull(), // 'brewing' | 'production': which checklist it is on
+  vesselId: varchar("vessel_id").references(() => vessels.id), // the tank it is about (brew: filled; drain, can, keg: emptied)
+  toVesselId: varchar("to_vessel_id").references(() => vessels.id), // drain: the brite
+  flavorId: varchar("flavor_id").references(() => flavors.id),
+  gallons: decimal("gallons", { precision: 7, scale: 2 }), // brew: fresh tea; drain: gallons to move
+  cases: integer("cases"),
+  halfBarrels: integer("half_barrels"),
+  sixtels: integer("sixtels"),
+  title: text("title"), // 'other': what to do
+  notes: text("notes"),
+  displayOrder: integer("display_order").notNull().default(0),
+  doneAt: timestamp("done_at", { withTimezone: true }),
+  doneByUserId: varchar("done_by_user_id").references(() => users.id),
+  result: jsonb("result"), // what checking it off recorded (shared/floor-tasks.ts TaskResult)
+  fillId: varchar("fill_id").references(() => vesselFills.id, { onDelete: "set null" }),
+  productionId: varchar("production_id").references(() => productions.id, { onDelete: "set null" }),
+  createdByUserId: varchar("created_by_user_id").references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type FloorTaskRow = typeof floorTasks.$inferSelect;

@@ -51,6 +51,27 @@ export function packagesFromGallons(gallons: number) {
 }
 
 /**
+ * The fridge holds half-barrels and sixtels (owner, 2026-11-22: "Sometimes we keg 1/2 and 1/6
+ * from the fermenters, chill in fridge and carbonate separately ... Sometimes, we have to take
+ * 1/6 from the 1/2 in the fridge for sale"). Sixtels are what is sold; a half-barrel fills three.
+ */
+export const KEG_SIZES = ["half", "sixth"] as const;
+export type KegSize = (typeof KEG_SIZES)[number];
+export const KEG_GALLONS: Record<KegSize, number> = { half: HALF_BBL_KEG_GALLONS, sixth: GALLONS_PER_KEG };
+export const KEG_SIZE_WORDS: Record<KegSize, { one: string; many: string }> = {
+  half: { one: "half-barrel", many: "half-barrels" },
+  sixth: { one: "sixtel", many: "sixtels" },
+};
+export const SIXTELS_PER_HALF_BARREL = 3;
+export const kegGallons = (size: KegSize | null | undefined) => KEG_GALLONS[size ?? "half"];
+/** A count of kegs in words: "3 half-barrels", "1 sixtel". */
+export const kegCountWord = (n: number, size: KegSize | null | undefined) => `${n} ${KEG_SIZE_WORDS[size ?? "half"][n === 1 ? "one" : "many"]}`;
+
+/** Sugar is read in grams per litre; a label states grams per serving. */
+export const ML_PER_FL_OZ = 29.5735;
+export const sugarPerServing = (gramsPerLitre: number, flOz: number) => (gramsPerLitre * flOz * ML_PER_FL_OZ) / 1000;
+
+/**
  * What an empty tank is good for (owner, 2026-11-22: "We are actually constrained by which
  * tanks are cleaned, which are holding starter. Maybe we need statuses. Clean, with
  * {{flavor}} starter, Needs cleaning"). A tank keeps its status while a batch is in it and
@@ -72,8 +93,12 @@ export const VESSEL_STATUS_LABELS: Record<VesselStatus, string> = {
 export const LEAVES = ["batch", "starter", "needs_cleaning", "clean"] as const;
 export type Leaves = (typeof LEAVES)[number];
 
-/** How a fill left its vessel. "moved" is set by a move; the rest are what the staff pick. "starter": what was left of it became the tank's starter. */
-export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter"] as const;
+/**
+ * How a fill left its vessel. "moved" is set by a move; the rest are what the staff pick.
+ * "starter": what was left of it became the tank's starter. "sale": kegs left the fridge
+ * for sale stock, as sixtels.
+ */
+export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter", "sale"] as const;
 export type FillOutcome = (typeof FILL_OUTCOMES)[number];
 export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   moved: "Moved",
@@ -82,6 +107,7 @@ export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   dumped: "Dumped",
   other: "Emptied",
   starter: "Kept as starter",
+  sale: "To sale stock",
 };
 
 // Request shapes. Dates arrive as ISO strings (or nothing, meaning now); blanks are dropped.
@@ -98,8 +124,9 @@ export const fillInputSchema = z.object({
   brewedAt: when,
   /** Tanks: gallons in. Left out, the vessel's size. */
   volumeGal: gallons.nullish(),
-  /** The fridge: half-barrel kegs in. */
+  /** The fridge: kegs in, and which size they are (half-barrels when not said). */
   kegs: kegCount.nullish(),
+  kegSize: z.enum(KEG_SIZES).nullish(),
   notes: note,
 });
 export type FillInput = z.infer<typeof fillInputSchema>;
@@ -112,8 +139,9 @@ export const moveInputSchema = z.object({
   movedAt: when,
   /** Into a tank: gallons moved; less than the source holds leaves the rest where it was. */
   volumeGal: gallons.nullish(),
-  /** Into the fridge: half-barrel kegs filled. */
+  /** Into the fridge: half-barrel kegs filled, and sixtels filled. */
   kegs: kegCount.nullish(),
+  sixtels: kegCount.nullish(),
   /** What the tank it left is now. */
   leaves: z.enum(LEAVES).optional(),
   notes: note,
@@ -139,9 +167,33 @@ export const vesselStatusSchema = z
     status: z.enum(VESSEL_STATUSES),
     /** The starter's flavor, when the tank holds starter. */
     flavorId: z.string().min(1).nullish(),
+    /** How much starter, when known. */
+    starterGal: gallons.nullish(),
   })
   .refine((v) => v.status !== "starter" || !!v.flavorId, { message: "Pick the starter's flavor" });
 export type VesselStatusInput = z.infer<typeof vesselStatusSchema>;
+
+/** Kegs leave the fridge for sale stock: sixtels as they are, half-barrels as the sixtels filled from them. */
+export const toSaleInputSchema = z.object({
+  /** Kegs taken out of this group. */
+  kegs: kegCount,
+  /** Sixtels that went to sale stock; left out, every sixtel, or three per half-barrel. */
+  sixtels: kegCount.nullish(),
+  at: when,
+  notes: note,
+});
+export type ToSaleInput = z.infer<typeof toSaleInputSchema>;
+
+/** A reading on a batch: pH, total sugar in grams per litre, or both. */
+export const readingInputSchema = z
+  .object({
+    takenAt: when,
+    ph: z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().finite().min(0).max(14).optional()),
+    sugarGl: z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().finite().min(0).max(500).optional()),
+    note,
+  })
+  .refine((v) => v.ph !== undefined || v.sugarGl !== undefined, { message: "Enter the pH, the sugar, or both" });
+export type ReadingInput = z.infer<typeof readingInputSchema>;
 
 export const vesselUpdateSchema = z.object({
   name: z.string().trim().min(1, "Give it a name").max(40).optional(),
@@ -167,12 +219,29 @@ export type TankMapFill = {
   /** What went in; the same until a part moves on or leaves. */
   volumeGalIn: number | null;
   kegsIn: number | null;
+  /** The fridge: which kegs these are; null in a tank. */
+  kegSize: KegSize | null;
   notes: string | null;
   emptiedAt: string | null;
   outcome: FillOutcome | null;
   fromFillId: string | null;
   /** Where it came from, when it came from a move or was split off a larger fill. */
   fromVesselName: string | null;
+  /** Readings on this batch, here and in the tanks it came through, oldest first. Sent for what is on the map; empty in the history. */
+  readings: TankReading[];
+};
+
+/** One reading on a batch (owner, 2026-11-22): pH, and total sugar in grams per litre. */
+export type TankReading = {
+  id: string;
+  fillId: string;
+  /** The tank it was taken in. */
+  vesselName: string;
+  takenAt: string;
+  ph: number | null;
+  sugarGl: number | null;
+  note: string | null;
+  byName: string | null;
 };
 
 export type TankMapVessel = {
@@ -190,6 +259,8 @@ export type TankMapVessel = {
   /** The starter it holds, when status is "starter". */
   starterFlavorId: string | null;
   starterFlavorName: string | null;
+  /** How much starter, when a batch left a known amount behind. */
+  starterGal: number | null;
   /** When the status was set. */
   statusAt: string | null;
   /** What is in it now: at most one fill in a tank, any number in the fridge. */

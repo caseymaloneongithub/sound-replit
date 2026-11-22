@@ -1,0 +1,364 @@
+/**
+ * The week's work on the floor (owner, 2026-11-22): "Brewing holds the fermenters, logs
+ * readings, and has a weekly checklist for brewing and draining that I populate. Production
+ * holds the brites and fridge and a weekly checklist for canning and kegging from them."
+ * And: "coordinating checking off a brewing, canning, or kegging task with a production in
+ * the inventory."
+ *
+ * A task is one thing to do on one day: brew a flavor into a fermenter, drain a fermenter
+ * to a brite, can or keg from a tank, clean a tank, or anything else the owner lists.
+ * Checking it off records what was done on the tank map and logs the production in the
+ * inventory (server/floor-tasks.ts). The same list, read ahead, is the week's schedule:
+ * planWeek walks the open tasks day by day and says where the plan can't work, which is
+ * how the brites' availability is checked against the draining ("coordinating brite
+ * availability with draining schedule").
+ */
+import { z } from "zod";
+import { GALLONS_PER_CASE } from "./profitability";
+import { KEG_GALLONS, LEAVES, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type Leaves, type TankMapVessel, type VesselKind } from "./tank-map";
+
+export const TASK_KINDS = ["brew", "drain", "can", "keg", "clean", "other"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+export const TASK_KIND_LABELS: Record<TaskKind, string> = {
+  brew: "Brew",
+  drain: "Drain",
+  can: "Can",
+  keg: "Keg",
+  clean: "Clean",
+  other: "Other",
+};
+
+export const TASK_AREAS = ["brewing", "production"] as const;
+export type TaskArea = (typeof TASK_AREAS)[number];
+export const TASK_AREA_LABELS: Record<TaskArea, string> = { brewing: "Brewing", production: "Production" };
+export const AREA_CHECKLIST_TITLES: Record<TaskArea, string> = { brewing: "Brewing and draining", production: "Canning and kegging" };
+/** The kinds each checklist offers. Kegging is on both: usually from a brite, sometimes straight from a fermenter. */
+export const AREA_KINDS: Record<TaskArea, TaskKind[]> = {
+  brewing: ["brew", "drain", "keg", "clean", "other"],
+  production: ["can", "keg", "clean", "other"],
+};
+
+// Request shapes. Blanks from a form are dropped.
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a day");
+const optionalId = z.string().min(1).nullish().transform((v) => v ?? null);
+const blankToNull = (v: unknown) => (v === "" || v === undefined ? null : v);
+const optionalGallons = z.preprocess(blankToNull, z.coerce.number().finite().min(0).max(9999).nullable());
+const optionalCount = z.preprocess(blankToNull, z.coerce.number().int().min(0).max(10_000).nullable());
+const words = (max: number) => z.string().trim().max(max).nullish().transform((v) => (v ? v : null));
+
+export const taskFieldsSchema = z.object({
+  /** The brewery's calendar day, YYYY-MM-DD. */
+  dueDate: day,
+  kind: z.enum(TASK_KINDS),
+  area: z.enum(TASK_AREAS),
+  /** The tank it is about: brew fills it; drain, can and keg take from it; clean cleans it. */
+  vesselId: optionalId,
+  /** Drain: the brite it goes to, when that is decided. */
+  toVesselId: optionalId,
+  flavorId: optionalId,
+  /** Brew: gallons of fresh tea. Drain: gallons to move, all of it when left out. */
+  gallons: optionalGallons,
+  cases: optionalCount,
+  halfBarrels: optionalCount,
+  sixtels: optionalCount,
+  /** Other: what needs doing. */
+  title: words(120),
+  notes: words(500),
+});
+export type TaskFields = z.infer<typeof taskFieldsSchema>;
+export const TASK_FIELD_NAMES = ["dueDate", "kind", "area", "vesselId", "toVesselId", "flavorId", "gallons", "cases", "halfBarrels", "sixtels", "title", "notes"] as const;
+
+/** What each kind of task has to say before it can be listed; null when it is complete. */
+export function taskProblem(t: TaskFields): string | null {
+  switch (t.kind) {
+    case "brew":
+      if (!t.vesselId) return "Pick the fermenter";
+      if (!t.flavorId) return "Pick a flavor";
+      if (!(t.gallons !== null && t.gallons > 0)) return "How many gallons of fresh tea?";
+      return null;
+    case "drain":
+      return t.vesselId ? null : "Pick the fermenter to drain";
+    case "can":
+      if (!t.vesselId) return "Pick the brite";
+      if (!(t.cases !== null && t.cases > 0)) return "How many cases?";
+      return null;
+    case "keg":
+      if (!t.vesselId) return "Pick where the kegs are filled from";
+      if (!((t.halfBarrels ?? 0) > 0 || (t.sixtels ?? 0) > 0)) return "How many kegs?";
+      return null;
+    case "clean":
+      return t.vesselId ? null : "Pick the tank";
+    case "other":
+      return t.title ? null : "Say what needs doing";
+  }
+}
+
+const when = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.date().optional());
+const maybeNumber = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().finite().min(0).max(9999).optional());
+const maybeCount = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().int().min(0).max(10_000).optional());
+
+/** What the staff confirm when they check a task off: the amounts as they turned out. */
+export const completeInputSchema = z.object({
+  /** Check it off without recording anything: it was already entered another way. */
+  markOnly: z.boolean().optional(),
+  /** When the work was done; now when left out. */
+  at: when,
+  /** Brew: gallons of fresh tea, which is the production. Drain: gallons moved. */
+  gallons: maybeNumber,
+  /** Brew: what the tank holds afterwards, starter included. */
+  tankGallons: maybeNumber,
+  cases: maybeCount,
+  /** Can: gallons taken from the brite; left out, what the cases hold. */
+  gallonsOut: maybeNumber,
+  halfBarrels: maybeCount,
+  sixtels: maybeCount,
+  /** Drain: the brite it went to, when the task didn't say or it changed. */
+  toVesselId: z.string().min(1).optional(),
+  /** What the tank is left as (shared/tank-map.ts LEAVES). */
+  leaves: z.enum(LEAVES).optional(),
+  notes: words(500),
+});
+export type CompleteInput = z.infer<typeof completeInputSchema>;
+
+/** What checking a task off recorded, kept on the task. */
+export type TaskResult = {
+  markOnly?: boolean;
+  gallons?: number;
+  tankGallons?: number;
+  /** Brew: the fresh tea went onto a batch already in the tank. */
+  toppedUp?: boolean;
+  cases?: number;
+  gallonsOut?: number;
+  halfBarrels?: number;
+  sixtels?: number;
+  toVesselName?: string;
+  /** Where the kegs went: the fridge to chill and carbonate, sale stock, or both. */
+  kegsTo?: "fridge" | "sale" | "both";
+  flavorName?: string;
+  recipeTitle?: string | null;
+  /** A production was due, but the flavor has no recipe for that stage: nothing was logged in the inventory. */
+  noRecipe?: boolean;
+  leaves?: Leaves;
+};
+
+export type FloorTask = {
+  id: string;
+  dueDate: string;
+  kind: TaskKind;
+  area: TaskArea;
+  vesselId: string | null;
+  vesselName: string | null;
+  vesselKind: VesselKind | null;
+  toVesselId: string | null;
+  toVesselName: string | null;
+  flavorId: string | null;
+  flavorName: string | null;
+  gallons: number | null;
+  cases: number | null;
+  halfBarrels: number | null;
+  sixtels: number | null;
+  title: string | null;
+  notes: string | null;
+  doneAt: string | null;
+  doneByName: string | null;
+  result: TaskResult | null;
+  fillId: string | null;
+  productionId: string | null;
+  createdAt: string;
+};
+
+export type RecipeTitles = Partial<Record<"brew" | "can" | "keg", string>>;
+
+export type FloorTasksData = {
+  /** The brewery's Monday of the week shown, its seven days, and today, as calendar days. */
+  mondayISO: string;
+  days: string[];
+  today: string;
+  /** The week's tasks, and anything still open from before it. */
+  tasks: FloorTask[];
+  /** The recipe each flavor's brew, canning and kegging is logged against, by flavor id. */
+  recipes: Record<string, RecipeTitles>;
+};
+
+const galWord = (n: number) => `${Number.isInteger(n) ? n : Number(n.toFixed(1))} gal`;
+
+/** Gallons a canning or kegging task takes out of its tank. */
+export const taskGallonsOut = (t: Pick<FloorTask, "cases" | "halfBarrels" | "sixtels">) =>
+  (t.cases ?? 0) * GALLONS_PER_CASE + (t.halfBarrels ?? 0) * KEG_GALLONS.half + (t.sixtels ?? 0) * KEG_GALLONS.sixth;
+
+/** The kegs a task fills, in words: "2 half-barrels and 4 sixtels". */
+export function kegsWord(halves: number | null | undefined, sixths: number | null | undefined): string {
+  const parts: string[] = [];
+  if (halves) parts.push(kegCountWord(halves, "half"));
+  if (sixths) parts.push(kegCountWord(sixths, "sixth"));
+  return parts.join(" and ");
+}
+
+/** A task as the checklist says it. */
+export function taskText(t: FloorTask): string {
+  const flavor = t.flavorName ?? "";
+  switch (t.kind) {
+    case "brew":
+      return `Brew ${flavor}${t.gallons ? `, ${galWord(t.gallons)}` : ""} into ${t.vesselName ?? "a fermenter"}`;
+    case "drain":
+      return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${t.toVesselName ?? "a brite"}`;
+    case "can":
+      return `Can ${flavor ? `${flavor}, ` : ""}${t.cases ?? 0} ${t.cases === 1 ? "case" : "cases"} from ${t.vesselName ?? "a brite"}`;
+    case "keg":
+      if (t.vesselKind === "fridge") {
+        // Out of the fridge kegs go to sale stock: sixtels as they are, or filled from half-barrels.
+        return t.halfBarrels
+          ? `${flavor}: ${kegCountWord(t.sixtels ?? t.halfBarrels * SIXTELS_PER_HALF_BARREL, "sixth")} for sale from ${kegCountWord(t.halfBarrels, "half")} in the fridge`
+          : `${flavor}: ${kegCountWord(t.sixtels ?? 0, "sixth")} from the fridge to sale stock`;
+      }
+      return `Keg ${flavor ? `${flavor}, ` : ""}${kegsWord(t.halfBarrels, t.sixtels) || "kegs"} from ${t.vesselName ?? "a tank"}`;
+    case "clean":
+      return `Clean ${t.vesselName ?? "a tank"}`;
+    case "other":
+      return t.title ?? "Task";
+  }
+}
+
+// ─── The week read ahead ─────────────────────────────────────────────────────────
+
+/** What a tank is on a day of the plan. */
+export type LaneState = "past" | "holding" | "incoming" | "to_clean" | "clean" | "starter" | "free";
+export type LaneDay = { date: string; state: LaneState; flavorName: string | null; gallons: number | null };
+export type Lane = { vesselId: string; vesselName: string; kind: VesselKind; days: LaneDay[] };
+export type WeekPlan = {
+  /** Every tank, day by day, as the open tasks would leave it at the end of each day. */
+  lanes: Lane[];
+  /** Why a task can't go as planned, by task id. */
+  warnings: Record<string, string[]>;
+};
+
+type Sim = { state: "batch" | "clean" | "needs_cleaning" | "starter" | "empty"; flavorName: string | null; gallons: number; planned: boolean };
+
+/**
+ * Walk the open tasks from today to the end of the week shown and say what each tank
+ * would be at the end of each day, and where a task runs into a tank that isn't ready:
+ * a drain into a brite that still holds a batch or hasn't been cleaned, more gallons than
+ * a tank holds, canning more than is there. Tasks overdue count as today's. Nothing here
+ * is recorded; it is the plan as it stands.
+ */
+export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: string[], today: string): WeekPlan {
+  const tanks = vessels.filter((v) => v.kind !== "fridge");
+  const byId = new Map(vessels.map((v) => [v.id, v]));
+  const sim = new Map<string, Sim>(tanks.map((v) => {
+    const f = v.fills[0];
+    const s: Sim = f
+      ? { state: "batch", flavorName: f.flavorName, gallons: f.volumeGal ?? 0, planned: false }
+      : v.status === "clean" ? { state: "clean", flavorName: null, gallons: 0, planned: false }
+      : v.status === "needs_cleaning" ? { state: "needs_cleaning", flavorName: null, gallons: 0, planned: false }
+      : v.status === "starter" ? { state: "starter", flavorName: v.starterFlavorName, gallons: v.starterGal ?? 0, planned: false }
+      : { state: "empty", flavorName: null, gallons: 0, planned: false };
+    return [v.id, s];
+  }));
+  const warnings: Record<string, string[]> = {};
+  const warn = (t: FloorTask, w: string) => {
+    warnings[t.id] = [...(warnings[t.id] ?? []), w];
+  };
+  const last = days[days.length - 1] ?? today;
+  const open = tasks
+    .filter((t) => !t.doneAt)
+    .map((t) => ({ t, on: t.dueDate < today ? today : t.dueDate }))
+    .filter((x) => x.on <= last)
+    .sort((a, b) => a.on.localeCompare(b.on) || a.t.createdAt.localeCompare(b.t.createdAt));
+
+  const apply = (t: FloorTask) => {
+    const v = t.vesselId ? byId.get(t.vesselId) : undefined;
+    const s = v ? sim.get(v.id) : undefined;
+    if (!v || !s) return; // the fridge, or a tank that is gone: nothing to walk
+    switch (t.kind) {
+      case "brew": {
+        const fresh = t.gallons ?? 0;
+        if (s.state === "batch") {
+          if (s.flavorName && t.flavorName && s.flavorName !== t.flavorName) warn(t, `${v.name} still holds ${s.flavorName}.`);
+          s.gallons += fresh; // a second brew onto the same batch
+        } else {
+          if (s.state === "needs_cleaning") warn(t, `${v.name} needs cleaning first.`);
+          if (s.state === "starter" && s.flavorName && t.flavorName && s.flavorName !== t.flavorName) warn(t, `${v.name} holds ${s.flavorName} starter.`);
+          sim.set(v.id, { state: "batch", flavorName: t.flavorName, gallons: fresh + (s.state === "starter" ? s.gallons : 0), planned: true });
+        }
+        const now = sim.get(v.id)!;
+        if (v.capacityGal && now.gallons > v.capacityGal + REMAINDER_GALLONS) warn(t, `${v.name} holds ${galWord(v.capacityGal)}; this makes ${galWord(now.gallons)}.`);
+        return;
+      }
+      case "drain": {
+        if (s.state !== "batch") {
+          warn(t, `${v.name} has nothing to drain.`);
+          return;
+        }
+        const wanted = Math.min(t.gallons ?? s.gallons, s.gallons);
+        const dest = t.toVesselId ? byId.get(t.toVesselId) : undefined;
+        const ds = dest ? sim.get(dest.id) : undefined;
+        let moved = wanted;
+        if (dest && ds) {
+          if (ds.state === "batch") {
+            // It can't go there: the batch stays where it is in the plan.
+            warn(t, `${dest.name} still holds ${galWord(ds.gallons)} of ${ds.flavorName ?? "a batch"}.`);
+            return;
+          }
+          if (ds.state === "needs_cleaning") warn(t, `${dest.name} needs cleaning first.`);
+          if (dest.capacityGal && wanted > dest.capacityGal + REMAINDER_GALLONS) {
+            warn(t, `${dest.name} holds ${galWord(dest.capacityGal)}; ${v.name} has ${galWord(wanted)}.`);
+            moved = dest.capacityGal;
+          }
+          sim.set(dest.id, { state: "batch", flavorName: s.flavorName, gallons: moved, planned: true });
+        } else if (!tanks.some((b) => b.kind === "brite" && ["clean", "empty"].includes(sim.get(b.id)!.state))) {
+          warn(t, "No brite is free that day.");
+        }
+        const left = s.gallons - moved;
+        if (left > REMAINDER_GALLONS) s.gallons = left;
+        else sim.set(v.id, { state: "empty", flavorName: null, gallons: 0, planned: true });
+        return;
+      }
+      case "can":
+      case "keg": {
+        if (s.state !== "batch") {
+          warn(t, `${v.name} has nothing in it to ${t.kind}.`);
+          return;
+        }
+        const out = taskGallonsOut(t);
+        if (out > s.gallons + REMAINDER_GALLONS) warn(t, `${v.name} has only ${galWord(s.gallons)}; this takes ${galWord(out)}.`);
+        const left = s.gallons - out;
+        if (left > REMAINDER_GALLONS) s.gallons = left;
+        else sim.set(v.id, { state: "needs_cleaning", flavorName: null, gallons: 0, planned: true });
+        return;
+      }
+      case "clean": {
+        if (s.state === "batch") warn(t, `${v.name} still holds ${s.flavorName ?? "a batch"}.`);
+        else sim.set(v.id, { state: "clean", flavorName: null, gallons: 0, planned: true });
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  const laneState = (s: Sim): LaneState =>
+    s.state === "batch" ? (s.planned ? "incoming" : "holding")
+      : s.state === "needs_cleaning" ? "to_clean"
+      : s.state === "clean" ? "clean"
+      : s.state === "starter" ? "starter"
+      : "free";
+  const lanes: Lane[] = tanks.map((v) => ({ vesselId: v.id, vesselName: v.name, kind: v.kind, days: [] }));
+  let next = 0;
+  // Days between today and the week shown are walked too, so next week starts from where this one ends.
+  const walk = days.filter((d) => d >= today);
+  const lead = open.filter((x) => walk.length > 0 && x.on < walk[0]);
+  for (const x of lead) apply(x.t);
+  next = lead.length;
+  for (const d of days) {
+    if (d < today) {
+      for (const lane of lanes) lane.days.push({ date: d, state: "past", flavorName: null, gallons: null });
+      continue;
+    }
+    while (next < open.length && open[next].on <= d) apply(open[next++].t);
+    for (const lane of lanes) {
+      const s = sim.get(lane.vesselId)!;
+      lane.days.push({ date: d, state: laneState(s), flavorName: s.flavorName, gallons: s.state === "batch" || s.state === "starter" ? s.gallons : null });
+    }
+  }
+  return { lanes, warnings };
+}
