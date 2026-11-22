@@ -9,13 +9,14 @@
  * Every vessel is drawn where it stands, filled to its level in its flavor's color (the
  * accents the big names wear on Our Kombucha, FLAVOR_ACCENTS), with the date it went in
  * and how long ago that was. Tapping one records a fill, a move to the next vessel,
- * what was packaged or dumped, or kegs out of the fridge. Staff and admins; the server
- * side is server/tank-map.ts, the shapes shared/tank-map.ts.
+ * what was packaged or dumped, or kegs out of the fridge. An empty tank says what it is
+ * good for (owner, 2026-11-22): clean, holding a flavor's starter, or needing cleaning.
+ * Staff and admins; the server side is server/tank-map.ts, the shapes shared/tank-map.ts.
  */
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { formatInTimeZone } from "date-fns-tz";
-import { ArrowRightLeft, Loader2, PackageOpen, Pencil, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { ArrowRightLeft, Droplets, Loader2, PackageOpen, Pencil, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -36,9 +37,11 @@ import {
   VESSEL_KIND_LABELS,
   VESSEL_SHAPES,
   VESSEL_SHAPE_LABELS,
+  VESSEL_STATUS_LABELS,
   defaultVesselShape,
   packagesFromGallons,
   type FillOutcome,
+  type Leaves,
   type TankMapData,
   type TankMapFill,
   type TankMapVessel,
@@ -85,6 +88,34 @@ function packagesWord(gallons: number) {
 /** Kegs in the fridge, with the gallons they hold. */
 const kegsLine = (n: number) => `${n} half-barrel${n === 1 ? "" : "s"} · ${gal(n * HALF_BBL_KEG_GALLONS)}`;
 
+/** An empty tank's status in words: "Clean", "Needs cleaning", "Mist starter"; null when nobody has said. */
+const statusWord = (v: TankMapVessel) =>
+  v.status === "starter" ? `${v.starterFlavorName ?? "Unknown"} starter` : v.status ? VESSEL_STATUS_LABELS[v.status] : null;
+/** How long it has been that way. */
+const sinceWord = (iso: string) => `since ${dateWord(iso)} · ${dayWord(daysSince(iso))}`;
+/** Starter is drawn as a little of its flavor at the bottom of the tank. */
+const STARTER_LEVEL = 0.12;
+
+/** What a tank can be left as when a batch moves on or comes out, given what would stay in it. */
+function leavesOptions(vessel: TankMapVessel, flavorName: string, remaining: number): { value: Leaves; label: string }[] {
+  return [
+    ...(remaining > REMAINDER_GALLONS ? [{ value: "batch" as const, label: `Still ${gal(remaining)} of ${flavorName}` }] : []),
+    // Starter lives in the fermenters.
+    ...(vessel.kind === "fermenter" ? [{ value: "starter" as const, label: `${flavorName} starter` }] : []),
+    { value: "needs_cleaning" as const, label: VESSEL_STATUS_LABELS.needs_cleaning },
+    { value: "clean" as const, label: VESSEL_STATUS_LABELS.clean },
+  ];
+}
+/**
+ * What is preselected: what remains stays the batch; an emptied brite needs cleaning; an
+ * emptied fermenter may or may not hold starter, so that one is asked.
+ */
+function leavesChoice(picked: Leaves | null, options: { value: Leaves }[], vessel: TankMapVessel): Leaves | null {
+  if (picked && options.some((o) => o.value === picked)) return picked;
+  if (options.some((o) => o.value === "batch")) return "batch";
+  return vessel.kind === "fermenter" ? null : "needs_cleaning";
+}
+
 /** Each shape as drawn: where the liquid sits, the vessel's outline, the hardware behind it and over it. */
 const SHAPES: Record<VesselShape, { top: number; bottom: number; body: string; behind?: string; over?: string }> = {
   // A cylinder on a cone, standing on legs.
@@ -114,7 +145,7 @@ const SHAPES: Record<VesselShape, { top: number; bottom: number; body: string; b
 const SHAPE_WORDS: Record<VesselShape, string> = { conical: "conical", pot: "pot", tote: "IBC tote" };
 
 /** The silhouette of a vessel, filled to its level. */
-function TankFigure({ shape, ratio, color }: { shape: VesselShape; ratio: number; color: string | null }) {
+function TankFigure({ shape, ratio, color, faint }: { shape: VesselShape; ratio: number; color: string | null; faint?: boolean }) {
   const clipId = useId();
   const s = SHAPES[shape];
   const level = Math.max(0, Math.min(1, ratio));
@@ -130,7 +161,7 @@ function TankFigure({ shape, ratio, color }: { shape: VesselShape; ratio: number
       <path d={s.body} fill="currentColor" fillOpacity="0.06" />
       {color && level > 0 && (
         <g clipPath={`url(#${clipId})`}>
-          <rect x="0" y={y} width="100" height={s.bottom - y + 2} fill={color} fillOpacity="0.85" />
+          <rect x="0" y={y} width="100" height={s.bottom - y + 2} fill={color} fillOpacity={faint ? "0.55" : "0.85"} />
           <rect x="0" y={y} width="100" height="3" fill="#ffffff" fillOpacity="0.35" />
         </g>
       )}
@@ -146,19 +177,22 @@ function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: () => voi
   const ratio = fill && fill.volumeGal !== null && vessel.capacityGal ? fill.volumeGal / vessel.capacityGal : fill ? 1 : 0;
   const brewed = fill ? fill.brewedAt ?? fill.filledAt : null;
   const shape = vessel.shape ?? defaultVesselShape(vessel.kind, vessel.capacityGal);
+  // An empty tank shows what it is good for; one holding starter wears that flavor, dashed.
+  const starterColor = !fill && vessel.status === "starter" && vessel.starterFlavorName ? accentFor(vessel.starterFlavorName) : null;
+  const status = fill ? null : statusWord(vessel);
   return (
     <button
       type="button"
       onClick={onOpen}
-      className="flex h-full w-full flex-col items-center rounded-xl border-2 bg-card p-3 text-left shadow-sm transition hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      style={{ borderColor: color ?? undefined }}
+      className={`flex h-full w-full flex-col items-center rounded-xl border-2 bg-card p-3 text-left shadow-sm transition hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${starterColor ? "border-dashed" : ""}`}
+      style={{ borderColor: color ?? starterColor ?? undefined }}
       data-testid={`vessel-${vessel.id}`}
     >
       <div className="flex w-full items-baseline justify-between gap-2">
         <span className="text-base font-semibold">{vessel.name}</span>
         <span className="text-xs text-muted-foreground">{vessel.capacityGal ? gal(vessel.capacityGal) : VESSEL_KIND_LABELS[vessel.kind]}</span>
       </div>
-      <TankFigure shape={shape} ratio={ratio} color={color} />
+      <TankFigure shape={shape} ratio={fill ? ratio : starterColor ? STARTER_LEVEL : 0} color={color ?? starterColor} faint={!fill} />
       {/* The text block has room for the longest case (name, amount, two dated lines), so every
           tile is the same height whatever is in it, and an empty one lines up with a full one. */}
       {fill ? (
@@ -175,9 +209,17 @@ function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: () => voi
           )}
         </div>
       ) : (
-        <div className="flex min-h-[5rem] flex-col items-center justify-center text-center">
-          <div className="text-sm font-medium text-muted-foreground">Empty</div>
-          <div className="text-xs text-muted-foreground">Tap to fill</div>
+        <div className="flex min-h-[5rem] w-full flex-col items-center justify-center text-center" data-testid={`status-${vessel.id}`}>
+          {vessel.status === "starter" ? (
+            <div className="max-w-full truncate text-base font-semibold leading-tight" style={{ color: starterColor ?? undefined }}>{status}</div>
+          ) : vessel.status === "clean" ? (
+            <div className="text-sm font-semibold text-emerald-700 dark:text-emerald-400">{status}</div>
+          ) : vessel.status === "needs_cleaning" ? (
+            <div className="text-sm font-semibold text-amber-700 dark:text-amber-400">{status}</div>
+          ) : (
+            <div className="text-sm font-medium text-muted-foreground">Empty</div>
+          )}
+          <div className="text-xs text-muted-foreground">{vessel.status && vessel.statusAt ? sinceWord(vessel.statusAt) : vessel.status ? "" : "No status yet"}</div>
         </div>
       )}
     </button>
@@ -236,18 +278,19 @@ function FlavorDot({ name }: { name: string }) {
   return <span className="mr-1.5 inline-block h-2.5 w-2.5 rounded-full align-middle" style={{ background: accentFor(name) }} aria-hidden="true" />;
 }
 
-/** The planning view: what to brew next, what is ready to package, what is kegged. */
+/**
+ * What is fermenting, what is ready to package, what is kegged. Which tank to brew into
+ * next is not said here: that turns on which are clean and which hold starter (owner,
+ * 2026-11-22), and each empty tank says that about itself.
+ */
 function Summary({ vessels }: { vessels: TankMapVessel[] }) {
   const fermenters = vessels.filter((v) => v.kind === "fermenter");
   const brites = vessels.filter((v) => v.kind === "brite");
   const fridges = vessels.filter((v) => v.kind === "fridge");
-  const emptyFermenters = fermenters.filter((v) => v.fills.length === 0);
   const fullBrites = brites.filter((v) => v.fills.length > 0);
-  const emptyBrites = brites.filter((v) => v.fills.length === 0);
   const kegsByFlavor = new Map<string, number>();
   for (const f of fridges.flatMap((v) => v.fills)) kegsByFlavor.set(f.flavorName, (kegsByFlavor.get(f.flavorName) ?? 0) + (f.kegs ?? 0));
   const kegTotal = Array.from(kegsByFlavor.values()).reduce((s, n) => s + n, 0);
-  const names = (vs: TankMapVessel[]) => vs.map((v) => v.name).join(", ");
   return (
     <div className="grid gap-3 md:grid-cols-3">
       <Card data-testid="summary-fermenting">
@@ -259,9 +302,6 @@ function Summary({ vessels }: { vessels: TankMapVessel[] }) {
             ))}
             {fermenters.every((v) => !v.fills.length) && <li className="text-muted-foreground">Nothing fermenting</li>}
           </ul>
-          <p className="mt-2 text-sm font-medium">
-            {emptyFermenters.length ? `Brew next into ${names(emptyFermenters)}` : fermenters.length ? "Every fermenter is full" : ""}
-          </p>
         </CardContent>
       </Card>
       <Card data-testid="summary-package">
@@ -276,7 +316,6 @@ function Summary({ vessels }: { vessels: TankMapVessel[] }) {
             ))}
             {!fullBrites.length && <li className="text-muted-foreground">Nothing in the brites</li>}
           </ul>
-          <p className="mt-2 text-sm font-medium">{emptyBrites.length ? `Empty: ${names(emptyBrites)}` : brites.length ? "Every brite is full" : ""}</p>
         </CardContent>
       </Card>
       <Card data-testid="summary-kegs">
@@ -313,8 +352,10 @@ function RecentActivity({ recent }: { recent: TankMapFill[] }) {
         out.push({ at: f.filledAt, text: `${f.vesselName} filled with ${whatWentIn}`, flavor: f.flavorName, key: `${f.id}-in` });
       }
       if (f.emptiedAt && f.outcome && f.outcome !== "moved") {
-        const verb: Record<Exclude<FillOutcome, "moved">, string> = { packaged: "packaged", delivered: "out of", dumped: "dumped", other: "emptied" };
-        const text = f.outcome === "delivered" ? `${what} out of ${f.vesselName}` : `${what} ${verb[f.outcome]} from ${f.vesselName}`;
+        const verb: Record<Exclude<FillOutcome, "moved">, string> = { packaged: "packaged", delivered: "out of", dumped: "dumped", other: "emptied", starter: "kept as starter" };
+        const text = f.outcome === "delivered" ? `${what} out of ${f.vesselName}`
+          : f.outcome === "starter" ? `${what} kept as starter in ${f.vesselName}`
+          : `${what} ${verb[f.outcome]} from ${f.vesselName}`;
         out.push({ at: f.emptiedAt, text, flavor: f.flavorName, key: `${f.id}-out` });
       }
     }
@@ -343,11 +384,11 @@ function RecentActivity({ recent }: { recent: TankMapFill[] }) {
 type Mode = "view" | "fill" | "edit" | "move" | "empty";
 type Action = { method: string; url: string; body?: unknown; done: string };
 
-function FlavorSelect({ value, onChange, flavors }: { value: string; onChange: (id: string) => void; flavors: TankMapData["flavors"] }) {
+function FlavorSelect({ value, onChange, flavors, testId = "select-flavor" }: { value: string; onChange: (id: string) => void; flavors: TankMapData["flavors"]; testId?: string }) {
   const active = flavors.filter((f) => f.isActive || f.id === value);
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger data-testid="select-flavor"><SelectValue placeholder="Flavor" /></SelectTrigger>
+      <SelectTrigger data-testid={testId}><SelectValue placeholder="Flavor" /></SelectTrigger>
       <SelectContent>
         {active.map((f) => (
           <SelectItem key={f.id} value={f.id}>
@@ -356,6 +397,76 @@ function FlavorSelect({ value, onChange, flavors }: { value: string; onChange: (
         ))}
       </SelectContent>
     </Select>
+  );
+}
+
+/** "After this, FV2 is": what the tank is left as when a batch moves on or comes out. */
+function LeavesPicker({ vessel, options, value, onPick }: {
+  vessel: TankMapVessel;
+  options: { value: Leaves; label: string }[];
+  value: Leaves | null;
+  onPick: (v: Leaves) => void;
+}) {
+  return (
+    <div className="space-y-1" data-testid="leaves-picker">
+      <Label>After this, {vessel.name} is</Label>
+      <div className="flex flex-wrap gap-2">
+        {options.map((o) => (
+          <Button key={o.value} type="button" size="sm" variant={value === o.value ? "default" : "outline"} onClick={() => onPick(o.value)} data-testid={`leaves-${o.value}`}>
+            {o.label}
+          </Button>
+        ))}
+      </div>
+      {value === null && <p className="text-xs text-muted-foreground">Pick one, so the map knows whether {vessel.name} can be brewed into.</p>}
+    </div>
+  );
+}
+
+/** An empty tank's status, and the three things it can be set to. */
+function StatusControl({ vessel, flavors, pending, onSet }: {
+  vessel: TankMapVessel;
+  flavors: TankMapData["flavors"];
+  pending: boolean;
+  onSet: (body: Record<string, unknown>, done: string) => void;
+}) {
+  const [pickStarter, setPickStarter] = useState(false);
+  const [flavorId, setFlavorId] = useState(vessel.starterFlavorId ?? "");
+  const starterName = flavors.find((f) => f.id === flavorId)?.name;
+  return (
+    <div className="space-y-2 rounded-lg border p-3" data-testid="status-control">
+      <div className="flex items-baseline justify-between gap-2">
+        <Label>Status</Label>
+        <span className="text-xs text-muted-foreground" data-testid="text-status-now">
+          {vessel.status ? `${statusWord(vessel)}${vessel.statusAt ? `, ${sinceWord(vessel.statusAt)}` : ""}` : "Not set yet"}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant={vessel.status === "clean" && !pickStarter ? "default" : "outline"} disabled={pending}
+          onClick={() => onSet({ status: "clean" }, `${vessel.name} is clean`)} data-testid="status-clean">
+          {VESSEL_STATUS_LABELS.clean}
+        </Button>
+        <Button type="button" size="sm" variant={vessel.status === "needs_cleaning" && !pickStarter ? "default" : "outline"} disabled={pending}
+          onClick={() => onSet({ status: "needs_cleaning" }, `${vessel.name} needs cleaning`)} data-testid="status-needs_cleaning">
+          {VESSEL_STATUS_LABELS.needs_cleaning}
+        </Button>
+        <Button type="button" size="sm" variant={vessel.status === "starter" || pickStarter ? "default" : "outline"} disabled={pending}
+          onClick={() => setPickStarter(true)} data-testid="status-starter">
+          {VESSEL_STATUS_LABELS.starter}
+        </Button>
+      </div>
+      {pickStarter && (
+        <div className="flex items-end gap-2">
+          <div className="flex-1 space-y-1">
+            <Label>Starter flavor</Label>
+            <FlavorSelect value={flavorId} onChange={setFlavorId} flavors={flavors} testId="select-starter-flavor" />
+          </div>
+          <Button type="button" disabled={!flavorId || pending}
+            onClick={() => onSet({ status: "starter", flavorId }, `${vessel.name} holds ${starterName ?? "its"} starter`)} data-testid="button-save-starter">
+            Save
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -370,7 +481,8 @@ function FillForm({ vessel, flavors, initial, lastGal, pending, onSubmit, onCanc
   onCancel?: () => void;
 }) {
   const isFridge = vessel.kind === "fridge";
-  const [flavorId, setFlavorId] = useState(initial?.flavorId ?? "");
+  // A tank holding starter most likely takes that flavor next.
+  const [flavorId, setFlavorId] = useState(initial?.flavorId ?? (vessel.status === "starter" ? vessel.starterFlavorId ?? "" : ""));
   const [date, setDate] = useState(initial ? inputDate(initial.filledAt) : todayInput());
   const [brewed, setBrewed] = useState(initial ? inputDate(initial.brewedAt) : "");
   const [amount, setAmount] = useState(
@@ -453,14 +565,19 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
   const n = Number(amount);
   const movedGal = to?.kind === "fridge" ? n * HALF_BBL_KEG_GALLONS : n;
   const remaining = have - movedGal;
-  const ok = !!to && Number.isFinite(n) && n > 0 && movedGal <= have + REMAINDER_GALLONS;
+  const amountOk = !!to && Number.isFinite(n) && n > 0 && movedGal <= have + REMAINDER_GALLONS;
+  // What the tank it leaves is afterwards (owner, 2026-11-22: clean, holding starter, to be cleaned).
+  const [picked, setPicked] = useState<Leaves | null>(null);
+  const leavesList = leavesOptions(vessel, fill.flavorName, Number.isFinite(n) ? remaining : 0);
+  const leaves = leavesChoice(picked, leavesList, vessel);
+  const ok = amountOk && leaves !== null;
   return (
     <form
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault();
         if (!ok || !to) return;
-        onSubmit({ toVesselId: to.id, movedAt: fromInput(date), ...(to.kind === "fridge" ? { kegs: n } : { volumeGal: n }), notes: notes.trim() || null });
+        onSubmit({ toVesselId: to.id, movedAt: fromInput(date), ...(to.kind === "fridge" ? { kegs: n } : { volumeGal: n }), leaves, notes: notes.trim() || null });
       }}
     >
       <div className="space-y-1">
@@ -485,14 +602,13 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
           <Input id="move-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
       </div>
-      <p className="text-sm text-muted-foreground">
-        {have > 0 && (remaining > REMAINDER_GALLONS
-          ? `${vessel.name} keeps ${gal(remaining)}.`
-          : movedGal > have + REMAINDER_GALLONS
-            ? `${vessel.name} only has ${gal(have)}.`
-            : `${vessel.name} will be empty.`)}
-        {to?.kind === "fridge" && " A half-barrel is 15.5 gallons."}
-      </p>
+      {((have > 0 && movedGal > have + REMAINDER_GALLONS) || to?.kind === "fridge") && (
+        <p className="text-sm text-muted-foreground">
+          {have > 0 && movedGal > have + REMAINDER_GALLONS && `${vessel.name} only has ${gal(have)}. `}
+          {to?.kind === "fridge" && "A half-barrel is 15.5 gallons."}
+        </p>
+      )}
+      <LeavesPicker vessel={vessel} options={leavesList} value={leaves} onPick={setPicked} />
       <div className="space-y-1">
         <Label htmlFor="move-notes">Notes</Label>
         <Textarea id="move-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
@@ -524,15 +640,20 @@ function EmptyForm({ fill, vessel, pending, onSubmit, onCancel }: {
   const [date, setDate] = useState(todayInput());
   const [notes, setNotes] = useState("");
   const n = Number(amount);
-  const ok = Number.isFinite(n) && n > 0 && n <= have + slack;
+  const amountOk = Number.isFinite(n) && n > 0 && n <= have + slack;
   const remaining = have - n;
+  // A tank says what it is afterwards; the fridge has no status.
+  const [picked, setPicked] = useState<Leaves | null>(null);
+  const leavesList = isFridge ? [] : leavesOptions(vessel, fill.flavorName, Number.isFinite(n) ? remaining : 0);
+  const leaves = isFridge ? undefined : leavesChoice(picked, leavesList, vessel);
+  const ok = amountOk && leaves !== null;
   return (
     <form
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault();
         if (!ok) return;
-        onSubmit({ outcome, emptiedAt: fromInput(date), ...(isFridge ? { kegs: n } : { volumeGal: n }), notes: notes.trim() || null });
+        onSubmit({ outcome, emptiedAt: fromInput(date), ...(isFridge ? { kegs: n } : { volumeGal: n, leaves }), notes: notes.trim() || null });
       }}
     >
       <div className="flex flex-wrap gap-2">
@@ -552,10 +673,21 @@ function EmptyForm({ fill, vessel, pending, onSubmit, onCancel }: {
           <Input id="empty-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
       </div>
-      <p className="text-sm text-muted-foreground">
-        {remaining > slack ? `${isFridge ? kegWord(Math.round(remaining)) : gal(remaining)} stay${isFridge && Math.round(remaining) !== 1 ? "" : "s"} in ${vessel.name}.` : n > have + slack ? `${vessel.name} only has ${isFridge ? kegWord(have) : gal(have)}.` : `${vessel.name} will be empty.`}
-        {!isFridge && outcome === "packaged" && n > 0 && ` ${packagesWord(n)}.`}
-      </p>
+      {isFridge ? (
+        <p className="text-sm text-muted-foreground">
+          {remaining > 0 ? `${kegWord(Math.round(remaining))} stay${Math.round(remaining) !== 1 ? "" : "s"} in ${vessel.name}.` : n > have ? `${vessel.name} only has ${kegWord(have)}.` : `${vessel.name} will be empty.`}
+        </p>
+      ) : (
+        <>
+          {(n > have + slack || (outcome === "packaged" && n > 0)) && (
+            <p className="text-sm text-muted-foreground">
+              {n > have + slack && `${vessel.name} only has ${gal(have)}. `}
+              {outcome === "packaged" && n > 0 && `${packagesWord(n)}.`}
+            </p>
+          )}
+          <LeavesPicker vessel={vessel} options={leavesList} value={leaves ?? null} onPick={setPicked} />
+        </>
+      )}
       <div className="space-y-1">
         <Label htmlFor="empty-notes">Notes</Label>
         <Textarea id="empty-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={outcome === "packaged" ? "Cases and kegs filled" : ""} />
@@ -651,11 +783,13 @@ function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel | null;
   const [mode, setMode] = useState<Mode>("view");
   const [target, setTarget] = useState<TankMapFill | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmStarter, setConfirmStarter] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
   useEffect(() => {
     setMode("view");
     setTarget(null);
     setConfirmRemove(null);
+    setConfirmStarter(null);
     setSettings(false);
   }, [vessel?.id]);
 
@@ -677,7 +811,7 @@ function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel | null;
   const isFridge = vessel.kind === "fridge";
   const tankFill = isFridge ? null : vessel.fills[0] ?? null;
   const pending = act.isPending;
-  const start = (m: Mode, f: TankMapFill | null) => { setMode(m); setTarget(f); setConfirmRemove(null); };
+  const start = (m: Mode, f: TankMapFill | null) => { setMode(m); setTarget(f); setConfirmRemove(null); setConfirmStarter(null); };
   // What went into this vessel last time is the best guess for the next batch. A part split
   // off a fill is recorded against the same vessel and is not a batch, and a figure above
   // the vessel's size (its size was corrected since) is not offered.
@@ -694,6 +828,17 @@ function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel | null;
         <PackageOpen className="mr-1.5 h-4 w-4" />{isFridge ? "Kegs out" : "Packaged or dumped"}
       </Button>
       <Button size="sm" variant="outline" onClick={() => start("edit", f)} data-testid="button-edit"><Pencil className="mr-1.5 h-4 w-4" />Edit</Button>
+      {/* What is left of a batch can become the fermenter's starter: the batch ends and the tank says so. */}
+      {vessel.kind === "fermenter" && (confirmStarter === f.id ? (
+        <Button size="sm" variant="secondary" disabled={pending} data-testid="button-starter-confirm"
+          onClick={() => act.mutate({ method: "POST", url: `/api/tank-map/fills/${f.id}/empty`, body: { outcome: "starter" }, done: `${vessel.name} holds ${f.flavorName} starter` })}>
+          Yes, what's left is starter
+        </Button>
+      ) : (
+        <Button size="sm" variant="outline" onClick={() => { setConfirmStarter(f.id); setConfirmRemove(null); }} data-testid="button-starter">
+          <Droplets className="mr-1.5 h-4 w-4" />Keep as starter
+        </Button>
+      ))}
       {confirmRemove === f.id ? (
         <Button size="sm" variant="destructive" disabled={pending} onClick={() => act.mutate({ method: "DELETE", url: `/api/tank-map/fills/${f.id}`, done: "Removed" })} data-testid="button-remove-confirm">
           Yes, it was never there
@@ -728,10 +873,20 @@ function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel | null;
             onSubmit={(body) => act.mutate({ method: "PATCH", url: `/api/tank-map/vessels/${vessel.id}`, body, done: "Vessel saved" })} />
         )}
 
-        {/* A tank: one thing at a time. */}
+        {/* A tank: one thing at a time. Empty, it says what it is good for, and can be filled. */}
         {!isFridge && !tankFill && mode !== "fill" && (
-          <FillForm vessel={vessel} flavors={data.flavors} initial={null} lastGal={lastGal} pending={pending}
-            onSubmit={(body) => act.mutate({ method: "POST", url: `/api/tank-map/vessels/${vessel.id}/fills`, body, done: `${vessel.name} filled` })} />
+          <div className="space-y-4">
+            <StatusControl key={`${vessel.id}-${vessel.status ?? "none"}-${vessel.starterFlavorId ?? ""}`} vessel={vessel} flavors={data.flavors} pending={pending}
+              onSet={(body, done) => act.mutate({ method: "PATCH", url: `/api/tank-map/vessels/${vessel.id}/status`, body, done })} />
+            <div className="space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">New batch</div>
+              {vessel.status === "needs_cleaning" && (
+                <p className="text-sm text-amber-700 dark:text-amber-400" data-testid="text-needs-cleaning">{vessel.name} is marked as needing cleaning.</p>
+              )}
+              <FillForm vessel={vessel} flavors={data.flavors} initial={null} lastGal={lastGal} pending={pending}
+                onSubmit={(body) => act.mutate({ method: "POST", url: `/api/tank-map/vessels/${vessel.id}/fills`, body, done: `${vessel.name} filled` })} />
+            </div>
+          </div>
         )}
         {!isFridge && tankFill && mode === "view" && (
           <div className="space-y-3">
@@ -797,7 +952,7 @@ export default function TankMapPage() {
           <div>
             <h1 className="text-2xl font-bold" data-testid="text-page-title">Tank Map</h1>
             <p className="text-sm text-muted-foreground">
-              What's in the fermenters, the brite tanks and the keg fridge. Tap a vessel to record what went in, moved on or came out.
+              What's in the fermenters, the brite tanks and the keg fridge. Tap a vessel to record what went in, moved on or came out, or to say whether an empty tank is clean, holding starter or waiting to be cleaned.
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground">

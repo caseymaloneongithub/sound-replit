@@ -9,6 +9,10 @@
  * transaction, carrying the brew date along; moving or taking out less than a vessel
  * holds leaves the rest there, with the part that left recorded as its own closed fill
  * so the history stays complete.
+ *
+ * An empty tank has a status (owner, 2026-11-22): clean, holding a flavor's starter, or
+ * needing cleaning. The staff say which when a batch leaves, or on the tank itself; a
+ * tank whose batch went with nothing said needs cleaning.
  */
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -22,17 +26,21 @@ import {
   fillInputSchema,
   fillUpdateSchema,
   moveInputSchema,
+  vesselStatusSchema,
   vesselUpdateSchema,
   defaultVesselShape,
   type FillOutcome,
+  type Leaves,
   type TankMapData,
   type TankMapFill,
   type VesselKind,
   type VesselShape,
+  type VesselStatus,
 } from "@shared/tank-map";
 
 type Middleware = (req: any, res: any, next: any) => unknown;
 type Querier = Pick<typeof db, "select">;
+type Updater = Pick<typeof db, "update">;
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -59,6 +67,17 @@ async function openFillsIn(q: Querier, vesselId: string) {
 
 /** A fill's size in gallons, whichever way it is counted. */
 const fillGallons = (f: Pick<VesselFill, "volumeGal" | "kegs">) => num(f.volumeGal) ?? (f.kegs ?? 0) * HALF_BBL_KEG_GALLONS;
+
+/**
+ * What a tank is once its batch has gone: what the staff said it was left as, and
+ * "needs cleaning" when they said nothing. Starter is the flavor that was in it.
+ */
+async function leaveTank(q: Updater, vesselId: string, leaves: Leaves | undefined, flavorId: string, at: Date) {
+  const status: VesselStatus = leaves === "starter" || leaves === "clean" ? leaves : "needs_cleaning";
+  await q.update(vessels)
+    .set({ status, starterFlavorId: status === "starter" ? flavorId : null, statusAt: at })
+    .where(eq(vessels.id, vesselId));
+}
 
 export function registerTankMapRoutes(
   app: Express,
@@ -113,6 +132,10 @@ export function registerTankMapRoutes(
             shape: v.kind === "fridge" ? null : (v.shape as VesselShape | null) ?? defaultVesselShape(v.kind as VesselKind, num(v.capacityGal)),
             displayOrder: v.displayOrder,
             notes: v.notes,
+            status: v.kind === "fridge" ? null : (v.status as VesselStatus | null) ?? null,
+            starterFlavorId: v.kind !== "fridge" && v.status === "starter" ? v.starterFlavorId : null,
+            starterFlavorName: v.kind !== "fridge" && v.status === "starter" && v.starterFlavorId ? flavorName.get(v.starterFlavorId) ?? null : null,
+            statusAt: v.kind === "fridge" ? null : iso(v.statusAt),
             fills: openFills.filter((f) => f.vesselId === v.id).map(shape),
           })),
         flavors: flavorRows,
@@ -256,7 +279,10 @@ export function registerTankMapRoutes(
           fromFillId: source.id,
           createdByUserId: userId(req),
         });
-        if (have > 0 && remaining > REMAINDER_GALLONS) {
+        // What is left stays the batch it was unless the staff said the tank is now
+        // something else (holding starter, to be cleaned, clean): then the batch ends here.
+        const keepsBatch = body.leaves === undefined || body.leaves === "batch";
+        if (have > 0 && remaining > REMAINDER_GALLONS && keepsBatch) {
           // Part of it moved; the rest stays where it was.
           await tx.update(vesselFills)
             .set(source.kegs !== null
@@ -265,6 +291,7 @@ export function registerTankMapRoutes(
             .where(eq(vesselFills.id, source.id));
         } else {
           await tx.update(vesselFills).set({ emptiedAt: movedAt, outcome: "moved", updatedAt: now }).where(eq(vesselFills.id, source.id));
+          if (from && from.kind !== "fridge") await leaveTank(tx, from.id, body.leaves, source.flavorId, movedAt);
         }
       });
       res.json({ ok: true });
@@ -285,10 +312,23 @@ export function registerTankMapRoutes(
         if (fill.emptiedAt) throw new HttpError(409, "That batch has already left its vessel. Reload the map.");
         const emptiedAt = body.emptiedAt ?? new Date();
         const now = new Date();
+        const [vessel] = await tx.select().from(vessels).where(eq(vessels.id, fill.vesselId));
+        // The tank this is in; the fridge has no status.
+        const tank = vessel && vessel.kind !== "fridge" ? vessel : null;
+        if (body.outcome === "starter") {
+          // Nothing leaves: what is in the tank is its starter from here on, and the batch ends.
+          if (!tank) throw new HttpError(400, "Only a tank holds starter.");
+          await tx.update(vesselFills).set({ emptiedAt, outcome: "starter", updatedAt: now }).where(eq(vesselFills.id, fill.id));
+          await leaveTank(tx, tank.id, "starter", fill.flavorId, emptiedAt);
+          return;
+        }
+        // What is left stays the batch it was unless the staff said the tank is now something else.
+        const leaves = tank ? body.leaves : undefined;
+        const keepsBatch = leaves === undefined || leaves === "batch";
         const partialKegs = fill.kegs !== null && body.kegs !== undefined && body.kegs !== null && body.kegs < fill.kegs ? body.kegs : null;
         const have = num(fill.volumeGal);
         const partialGal = have !== null && body.volumeGal !== undefined && body.volumeGal !== null && body.volumeGal < have - REMAINDER_GALLONS ? body.volumeGal : null;
-        if (partialKegs !== null || partialGal !== null) {
+        if ((partialKegs !== null || partialGal !== null) && keepsBatch) {
           if (partialKegs !== null && !(partialKegs > 0)) throw new HttpError(400, "How many kegs went out?");
           if (partialGal !== null && !(partialGal > 0)) throw new HttpError(400, "How many gallons went out?");
           // The part that left becomes its own closed fill, so the history has it; the rest stays.
@@ -314,12 +354,16 @@ export function registerTankMapRoutes(
             .where(eq(vesselFills.id, fill.id));
           return;
         }
+        if (partialGal !== null && !(partialGal > 0)) throw new HttpError(400, "How many gallons went out?");
         await tx.update(vesselFills).set({
           emptiedAt,
           outcome: body.outcome,
+          // The batch ends at what came out; what stayed behind is the tank's status now.
+          ...(partialGal !== null ? { volumeGal: galText(partialGal) } : {}),
           notes: body.notes ? (fill.notes ? `${fill.notes}\n${body.notes}` : body.notes) : fill.notes,
           updatedAt: now,
         }).where(eq(vesselFills.id, fill.id));
+        if (tank) await leaveTank(tx, tank.id, leaves, fill.flavorId, emptiedAt);
       });
       res.json({ ok: true });
     } catch (e) {
@@ -358,6 +402,29 @@ export function registerTankMapRoutes(
       res.json({ ok: true });
     } catch (e) {
       sendError(res, e, "Couldn't remove it");
+    }
+  });
+
+  // What an empty tank is good for: clean, holding a flavor's starter, or to be cleaned.
+  app.patch("/api/tank-map/vessels/:id/status", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    const parsed = vesselStatusSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
+    const body = parsed.data;
+    try {
+      const [vessel] = await db.select().from(vessels).where(eq(vessels.id, req.params.id));
+      if (!vessel || !vessel.isActive) throw new HttpError(404, "No such vessel");
+      if (vessel.kind === "fridge") throw new HttpError(400, "The fridge has no status.");
+      if ((await openFillsIn(db, vessel.id)).length) throw new HttpError(409, `${vessel.name} has a batch in it. Its status shows once it is empty.`);
+      let starterFlavorId: string | null = null;
+      if (body.status === "starter") {
+        const [flavor] = await db.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId ?? ""));
+        if (!flavor) throw new HttpError(400, "Pick the starter's flavor");
+        starterFlavorId = flavor.id;
+      }
+      await db.update(vessels).set({ status: body.status, starterFlavorId, statusAt: new Date() }).where(eq(vessels.id, vessel.id));
+      res.json({ ok: true });
+    } catch (e) {
+      sendError(res, e, "Couldn't save the status");
     }
   });
 

@@ -16,6 +16,11 @@ CREATE TABLE IF NOT EXISTS vessels (
 -- How a vessel is drawn: 'conical' | 'pot' | 'tote' (owner, 2026-11-16: "Our brite tanks are
 -- conical. Our small fermenters are pots. The large fermenter is an IBC tote.").
 ALTER TABLE vessels ADD COLUMN IF NOT EXISTS shape text;
+-- What an empty tank is good for (owner, 2026-11-22: "Clean, with {{flavor}} starter, Needs
+-- cleaning"): 'clean' | 'starter' (with its flavor) | 'needs_cleaning', null until someone says.
+ALTER TABLE vessels ADD COLUMN IF NOT EXISTS status text;
+ALTER TABLE vessels ADD COLUMN IF NOT EXISTS starter_flavor_id varchar REFERENCES flavors(id);
+ALTER TABLE vessels ADD COLUMN IF NOT EXISTS status_at timestamptz;
 CREATE TABLE IF NOT EXISTS vessel_fills (
   id varchar PRIMARY KEY DEFAULT gen_random_uuid(),
   vessel_id varchar NOT NULL REFERENCES vessels(id),

@@ -50,8 +50,30 @@ export function packagesFromGallons(gallons: number) {
   };
 }
 
-/** How a fill left its vessel. "moved" is set by a move; the rest are what the staff pick. */
-export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other"] as const;
+/**
+ * What an empty tank is good for (owner, 2026-11-22: "We are actually constrained by which
+ * tanks are cleaned, which are holding starter. Maybe we need statuses. Clean, with
+ * {{flavor}} starter, Needs cleaning"). A tank keeps its status while a batch is in it and
+ * shows it again once it is empty; a tank nobody has said anything about has none.
+ */
+export const VESSEL_STATUSES = ["clean", "starter", "needs_cleaning"] as const;
+export type VesselStatus = (typeof VESSEL_STATUSES)[number];
+export const VESSEL_STATUS_LABELS: Record<VesselStatus, string> = {
+  clean: "Clean",
+  starter: "Holding starter",
+  needs_cleaning: "Needs cleaning",
+};
+
+/**
+ * What a tank is left as when a batch moves on or comes out. "batch" keeps what remains as
+ * the batch it was; the others end the batch and set the tank's status. Left out, what
+ * remains stays a batch, and a tank left with nothing needs cleaning.
+ */
+export const LEAVES = ["batch", "starter", "needs_cleaning", "clean"] as const;
+export type Leaves = (typeof LEAVES)[number];
+
+/** How a fill left its vessel. "moved" is set by a move; the rest are what the staff pick. "starter": what was left of it became the tank's starter. */
+export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter"] as const;
 export type FillOutcome = (typeof FILL_OUTCOMES)[number];
 export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   moved: "Moved",
@@ -59,6 +81,7 @@ export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   delivered: "Kegs out",
   dumped: "Dumped",
   other: "Emptied",
+  starter: "Kept as starter",
 };
 
 // Request shapes. Dates arrive as ISO strings (or nothing, meaning now); blanks are dropped.
@@ -91,20 +114,34 @@ export const moveInputSchema = z.object({
   volumeGal: gallons.nullish(),
   /** Into the fridge: half-barrel kegs filled. */
   kegs: kegCount.nullish(),
+  /** What the tank it left is now. */
+  leaves: z.enum(LEAVES).optional(),
   notes: note,
 });
 export type MoveInput = z.infer<typeof moveInputSchema>;
 
 export const emptyInputSchema = z.object({
-  outcome: z.enum(["packaged", "delivered", "dumped", "other"]),
+  /** "starter": nothing leaves; what is in the tank becomes its starter. */
+  outcome: z.enum(["packaged", "delivered", "dumped", "other", "starter"]),
   emptiedAt: when,
   /** Tanks: gallons out; fewer than the fill holds leaves the rest in the tank. */
   volumeGal: gallons.nullish(),
   /** The fridge: kegs out; fewer than the fill holds leaves the rest. */
   kegs: kegCount.nullish(),
+  /** What the tank is now. */
+  leaves: z.enum(LEAVES).optional(),
   notes: note,
 });
 export type EmptyInput = z.infer<typeof emptyInputSchema>;
+
+export const vesselStatusSchema = z
+  .object({
+    status: z.enum(VESSEL_STATUSES),
+    /** The starter's flavor, when the tank holds starter. */
+    flavorId: z.string().min(1).nullish(),
+  })
+  .refine((v) => v.status !== "starter" || !!v.flavorId, { message: "Pick the starter's flavor" });
+export type VesselStatusInput = z.infer<typeof vesselStatusSchema>;
 
 export const vesselUpdateSchema = z.object({
   name: z.string().trim().min(1, "Give it a name").max(40).optional(),
@@ -148,6 +185,13 @@ export type TankMapVessel = {
   shape: VesselShape | null;
   displayOrder: number;
   notes: string | null;
+  /** What the tank is good for while it is empty; null when nobody has said, and for the fridge. */
+  status: VesselStatus | null;
+  /** The starter it holds, when status is "starter". */
+  starterFlavorId: string | null;
+  starterFlavorName: string | null;
+  /** When the status was set. */
+  statusAt: string | null;
   /** What is in it now: at most one fill in a tank, any number in the fridge. */
   fills: TankMapFill[];
 };

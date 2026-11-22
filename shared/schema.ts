@@ -1348,6 +1348,11 @@ export const vessels = pgTable("vessels", {
   capacityGal: decimal("capacity_gal", { precision: 6, scale: 2 }), // gallons; null for the fridge
   // How it is drawn: 'conical' | 'pot' | 'tote'; null draws the kind's usual shape (shared/tank-map.ts defaultVesselShape).
   shape: text("shape"),
+  // What an empty tank is good for: 'clean' | 'starter' | 'needs_cleaning'; null until someone says
+  // (owner, 2026-11-22). Kept while a batch is in the tank and shown again once it is empty.
+  status: text("status"),
+  starterFlavorId: varchar("starter_flavor_id").references(() => flavors.id), // the starter it holds, when status is 'starter'
+  statusAt: timestamp("status_at", { withTimezone: true }),
   displayOrder: integer("display_order").notNull().default(0),
   isActive: boolean("is_active").notNull().default(true),
   notes: text("notes"),
