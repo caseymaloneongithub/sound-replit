@@ -13,11 +13,15 @@ import { ShoppingCart, Check, ArrowLeft } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { flavorOptionLabel, FLAVOR_ACCENTS } from "@/lib/flavor-display";
+import { FLAVOR_PHOTOS } from "@/lib/site-photos";
 import { packagesForFlavor, type ShopProduct, type FlavorPackage } from "@/lib/flavor-shop";
 import { SubscribeOptions } from "@/components/subscribe-options";
 import { Footer } from "@/components/layout/footer";
 
 type CartItemWithProduct = RetailCartItem & { retailProduct: ShopProduct };
+
+/** A picture on the flavor page: one of our photographs (which come in several sizes) or one set on the Flavors admin page. */
+type GalleryImage = { src: string; srcSet?: string; thumb: string; alt: string };
 
 const flavorInStock = (f: Flavor) => !(f as Flavor & { soldOut?: boolean }).soldOut;
 
@@ -170,7 +174,18 @@ export default function ShopFlavor() {
     );
   }
 
-  const images = flavor ? ([flavor.primaryImageUrl, flavor.secondaryImageUrl].filter(Boolean) as string[]) : [];
+  // The pictures, in the order they are offered: the can as the shop wall shows it, our
+  // own photographs of the flavor when it was in the shoot (2026-11-28), then the second
+  // picture from the Flavors admin page, which is the label for the canned flavors.
+  const adminImage = (src: string | null, alt: string): GalleryImage[] => (src ? [{ src, thumb: src, alt }] : []);
+  const images: GalleryImage[] = flavor
+    ? [
+        ...adminImage(flavor.primaryImageUrl, `${flavor.name} kombucha`),
+        ...(FLAVOR_PHOTOS[flavor.name]?.gallery ?? []),
+        ...adminImage(flavor.secondaryImageUrl, `${flavor.name} kombucha, another view`),
+      ]
+    : [];
+  const shown = images[Math.min(imageIndex, images.length - 1)];
   const accent = flavor ? FLAVOR_ACCENTS[flavor.name] : undefined;
   const canSubscribe = product != null && Number(product.subscriptionDiscount ?? 0) > 0;
 
@@ -191,28 +206,36 @@ export default function ShopFlavor() {
                 hero with the story beside the photo. */}
             <div className="grid md:grid-cols-2 gap-5 md:gap-12 items-center">
               <div>
-                <div className="bg-card border rounded-md p-3 md:p-4 flex items-center justify-center">
-                  {images.length > 0 ? (
+                {/* The frame keeps one height whatever is in it, so stepping through
+                    pictures of different shapes doesn't move the page. */}
+                <div className="bg-card border rounded-md p-3 md:p-4 flex items-center justify-center h-[13.5rem] md:h-96">
+                  {shown && (
                     <img
-                      src={images[Math.min(imageIndex, images.length - 1)]}
-                      alt={`${flavor.name} kombucha`}
-                      className="max-h-48 md:max-h-[22rem] w-auto max-w-full object-contain"
+                      key={shown.src}
+                      src={shown.src}
+                      srcSet={shown.srcSet}
+                      sizes={shown.srcSet ? "(min-width: 768px) 28rem, 92vw" : undefined}
+                      alt={shown.alt}
+                      className="max-h-full w-auto max-w-full object-contain rounded-sm"
                       data-testid={`image-flavor-${flavor.id}`}
                     />
-                  ) : (
-                    <div className="h-40 md:h-64" />
                   )}
                 </div>
+                {/* Small pictures rather than dots, so it is plain there are photographs to look at. */}
                 {images.length > 1 && (
                   <div className="flex justify-center gap-2 mt-3">
-                    {images.map((_, idx) => (
+                    {images.map((image, idx) => (
                       <button
                         key={idx}
+                        type="button"
                         onClick={() => setImageIndex(idx)}
-                        className={`w-2.5 h-2.5 rounded-full transition-all ${idx === imageIndex ? "bg-primary" : "bg-muted-foreground/30"}`}
-                        aria-label={`Photo ${idx + 1}`}
+                        className={`h-14 w-14 overflow-hidden rounded-md border bg-card transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${shown === image ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : "opacity-70 hover:opacity-100"}`}
+                        aria-label={`Picture ${idx + 1} of ${images.length}: ${image.alt}`}
+                        aria-pressed={shown === image}
                         data-testid={`button-image-dot-${idx}`}
-                      />
+                      >
+                        <img src={image.thumb} alt="" loading="lazy" className="h-full w-full object-cover" />
+                      </button>
                     ))}
                   </div>
                 )}

@@ -1,14 +1,20 @@
 import { useState } from "react";
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
-import fishermensTerminal from "@assets/stock_images/fishermens_terminal_ballard.jpg"; // Fishermen's Terminal, Ballard (Unsplash, free commercial use)
 import { Footer } from "@/components/layout/footer";
+import { SitePhoto } from "@/components/site-photo";
+import { PHOTOS } from "@/lib/site-photos";
 import { useAuth } from "@/hooks/use-auth";
 
 // The can lineup (owner, 2026-09-10): ONE art-directed image of all six cans —
 // saved as attached_assets/cans/lineup.png and served at /brand-assets/cans —
 // referenced by URL so a missing file hides the section instead of breaking the build.
 const CAN_LINEUP_URL = "/brand-assets/cans/lineup.webp";
+
+// The photograph that tops each lane: it runs to the card's edges, a short strip on a
+// phone (the lanes are stacked there, and the buttons should stay close) and taller beside each other.
+const LANE_PHOTO = "-mx-6 -mt-6 mb-5 aspect-[5/2] md:aspect-[16/9] overflow-hidden rounded-t-lg bg-muted";
+const LANE_PHOTO_SIZES = "(min-width: 768px) 31rem, 100vw";
 
 export default function Home() {
   // Drives the two audience lanes: a signed-in wholesale customer gets reorder shortcuts,
@@ -20,24 +26,31 @@ export default function Home() {
   return (
     <div className="min-h-screen bg-background">
       {/* Hero (2026-09-09 redesign): the photograph carries it — the logo lives in the
-          header now, so no more giant logo over a heavy overlay. Just a whisper of
-          scrim at the bottom for the tagline. */}
+          header now, so no more giant logo over a heavy overlay. Since 2026-11-28 the
+          photograph is our own: the six cans on the beach, in place of a stock harbor
+          view. The frame grows with the page so the row of cans always has sand under
+          it for the two buttons, and the scrim is only as tall as the buttons need.
+          The focus sits the row a little below the middle (owner, 2026-11-28: "a little
+          lower in the frame"): the big near cans keep clear of the top edge, and the
+          small far ones, which are the ones above the buttons, still end well above them. */}
       <div
-        className="relative h-[20rem] md:h-[32rem] bg-cover bg-center"
-        style={{ backgroundImage: `url(${fishermensTerminal})` }}
+        className="relative h-[22rem] md:h-[min(42vw,calc(100vh_-_14rem))] md:min-h-[32rem] overflow-hidden bg-muted"
         data-testid="hero"
       >
+        <SitePhoto photo={PHOTOS.lineupBeach} sizes="100vw" focus="50% 70%" eager className="absolute inset-0 h-full w-full object-cover" data-testid="image-hero" />
         <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/55 via-black/20 to-transparent">
-          <div className="max-w-7xl mx-auto px-6 pb-10 pt-24 text-white">
-            <div className="flex flex-wrap gap-3">
-              <Button asChild size="lg" data-testid="button-hero-shop">
+          <div className="max-w-7xl mx-auto px-4 md:px-6 pb-4 md:pb-10 pt-12 text-white">
+            {/* One row at every width: on a narrow phone the two share it instead of
+                wrapping, since a second row would climb over the cans. */}
+            <div className="flex gap-3">
+              <Button asChild size="lg" className="flex-1 px-3 sm:flex-none sm:px-8" data-testid="button-hero-shop">
                 <Link href="/shop">Shop kombucha</Link>
               </Button>
               <Button
                 asChild
                 size="lg"
                 variant="outline"
-                className="bg-transparent border-white/70 text-white hover:bg-white/10 hover:text-white"
+                className="flex-1 px-3 sm:flex-none sm:px-8 bg-transparent border-white/70 text-white hover:bg-white/10 hover:text-white"
                 data-testid="button-hero-flavors"
               >
                 <Link href="/our-kombucha">Meet the flavors</Link>
@@ -55,6 +68,9 @@ export default function Home() {
           {/* Trade lane — SECOND on phones (2026-09-11 review): the home shopper
               is the mobile majority and shouldn't scroll past the trade pitch. */}
           <div className="order-2 md:order-none bg-card border border-card-border rounded-lg p-6 flex flex-col shadow-[0_10px_24px_-16px_hsl(189_56%_27%/0.35)]" data-testid="lane-wholesale">
+            <div className={LANE_PHOTO}>
+              <SitePhoto photo={PHOTOS.trayCarried} sizes={LANE_PHOTO_SIZES} focus="50% 72%" className="h-full w-full object-cover" data-testid="image-lane-wholesale" />
+            </div>
             <p className="text-xs font-semibold tracking-wider uppercase text-cedar">For shops, cafés &amp; restaurants</p>
             {user?.role === "wholesale_customer" ? (
               <>
@@ -89,6 +105,9 @@ export default function Home() {
 
           {/* Home lane — first on phones */}
           <div className="order-1 md:order-none bg-card border border-card-border rounded-lg p-6 flex flex-col shadow-[0_10px_24px_-16px_hsl(189_56%_27%/0.35)]" data-testid="lane-retail">
+            <div className={LANE_PHOTO}>
+              <SitePhoto photo={PHOTOS.coolerBeach} sizes={LANE_PHOTO_SIZES} focus="50% 62%" className="h-full w-full object-cover" data-testid="image-lane-retail" />
+            </div>
             <p className="text-xs font-semibold tracking-wider uppercase text-cedar">For your fridge</p>
             {user && user.role !== "wholesale_customer" ? (
               <>

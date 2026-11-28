@@ -7,9 +7,9 @@ import { Badge } from "@/components/ui/badge";
 import { Image as ImageIcon } from "lucide-react";
 import { flavorOptionLabel, FLAVOR_ACCENTS } from "@/lib/flavor-display";
 import { packagesForFlavor, availabilityChips, type ShopProduct } from "@/lib/flavor-shop";
-import fishermensTerminal from "@assets/stock_images/fishermens_terminal_ballard.jpg"; // Fishermen's Terminal, Ballard (Unsplash, free commercial use)
-import logo from "@assets/text-stacked-black_1762299663824.png";
 import { Footer } from "@/components/layout/footer";
+import { SitePhoto } from "@/components/site-photo";
+import { PHOTOS } from "@/lib/site-photos";
 
 /**
  * Flavor-first shop grid (owner, 2026-09-12, from the approved mockup): customers
@@ -54,19 +54,11 @@ export default function ShopFlavors() {
     <div className="min-h-screen bg-background">
       {/* Compact on phones (2026-09-11 review): the tall banner pushed the first
           card ~1,350px down at 390px wide. Flavors come first on mobile; the
-          photographic banner stays for desktop. */}
-      <div
-        className="relative h-36 md:h-96 bg-cover bg-center flex items-center justify-center"
-        style={{ backgroundImage: `linear-gradient(rgba(20, 50, 60, 0.45), rgba(20, 50, 60, 0.6)), url(${fishermensTerminal})` }}
-      >
-        <div className="text-center text-white px-4">
-          <img
-            src={logo}
-            alt="Puget Sound Kombucha Co."
-            className="h-20 md:h-48 mx-auto"
-            style={{ filter: 'brightness(0) invert(1)' }}
-          />
-        </div>
+          photographic banner stays for desktop. Since 2026-11-28 the photograph is
+          our own (a cooler of cans on the beach) and is shown as it is: the logo is
+          in the header, so nothing sits on top of the cans. */}
+      <div className="relative h-36 md:h-[min(26vw,28rem)] overflow-hidden bg-muted" data-testid="shop-banner">
+        <SitePhoto photo={PHOTOS.coolerBeach} sizes="100vw" focus="50% 56%" eager className="absolute inset-0 h-full w-full object-cover" data-testid="image-shop-banner" />
       </div>
 
       <div id="shop" className="container mx-auto px-4 py-8 scroll-mt-4">

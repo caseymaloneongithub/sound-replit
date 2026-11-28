@@ -8,6 +8,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { SitePhoto } from "@/components/site-photo";
+import { PHOTOS } from "@/lib/site-photos";
 
 /**
  * Public "become a stockist" application.
@@ -102,6 +104,11 @@ export default function WholesaleApply() {
           about your business and we'll set you up with wholesale pricing and a delivery
           schedule.
         </p>
+      </div>
+
+      {/* What arrives (2026-11-28): the trays as they are delivered. */}
+      <div className="aspect-[16/9] sm:aspect-[16/7] overflow-hidden rounded-lg bg-muted">
+        <SitePhoto photo={PHOTOS.traysBallardLocks} sizes="(min-width: 768px) 45rem, 100vw" focus="50% 68%" eager className="h-full w-full object-cover" data-testid="image-apply" />
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">

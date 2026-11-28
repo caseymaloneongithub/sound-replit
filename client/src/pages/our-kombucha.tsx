@@ -3,7 +3,9 @@ import { useQuery } from "@tanstack/react-query";
 import type { Flavor } from "@shared/schema";
 import { Button } from "@/components/ui/button";
 import { Footer } from "@/components/layout/footer";
+import { SitePhoto } from "@/components/site-photo";
 import { FLAVOR_ACCENTS } from "@/lib/flavor-display";
+import { FLAVOR_PHOTOS } from "@/lib/site-photos";
 import { packagesForFlavor, availabilityChips, type ShopProduct } from "@/lib/flavor-shop";
 
 // "Mixed" is the variety-pack pseudo-flavor the shop uses for assorted cases. It is a real
@@ -15,6 +17,10 @@ const VARIETY_PSEUDO_FLAVORS = new Set(["Mixed"]);
  * Our Kombucha (2026-09-09, second pass): alternating stack — each flavor gets a full
  * row with the can (or photo) on one side and its name writ large on the other, sides
  * swapping as you scroll. Hairline rules between rows.
+ *
+ * Since 2026-11-28 a flavor that was in the photo shoot shows its photograph here, out
+ * in the world; the shop wall keeps the plain can. A flavor without one (Hummingbrew)
+ * shows the picture from the Flavors admin page, as before.
  */
 export default function OurKombucha() {
   const { data: flavors, isLoading } = useQuery<Flavor[]>({
@@ -62,7 +68,17 @@ export default function OurKombucha() {
               data-testid={`flavor-card-${flavor.id}`}
             >
               <div className={i % 2 === 1 ? "md:order-2" : undefined}>
-                {flavor.primaryImageUrl && (
+                {FLAVOR_PHOTOS[flavor.name]?.feature ? (
+                  <div className="mx-auto aspect-[4/5] w-full max-w-sm overflow-hidden rounded-lg bg-muted">
+                    <SitePhoto
+                      photo={FLAVOR_PHOTOS[flavor.name].feature!.photo}
+                      focus={FLAVOR_PHOTOS[flavor.name].feature!.focus}
+                      sizes="(min-width: 768px) 24rem, 100vw"
+                      className="h-full w-full object-cover"
+                      data-testid={`flavor-image-${flavor.id}`}
+                    />
+                  </div>
+                ) : flavor.primaryImageUrl ? (
                   <img
                     src={flavor.primaryImageUrl}
                     alt={`${flavor.name} kombucha`}
@@ -70,7 +86,7 @@ export default function OurKombucha() {
                     className="mx-auto max-h-[24rem] w-auto max-w-full object-contain rounded-md"
                     data-testid={`flavor-image-${flavor.id}`}
                   />
-                )}
+                ) : null}
               </div>
               <div className={i % 2 === 1 ? "md:order-1 md:text-right" : undefined}>
                 {flavor.flavorProfile && (
