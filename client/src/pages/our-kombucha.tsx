@@ -50,7 +50,7 @@ export default function OurKombucha() {
       <section className="container mx-auto px-4 py-12">
         <div className="max-w-2xl mx-auto text-center mb-6">
           <p className="text-xs font-semibold uppercase tracking-[0.3em] text-cedar">Our kombucha</p>
-          <h1 className="text-4xl font-bold mt-2 mb-3" data-testid="text-flavors-title">The flavors</h1>
+          <h1 className="text-4xl font-bold mt-2 mb-3" data-testid="text-flavors-title">The Flavors</h1>
           <p className="text-muted-foreground">
             Small-batch kombucha brewed in Seattle from real tea, fruit, herbs and spices.
           </p>
