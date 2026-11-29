@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { format, startOfDay, startOfWeek, endOfWeek, addWeeks, subWeeks, addDays, isWithinInterval, getDay, getDate, getMonth, eachDayOfInterval } from "date-fns";
 import { StaffLayout } from "@/components/staff/staff-layout";
-import { isTaskDueInWeek, getTaskDueDateInWeek } from "@/lib/checklist-recurrence";
+import { isTaskDueInWeek, getTaskDueDateInWeek, findCompletion } from "@/lib/checklist-recurrence";
+import { useOverdueChecklist } from "@/hooks/use-overdue-checklist";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -458,64 +459,25 @@ export default function AdminChecklist() {
     },
   });
 
-  // Calculate prior weeks range (4 weeks back from current week start)
-  const currentWeekStart = startOfWeek(new Date(), { weekStartsOn: 0 });
-  const priorWeeksStart = subWeeks(currentWeekStart, 4);
-  const priorWeeksEnd = subWeeks(currentWeekStart, 1); // End of last week (day before current week)
-  const priorStartString = format(priorWeeksStart, "yyyy-MM-dd");
-  const priorEndString = format(endOfWeek(priorWeeksEnd, { weekStartsOn: 0 }), "yyyy-MM-dd");
-
-  // Fetch completions from prior 4 weeks to check for overdue tasks
-  const { data: priorCompletions = [] } = useQuery<AdminTaskCompletion[]>({
-    queryKey: ["/api/admin-tasks/completions/by-week", priorStartString, priorEndString],
-    queryFn: async () => {
-      const res = await fetch(`/api/admin-tasks/completions/by-week?start=${priorStartString}&end=${priorEndString}`);
-      if (!res.ok) throw new Error("Failed to fetch prior completions");
-      return res.json();
-    },
-  });
-
-  // Calculate overdue tasks from prior weeks
-  const overdueTasks: { task: AdminTask; dueDate: Date; weekLabel: string }[] = [];
-  
-  // Check each of the prior 4 weeks for incomplete tasks
-  for (let i = 1; i <= 4; i++) {
-    const priorWeekStart = subWeeks(currentWeekStart, i);
-    const priorWeekEnd = endOfWeek(priorWeekStart, { weekStartsOn: 0 });
-    
-    tasks.forEach((task) => {
-      if (!task.isActive) return;
-      if (!isTaskDueInWeek(task, priorWeekStart, priorWeekEnd)) return;
-      
-      const dueDate = getTaskDueDateInWeek(task, priorWeekStart, priorWeekEnd);
-      if (!dueDate) return;
-      
-      // Check if this task instance was completed
-      const wasCompleted = priorCompletions.some((c) => {
-        const completionDate = startOfDay(new Date(c.instanceDate));
-        return c.taskId === task.id && completionDate.getTime() === startOfDay(dueDate).getTime();
-      });
-      
-      if (!wasCompleted) {
-        overdueTasks.push({
-          task,
-          dueDate,
-          weekLabel: `${format(priorWeekStart, "MMM d")} - ${format(priorWeekEnd, "MMM d")}`,
-        });
-      }
-    });
-  }
+  // Everything that came due before this week and was never checked off, oldest first.
+  // It stays here until it is checked off: nothing drops off with age (owner, 2026-11-29).
+  // The sidebar's count is the same list (hooks/use-overdue-checklist).
+  const thisYear = new Date().getFullYear();
+  const overdueTasks = useOverdueChecklist().map(({ task, dueDate }) => ({
+    task,
+    dueDate,
+    // The year only when it isn't this one, so a miss carried over New Year reads plainly.
+    dueLabel: format(dueDate, dueDate.getFullYear() === thisYear ? "MMM d" : "MMM d, yyyy"),
+    weekLabel: `${format(startOfWeek(dueDate, { weekStartsOn: 0 }), "MMM d")} - ${format(endOfWeek(dueDate, { weekStartsOn: 0 }), "MMM d")}`,
+  }));
 
   // Tasks due within the selected week with completion status
   const tasksForWeek: TaskWithCompletionAndDueDate[] = tasks
     .filter((task) => task.isActive && isTaskDueInWeek(task, weekStart, weekEnd))
     .map((task) => {
       const dueDate = getTaskDueDateInWeek(task, weekStart, weekEnd) || weekStart;
-      // Find completion that matches this task AND instance date
-      const completion = completions.find((c) => {
-        const completionDate = startOfDay(new Date(c.instanceDate));
-        return c.taskId === task.id && completionDate.getTime() === startOfDay(dueDate).getTime();
-      });
+      // The check-off recorded for this task on this due date, whatever time zone ticked it.
+      const completion = findCompletion(completions, task.id, dueDate);
       return {
         ...task,
         dueDate,
@@ -662,9 +624,10 @@ export default function AdminChecklist() {
             <AlertTitle>Incomplete Tasks from Prior Weeks</AlertTitle>
             <AlertDescription>
               <p className="mb-2">
-                You have {overdueTasks.length} incomplete task{overdueTasks.length !== 1 ? "s" : ""} from previous weeks:
+                You have {overdueTasks.length} incomplete task{overdueTasks.length !== 1 ? "s" : ""} from previous weeks.{" "}
+                {overdueTasks.length !== 1 ? "They stay" : "It stays"} here until checked off.
               </p>
-              <ul className="space-y-1.5 max-h-40 overflow-y-auto">
+              <ul className="space-y-1.5 max-h-72 overflow-y-auto">
                 {overdueTasks.map((item, idx) => (
                   <li key={`${item.task.id}-${idx}`} className="text-sm flex items-start gap-2">
                     {/* Check it off right here — no paging back to the week it belongs to.
@@ -681,7 +644,7 @@ export default function AdminChecklist() {
                     <span>
                       <span className="font-medium">{item.task.title}</span>
                       <span className="text-muted-foreground ml-1">
-                        (Due {format(item.dueDate, "MMM d")} - Week of {item.weekLabel})
+                        (Due {item.dueLabel} - Week of {item.weekLabel})
                       </span>
                     </span>
                   </li>

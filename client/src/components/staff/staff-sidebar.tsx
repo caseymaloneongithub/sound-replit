@@ -1,6 +1,4 @@
 import { Link, useLocation } from "wouter";
-import { useQuery } from "@tanstack/react-query";
-import { endOfWeek, format, startOfDay, startOfWeek, subWeeks } from "date-fns";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -35,8 +33,7 @@ import {
   Navigation, Truck, TrendingUp } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { useNewContactCount } from "@/components/staff/contact-requests-panel";
-import { isTaskDueInWeek, getTaskDueDateInWeek } from "@/lib/checklist-recurrence";
-import type { AdminTask, AdminTaskCompletion } from "@shared/schema";
+import { useOverdueChecklist } from "@/hooks/use-overdue-checklist";
 
 interface NavItem {
   title: string;
@@ -62,44 +59,12 @@ interface NavSection {
 }
 
 /**
- * Overdue checklist items across the prior 4 weeks — same queries and the same recurrence
- * rules as the Weekly Checklist page (shared via lib/checklist-recurrence), so the badge
- * and the page always agree.
+ * Checklist tasks that came due before this week and were never checked off: the very
+ * list the Weekly Checklist page shows (hooks/use-overdue-checklist), so the badge and
+ * the page always agree.
  */
 function useOverdueChecklistCount(): number {
-  const currentWeekStart = startOfWeek(new Date(), { weekStartsOn: 0 });
-  const priorStart = format(subWeeks(currentWeekStart, 4), "yyyy-MM-dd");
-  const priorEnd = format(endOfWeek(subWeeks(currentWeekStart, 1), { weekStartsOn: 0 }), "yyyy-MM-dd");
-
-  const { data: tasks = [] } = useQuery<AdminTask[]>({
-    queryKey: ["/api/admin-tasks"],
-    staleTime: 5 * 60_000,
-  });
-  const { data: priorCompletions = [] } = useQuery<AdminTaskCompletion[]>({
-    queryKey: ["/api/admin-tasks/completions/by-week", priorStart, priorEnd],
-    queryFn: async () => {
-      const res = await fetch(`/api/admin-tasks/completions/by-week?start=${priorStart}&end=${priorEnd}`);
-      if (!res.ok) throw new Error("Failed to fetch prior completions");
-      return res.json();
-    },
-    staleTime: 60_000,
-  });
-
-  let count = 0;
-  for (let i = 1; i <= 4; i++) {
-    const weekStart = subWeeks(currentWeekStart, i);
-    const weekEnd = endOfWeek(weekStart, { weekStartsOn: 0 });
-    for (const task of tasks) {
-      if (!task.isActive || !isTaskDueInWeek(task, weekStart, weekEnd)) continue;
-      const due = getTaskDueDateInWeek(task, weekStart, weekEnd);
-      if (!due) continue;
-      const done = priorCompletions.some(
-        (c) => c.taskId === task.id && startOfDay(new Date(c.instanceDate)).getTime() === startOfDay(due).getTime()
-      );
-      if (!done) count++;
-    }
-  }
-  return count;
+  return useOverdueChecklist().length;
 }
 
 interface StaffSidebarProps {
