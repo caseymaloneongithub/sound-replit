@@ -8,6 +8,7 @@ import { resumeUnfinishedCampaigns, startCampaignScheduler } from "./campaigns";
 import { startOpsDigestCron } from "./ops-events";
 import { startMaterialStockAlertCron } from "./material-alerts";
 import { startInvoiceReminderCron } from "./invoice-reminders";
+import { startDriveExportCron } from "./drive-export";
 
 const app = express();
 
@@ -73,6 +74,8 @@ app.use((req, res, next) => {
     startMaterialStockAlertCron();
     // Overdue wholesale invoice reminders (owner, 2026-10-07), mid-morning.
     startInvoiceReminderCron();
+    // Nightly sales export to Google Drive (owner, 2026-11-29), after the billing run.
+    startDriveExportCron();
   }
 
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {

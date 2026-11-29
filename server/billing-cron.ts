@@ -18,7 +18,7 @@ const STALE_LOCK_MINUTES = 30;
  * re-prices an existing subscriber. Falls back to the current discounted price for
  * rows created before unitPriceAtSignup existed.
  */
-function resolveUnitPrice(item: {
+export function resolveUnitPrice(item: {
   unitPriceAtSignup?: string | null;
   retailProduct: { price: string; subscriptionDiscount?: string | number | null } | null;
 }): number {

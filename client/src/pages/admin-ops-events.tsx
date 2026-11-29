@@ -3,6 +3,7 @@ import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { StaffLayout } from "@/components/staff/staff-layout";
+import { DriveExportCard } from "@/components/drive-export-card";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -94,6 +95,8 @@ export default function AdminOpsEvents() {
             {openAlerts > 0 && <span className="ml-2 font-medium text-red-700" data-testid="text-open-alerts">{openAlerts} open alert{openAlerts === 1 ? "" : "s"}</span>}
           </p>
         </div>
+
+        <DriveExportCard />
 
         <Card>
           <CardHeader className="pb-3">
