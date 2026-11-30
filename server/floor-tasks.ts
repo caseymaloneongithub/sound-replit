@@ -7,9 +7,11 @@
  * checking off a brewing, canning, or kegging task with a production in the inventory"):
  * in one transaction it records what happened on the map and logs the production the
  * recipe stands for, so materials are drawn and finished stock added by the same tap.
- *   brew   fills the fermenter (or adds to the batch already in it) and logs the Brew
- *          recipe for the fresh tea ("Brew prod is fresh tea"); the tank's total can be
- *          more, the starter being in it.
+ *   brew   fills the fermenter and logs the Brew recipe for the fresh tea ("Brew prod is
+ *          fresh tea"); the tank's total can be more, the starter being in it. Into a tank
+ *          that still holds that flavor it starts a new batch, and what was there ends as
+ *          its starter (owner, 2026-11-30); or, when the staff say so, it is more of the
+ *          batch already there.
  *   drain  moves the batch to a brite.
  *   can    takes the gallons out of the brite and logs the Can recipe for the cases.
  *   keg    from a brite: sixtels go to sale stock (the Keg recipe), half-barrels to the
@@ -33,6 +35,8 @@ import { GALLONS_PER_CASE } from "@shared/profitability";
 import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type KegSize, type VesselKind } from "@shared/tank-map";
 import {
   TASK_FIELD_NAMES,
+  breweryDay,
+  brewStartsNewBatch,
   completeInputSchema,
   taskFieldsSchema,
   taskProblem,
@@ -109,34 +113,49 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
         if (total < fresh - REMAINDER_GALLONS) throw new HttpError(400, "The tank can't hold less than what was brewed.");
         if (cap && total > cap + REMAINDER_GALLONS) throw new HttpError(400, `${vessel.name} holds ${fmtGal(cap)} gal.`);
       };
+      if (batch && batch.flavorId !== task.flavorId) throw new HttpError(409, `${vessel.name} holds another flavor. Drain it first.`);
+      const inTank = batch ? num(batch.volumeGal) ?? 0 : 0;
+      // The tank already holds this flavor: the fresh tea starts a new batch with what is
+      // there as its starter, or it is more of the batch that is there. The staff say which
+      // when they check the brew off; when nothing is said, the rule the dialog and the
+      // week's plan use decides (shared/floor-tasks.ts brewStartsNewBatch).
+      const toppedUp = !!batch && (body.onto
+        ? body.onto === "batch"
+        : !brewStartsNewBatch({ since: breweryDay(batch.filledAt), gallons: inTank, gallonsIn: num(batch.volumeGalIn) }, breweryDay(at)));
       let fillId: string;
       let tankGallons: number;
-      let toppedUp = false;
-      if (batch) {
-        // A second brew onto the batch already in the tank: the same batch, more of it.
-        if (batch.flavorId !== task.flavorId) throw new HttpError(409, `${vessel.name} holds another flavor. Drain it first.`);
-        const now = num(batch.volumeGal) ?? 0;
-        tankGallons = body.tankGallons ?? now + fresh;
+      let starterGallons = 0;
+      if (batch && toppedUp) {
+        // Another brew onto the batch already in the tank: the same batch, more of it, with the brew date it had.
+        tankGallons = body.tankGallons ?? inTank + fresh;
         fits(tankGallons);
         await tx.update(vesselFills).set({
           volumeGal: galText(tankGallons),
-          volumeGalIn: galText((num(batch.volumeGalIn) ?? now) + (tankGallons - now)),
+          volumeGalIn: galText((num(batch.volumeGalIn) ?? inTank) + (tankGallons - inTank)),
           updatedAt: new Date(),
         }).where(eq(vesselFills.id, batch.id));
         fillId = batch.id;
-        toppedUp = true;
       } else {
-        // Onto the starter the tank holds, when it is this flavor's.
-        const starter = vessel.status === "starter" && vessel.starterFlavorId === task.flavorId ? num(vessel.starterGal) ?? 0 : 0;
-        tankGallons = body.tankGallons ?? fresh + starter;
+        // A new batch, brewed now: onto what the last batch left in the tank, or onto the
+        // starter the tank is marked as holding when it is this flavor's.
+        starterGallons = batch ? inTank : vessel.status === "starter" && vessel.starterFlavorId === task.flavorId ? num(vessel.starterGal) ?? 0 : 0;
+        tankGallons = body.tankGallons ?? fresh + starterGallons;
         fits(tankGallons);
+        if (batch) {
+          // The batch that was in the tank ends here, kept as starter. Never before it began.
+          const began = new Date(batch.filledAt);
+          await emptyFill(tx, batch.id, { outcome: "starter", emptiedAt: at < began ? began : at, notes: null }, by);
+        }
         const fill = await fillVessel(tx, vessel.id, { flavorId: task.flavorId, filledAt: at, volumeGal: tankGallons, notes }, by);
         fillId = fill.id;
       }
       // The production is the fresh tea (owner, 2026-11-22: "Brew prod is fresh tea").
       const logged = await logProduction(tx, task.flavorId, "brew", fresh, at, `${vessel.name}, from the brewing checklist`);
       return {
-        result: { gallons: fresh, tankGallons, toppedUp, recipeTitle: logged.recipeTitle, noRecipe: !logged.productionId },
+        result: {
+          gallons: fresh, tankGallons, toppedUp, ...(starterGallons > 0 ? { starterGallons } : {}),
+          recipeTitle: logged.recipeTitle, noRecipe: !logged.productionId,
+        },
         fillId,
         productionId: logged.productionId,
       };

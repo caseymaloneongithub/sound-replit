@@ -25,10 +25,12 @@ import {
   AREA_CHECKLIST_TITLES,
   AREA_KINDS,
   TASK_KIND_LABELS,
+  brewStartsNewBatch,
   kegsWord,
   taskGallonsOut,
   taskProblem,
   taskText,
+  type BrewOnto,
   type FloorTask,
   type FloorTasksData,
   type TaskArea,
@@ -47,6 +49,7 @@ import {
   dateWord,
   fromInput,
   gal,
+  inputDate,
   leavesChoice,
   leavesOptions,
   timeWord,
@@ -91,8 +94,10 @@ function doneLine(t: FloorTask): string {
   const who = `Done ${t.doneAt ? `${dateWord(t.doneAt)}, ${timeWord(t.doneAt)}` : ""}${t.doneByName ? ` by ${t.doneByName}` : ""}`;
   if (r.markOnly) return `${who} · marked done, nothing recorded`;
   let what = "";
-  if (t.kind === "brew") what = `${gal(r.gallons ?? 0)} brewed, ${gal(r.tankGallons ?? 0)} in the tank`;
-  else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
+  if (t.kind === "brew") {
+    const onto = r.starterGallons ? ` onto ${gal(r.starterGallons)} of starter` : r.toppedUp ? ", added to the batch" : "";
+    what = `${gal(r.gallons ?? 0)} brewed${onto}, ${gal(r.tankGallons ?? 0)} in the tank`;
+  } else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
   else if (t.kind === "can") what = `${r.cases ?? 0} cases, ${gal(r.gallonsOut ?? 0)}`;
   else if (t.kind === "keg") {
     what = t.vesselKind === "fridge"
@@ -337,6 +342,12 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   // Brew: the fresh tea, and what the tank holds afterwards.
   const [fresh, setFresh] = useState(task.gallons !== null ? String(task.gallons) : "");
   const [totalTyped, setTotalTyped] = useState<string | null>(null);
+  // Brew into a tank that already holds the flavor: what is there is this batch's starter,
+  // or it is the batch and this is more of it. The staff's pick, else the rule's.
+  const [ontoPicked, setOntoPicked] = useState<BrewOnto | null>(null);
+  const brewInto = task.kind === "brew" && batch && batch.flavorId === task.flavorId ? batch : null;
+  const onto: BrewOnto | null = !brewInto ? null
+    : ontoPicked ?? (brewStartsNewBatch({ since: inputDate(brewInto.filledAt), gallons: brewInto.volumeGal ?? 0, gallonsIn: brewInto.volumeGalIn }, date || todayInput()) ? "starter" : "batch");
   // Drain: where to, and how much.
   const emptyBrites = map.vessels.filter((v) => v.kind === "brite" && v.fills.length === 0);
   const [toId, setToId] = useState(() =>
@@ -361,19 +372,21 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   if (!vessel && task.kind !== "other") problem = "That tank is no longer on the map.";
   else if (task.kind === "brew" && vessel) {
     const freshN = Number(fresh);
-    const sameBatch = batch && batch.flavorId === task.flavorId ? batch : null;
     const starter = !batch && vessel.status === "starter" && vessel.starterFlavorId === task.flavorId ? vessel.starterGal ?? 0 : 0;
-    const defaultTotal = (sameBatch?.volumeGal ?? 0) + starter + (Number.isFinite(freshN) ? freshN : 0);
+    // Either way the tank ends up holding what was in it and the fresh tea.
+    const defaultTotal = (brewInto?.volumeGal ?? 0) + starter + (Number.isFinite(freshN) ? freshN : 0);
     const totalN = totalTyped === null ? defaultTotal : Number(totalTyped);
-    if (batch && !sameBatch) problem = `${vessel.name} holds ${batch.flavorName}. Drain it first.`;
+    if (batch && !brewInto) problem = `${vessel.name} holds ${batch.flavorName}. Drain it first.`;
     else if (!(freshN > 0)) problem = "How many gallons of fresh tea?";
     else if (!(totalN >= freshN - REMAINDER_GALLONS)) problem = "The tank can't hold less than what was brewed.";
     else if (vessel.capacityGal && totalN > vessel.capacityGal + REMAINDER_GALLONS) problem = `${vessel.name} holds ${gal(vessel.capacityGal)}.`;
-    body = { gallons: freshN, tankGallons: totalN };
-    if (sameBatch) lines.push(`Adds to the ${gal(sameBatch.volumeGal ?? 0)} of ${sameBatch.flavorName} already in ${vessel.name}.`);
-    else if (starter > 0) lines.push(`Goes onto ${gal(starter)} of ${vessel.starterFlavorName} starter.`);
-    else if (vessel.status === "starter" && vessel.starterFlavorId === task.flavorId) lines.push(`Goes onto the ${vessel.starterFlavorName} starter: add its gallons to what is in the tank.`);
-    else if (vessel.status === "needs_cleaning" && !batch) lines.push(`${vessel.name} is marked as needing cleaning.`);
+    body = { gallons: freshN, tankGallons: totalN, ...(onto ? { onto } : {}) };
+    // With this flavor already in the tank, the choice under the amounts says what the tea goes onto.
+    if (!brewInto) {
+      if (starter > 0) lines.push(`Goes onto ${gal(starter)} of ${vessel.starterFlavorName} starter.`);
+      else if (vessel.status === "starter" && vessel.starterFlavorId === task.flavorId) lines.push(`Goes onto the ${vessel.starterFlavorName} starter: add its gallons to what is in the tank.`);
+      else if (vessel.status === "needs_cleaning" && !batch) lines.push(`${vessel.name} is marked as needing cleaning.`);
+    }
     const brewRecipe = recipes(task.flavorId).brew;
     lines.push(brewRecipe ? `Logs ${brewRecipe} for ${Number.isFinite(freshN) ? gal(freshN) : "the gallons"} of fresh tea, which draws the ingredients.` : `${task.flavorName} has no Brew recipe, so nothing is logged in the inventory.`);
   } else if (task.kind === "drain" && vessel) {
@@ -467,6 +480,24 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
               <Input id="done-total" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
                 value={totalTyped ?? String(body.tankGallons ?? "")} onChange={(e) => setTotalTyped(e.target.value)} data-testid="input-done-total" />
             </div>
+          </div>
+        )}
+        {brewInto && onto && vessel && (
+          <div className="space-y-1" data-testid="brew-onto-picker">
+            <Label>The {gal(brewInto.volumeGal ?? 0)} of {brewInto.flavorName} already in {vessel.name} is</Label>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant={onto === "starter" ? "default" : "outline"} onClick={() => setOntoPicked("starter")} data-testid="brew-onto-starter">
+                Starter
+              </Button>
+              <Button type="button" variant={onto === "batch" ? "default" : "outline"} onClick={() => setOntoPicked("batch")} data-testid="brew-onto-batch">
+                An earlier brew of this batch
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground" data-testid="text-brew-onto">
+              {onto === "starter"
+                ? `A new batch starts, brewed ${calendarDayWord(date || todayInput(), "MMM d")}. The batch from ${dateWord(brewInto.filledAt)} ends, kept as its starter.`
+                : `The fresh tea joins the batch brewed ${dateWord(brewInto.filledAt)}, which keeps that date.`}
+            </p>
           </div>
         )}
         {task.kind === "drain" && (

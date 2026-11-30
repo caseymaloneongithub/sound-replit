@@ -14,6 +14,8 @@
  * availability with draining schedule").
  */
 import { z } from "zod";
+import { formatInTimeZone } from "date-fns-tz";
+import { PICKUP_POLICY } from "./pickup-policy";
 import { GALLONS_PER_CASE } from "./profitability";
 import { KEG_GALLONS, LEAVES, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type Leaves, type TankMapVessel, type VesselKind } from "./tank-map";
 
@@ -93,6 +95,39 @@ export function taskProblem(t: TaskFields): string | null {
   }
 }
 
+/** The brewery's calendar day, YYYY-MM-DD, that a moment falls on. */
+export const breweryDay = (at: Date | string) => formatInTimeZone(new Date(at), PICKUP_POLICY.timezone, "yyyy-MM-dd");
+const dayNumber = (day: string) => {
+  const [y, m, d] = day.split("-").map(Number);
+  return Date.UTC(y, m - 1, d) / 86_400_000;
+};
+
+/**
+ * A brew into a tank that already holds that flavor. What is there is either the new
+ * batch's starter, or it is the batch and this is more of it.
+ */
+export const BREW_ONTO = ["starter", "batch"] as const;
+export type BrewOnto = (typeof BREW_ONTO)[number];
+/** A brew within this many days of the batch in the tank, with nothing taken from that batch, is more of it. */
+export const SAME_BATCH_DAYS = 2;
+
+/**
+ * Does a brew into a tank that already holds that flavor start a new batch? (Owner,
+ * 2026-11-30: "Make brew check-off start a new batch on starter".) Nearly always: what is
+ * in the tank is what the last batch left behind, the fresh tea goes onto it as starter,
+ * and the batch is brewed that day. It is more of the same batch only when that batch went
+ * in within SAME_BATCH_DAYS days of this brew and nothing has been taken out of it, which
+ * is a tank being filled over more than one brew day.
+ *
+ * This is the answer until the staff give their own at check-off, and the one the week's
+ * plan assumes. Days are the brewery's calendar days, YYYY-MM-DD.
+ */
+export function brewStartsNewBatch(inTank: { since: string; gallons: number; gallonsIn: number | null }, brewDay: string): boolean {
+  const untouched = inTank.gallonsIn === null || inTank.gallons > inTank.gallonsIn - REMAINDER_GALLONS;
+  const daysApart = Math.abs(dayNumber(brewDay) - dayNumber(inTank.since));
+  return !(untouched && daysApart <= SAME_BATCH_DAYS);
+}
+
 const when = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.date().optional());
 const maybeNumber = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().finite().min(0).max(9999).optional());
 const maybeCount = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.number().int().min(0).max(10_000).optional());
@@ -107,6 +142,8 @@ export const completeInputSchema = z.object({
   gallons: maybeNumber,
   /** Brew: what the tank holds afterwards, starter included. */
   tankGallons: maybeNumber,
+  /** Brew into a tank that already holds the flavor: what is there is this batch's starter, or the batch. Left out, brewStartsNewBatch decides. */
+  onto: z.enum(BREW_ONTO).optional(),
   cases: maybeCount,
   /** Can: gallons taken from the brite; left out, what the cases hold. */
   gallonsOut: maybeNumber,
@@ -125,8 +162,10 @@ export type TaskResult = {
   markOnly?: boolean;
   gallons?: number;
   tankGallons?: number;
-  /** Brew: the fresh tea went onto a batch already in the tank. */
+  /** Brew: the fresh tea went onto a batch already in the tank, as more of that batch. */
   toppedUp?: boolean;
+  /** Brew: the gallons already in the tank that the fresh tea went onto as starter. */
+  starterGallons?: number;
   cases?: number;
   gallonsOut?: number;
   halfBarrels?: number;
@@ -232,7 +271,15 @@ export type WeekPlan = {
   warnings: Record<string, string[]>;
 };
 
-type Sim = { state: "batch" | "clean" | "needs_cleaning" | "starter" | "empty"; flavorName: string | null; gallons: number; planned: boolean };
+type Sim = {
+  state: "batch" | "clean" | "needs_cleaning" | "starter" | "empty";
+  flavorName: string | null;
+  gallons: number;
+  planned: boolean;
+  /** A batch a brew could go onto: the day it began, and its gallons before anything was taken from it. */
+  since?: string;
+  gallonsIn?: number | null;
+};
 
 /**
  * Walk the open tasks from today to the end of the week shown and say what each tank
@@ -247,7 +294,7 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
   const sim = new Map<string, Sim>(tanks.map((v) => {
     const f = v.fills[0];
     const s: Sim = f
-      ? { state: "batch", flavorName: f.flavorName, gallons: f.volumeGal ?? 0, planned: false }
+      ? { state: "batch", flavorName: f.flavorName, gallons: f.volumeGal ?? 0, planned: false, since: breweryDay(f.filledAt), gallonsIn: f.volumeGalIn }
       : v.status === "clean" ? { state: "clean", flavorName: null, gallons: 0, planned: false }
       : v.status === "needs_cleaning" ? { state: "needs_cleaning", flavorName: null, gallons: 0, planned: false }
       : v.status === "starter" ? { state: "starter", flavorName: v.starterFlavorName, gallons: v.starterGal ?? 0, planned: false }
@@ -265,20 +312,28 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
     .filter((x) => x.on <= last)
     .sort((a, b) => a.on.localeCompare(b.on) || a.t.createdAt.localeCompare(b.t.createdAt));
 
-  const apply = (t: FloorTask) => {
+  const apply = (t: FloorTask, on: string) => {
     const v = t.vesselId ? byId.get(t.vesselId) : undefined;
     const s = v ? sim.get(v.id) : undefined;
     if (!v || !s) return; // the fridge, or a tank that is gone: nothing to walk
     switch (t.kind) {
       case "brew": {
         const fresh = t.gallons ?? 0;
-        if (s.state === "batch") {
-          if (s.flavorName && t.flavorName && s.flavorName !== t.flavorName) warn(t, `${v.name} still holds ${s.flavorName}.`);
-          s.gallons += fresh; // a second brew onto the same batch
+        const otherFlavor = !!(s.flavorName && t.flavorName && s.flavorName !== t.flavorName);
+        if (s.state === "batch" && otherFlavor) {
+          // It can't go as planned: the tank is counted as holding both.
+          warn(t, `${v.name} still holds ${s.flavorName}.`);
+          s.gallons += fresh;
+        } else if (s.state === "batch" && !brewStartsNewBatch({ since: s.since ?? on, gallons: s.gallons, gallonsIn: s.gallonsIn ?? null }, on)) {
+          // Another brew day for the batch already in the tank.
+          s.gallons += fresh;
+          if (s.gallonsIn != null) s.gallonsIn += fresh;
         } else {
+          // A new batch: into an empty tank, onto its starter, or onto what the last batch left, which becomes its starter.
           if (s.state === "needs_cleaning") warn(t, `${v.name} needs cleaning first.`);
-          if (s.state === "starter" && s.flavorName && t.flavorName && s.flavorName !== t.flavorName) warn(t, `${v.name} holds ${s.flavorName} starter.`);
-          sim.set(v.id, { state: "batch", flavorName: t.flavorName, gallons: fresh + (s.state === "starter" ? s.gallons : 0), planned: true });
+          if (s.state === "starter" && otherFlavor) warn(t, `${v.name} holds ${s.flavorName} starter.`);
+          const total = fresh + (s.state === "starter" || s.state === "batch" ? s.gallons : 0);
+          sim.set(v.id, { state: "batch", flavorName: t.flavorName, gallons: total, planned: true, since: on, gallonsIn: total });
         }
         const now = sim.get(v.id)!;
         if (v.capacityGal && now.gallons > v.capacityGal + REMAINDER_GALLONS) warn(t, `${v.name} holds ${galWord(v.capacityGal)}; this makes ${galWord(now.gallons)}.`);
@@ -347,14 +402,17 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
   // Days between today and the week shown are walked too, so next week starts from where this one ends.
   const walk = days.filter((d) => d >= today);
   const lead = open.filter((x) => walk.length > 0 && x.on < walk[0]);
-  for (const x of lead) apply(x.t);
+  for (const x of lead) apply(x.t, x.on);
   next = lead.length;
   for (const d of days) {
     if (d < today) {
       for (const lane of lanes) lane.days.push({ date: d, state: "past", flavorName: null, gallons: null });
       continue;
     }
-    while (next < open.length && open[next].on <= d) apply(open[next++].t);
+    while (next < open.length && open[next].on <= d) {
+      const x = open[next++];
+      apply(x.t, x.on);
+    }
     for (const lane of lanes) {
       const s = sim.get(lane.vesselId)!;
       lane.days.push({ date: d, state: laneState(s), flavorName: s.flavorName, gallons: s.state === "batch" || s.state === "starter" ? s.gallons : null });
