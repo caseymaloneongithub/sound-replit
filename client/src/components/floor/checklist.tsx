@@ -60,6 +60,7 @@ type Recipes = FloorTasksData["recipes"];
 type Run = { method: string; url: string; body?: unknown; done: string };
 
 const one = (n: number) => Number(n.toFixed(1));
+const casesWord = (n: number) => `${n} ${n === 1 ? "case" : "cases"}`;
 
 /** What checking a task off will record, in a line. */
 function recordsLine(t: FloorTask, recipes: Recipes): string | null {
@@ -98,7 +99,7 @@ function doneLine(t: FloorTask): string {
     const onto = r.starterGallons ? ` onto ${gal(r.starterGallons)} of starter` : r.toppedUp ? ", added to the batch" : "";
     what = `${gal(r.gallons ?? 0)} brewed${onto}, ${gal(r.tankGallons ?? 0)} in the tank`;
   } else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
-  else if (t.kind === "can") what = `${r.cases ?? 0} cases, ${gal(r.gallonsOut ?? 0)}`;
+  else if (t.kind === "can") what = `${casesWord(r.cases ?? 0)}, ${gal(r.gallonsOut ?? 0)}`;
   else if (t.kind === "keg") {
     what = t.vesselKind === "fridge"
       ? `${kegCountWord(r.sixtels ?? 0, "sixth")} to sale stock${r.halfBarrels ? ` from ${kegCountWord(r.halfBarrels, "half")}` : ""}`
@@ -206,7 +207,11 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
     <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="task-dialog">
       <DialogHeader>
         <DialogTitle>{initial ? "Change the task" : `Add to ${AREA_CHECKLIST_TITLES[area].toLowerCase()}`}</DialogTitle>
-        <DialogDescription>It goes on the week's list. Checking it off records what was done.</DialogDescription>
+        <DialogDescription>
+          {kind === "clean" || kind === "other"
+            ? "It goes on the week's list. Checking it off records what was done."
+            : "It goes on the week's list. The amounts are the goal. Checking it off asks what was actually done, and records that."}
+        </DialogDescription>
       </DialogHeader>
       <form
         className="space-y-3"
@@ -367,6 +372,8 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   let body: Record<string, unknown> = {};
   let remaining = 0;
   let needsLeaves = false;
+  // Canning and kegging: how the count entered compares with the task's goal.
+  let goalLine: string | null = null;
   const lines: string[] = [];
 
   if (!vessel && task.kind !== "other") problem = "That tank is no longer on the map.";
@@ -408,16 +415,22 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     remaining = have - outN;
     needsLeaves = true;
     if (!batch) problem = `${vessel.name} has nothing in it.`;
-    else if (!(Number.isInteger(casesN) && casesN > 0)) problem = "How many cases?";
+    else if (!(Number.isInteger(casesN) && casesN > 0)) problem = casesN > 0 ? "Count whole cases." : "How many cases?";
     else if (!(outN > 0)) problem = "How many gallons did they take?";
     else if (outN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}; ${casesN} cases take ${gal(outN)}.`;
     body = { cases: casesN, gallonsOut: outN };
+    const goalCases = task.cases ?? 0;
+    if (goalCases > 0 && Number.isInteger(casesN) && casesN > 0) {
+      goalLine = casesN === goalCases ? "That is the goal." : `${Math.abs(casesN - goalCases)} ${casesN < goalCases ? "under" : "over"} the goal of ${casesWord(goalCases)}.`;
+    }
     if (batch && task.flavorId && batch.flavorId !== task.flavorId) lines.push(`${vessel.name} holds ${batch.flavorName}, not ${task.flavorName}: it is recorded as ${batch.flavorName}.`);
     const canRecipe = recipes(batch?.flavorId).can;
     if (batch) lines.push(canRecipe ? `Logs ${canRecipe} for the cases: cans, ends, boxes and stickers are drawn, and the cases go to stock.` : `${batch.flavorName} has no Can recipe, so nothing is logged in the inventory.`);
   } else if (task.kind === "keg" && vessel && !fromFridge) {
     const h = Number(halves) || 0;
     const s = Number(sixths) || 0;
+    const goal = kegsWord(task.halfBarrels, task.sixtels);
+    if (goal && h + s > 0) goalLine = h === (task.halfBarrels ?? 0) && s === (task.sixtels ?? 0) ? "That is the goal." : `The goal was ${goal}.`;
     const out = h * KEG_GALLONS.half + s * KEG_GALLONS.sixth;
     remaining = have - out;
     needsLeaves = true;
@@ -436,6 +449,12 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     const haveKegs = groups.reduce((sum, f) => sum + (f.kegs ?? 0), 0);
     const h = Number(halves) || 0;
     const s = Number(sixths) || 0;
+    const goalH = task.halfBarrels ?? 0;
+    const goalS = task.sixtels ?? goalH * SIXTELS_PER_HALF_BARREL;
+    if (goalS > 0 && s > 0) {
+      const same = s === goalS && (fridgeSize === "sixth" || h === goalH);
+      goalLine = same ? "That is the goal." : `The goal was ${kegCountWord(goalS, "sixth")}${fridgeSize === "half" ? ` from ${kegCountWord(goalH, "half")}` : ""}.`;
+    }
     if (fridgeSize === "half") {
       if (!(Number.isInteger(h) && h > 0)) problem = "How many half-barrels were used?";
       else if (h > haveKegs) problem = `The fridge has ${kegCountWord(haveKegs, "half")} of ${task.flavorName}.`;
@@ -455,12 +474,19 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   const leaves = needsLeaves && vessel && batch ? leavesChoice(picked, leavesList, vessel) : undefined;
   if (!problem && needsLeaves && leaves === null && vessel) problem = `Say what ${vessel.name} is afterwards.`;
   const record = () => onRecord({ ...body, ...(leaves ? { leaves } : {}), at: date === todayInput() ? undefined : fromInput(date), notes: notes.trim() || null });
+  // The numbers in a canning or kegging task are the goal. What is entered here is what
+  // was made, and that is what gets recorded (owner, 2026-11-30: "ask to confirm or edit
+  // the total. Those won't always come in as nice round numbers like the goals").
+  const made = task.kind === "can" ? "canned" : fromFridge ? "moved to sale stock" : "filled";
+  const asks = task.kind === "can" || task.kind === "keg"
+    ? `Enter what was actually ${made}. The task's numbers are the goal. The tank map and the inventory record what you enter here.`
+    : "Check the amounts as they turned out. Recording updates the tank map and the inventory together.";
 
   return (
     <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="complete-dialog">
       <DialogHeader>
         <DialogTitle>{taskText(task)}</DialogTitle>
-        <DialogDescription>Check the amounts as they turned out. Recording updates the tank map and the inventory together.</DialogDescription>
+        <DialogDescription data-testid="text-done-asks">{asks}</DialogDescription>
       </DialogHeader>
       <form
         className="space-y-3"
@@ -521,7 +547,7 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
         {task.kind === "can" && (
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
-              <Label htmlFor="done-cases">Cases</Label>
+              <Label htmlFor="done-cases">Cases canned</Label>
               <Input id="done-cases" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={cases} onChange={(e) => setCases(e.target.value)} data-testid="input-done-cases" />
             </div>
             <div className="space-y-1">
@@ -535,16 +561,17 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
           <div className="grid grid-cols-2 gap-3">
             {(!fromFridge || fridgeSize === "half") && (
               <div className="space-y-1">
-                <Label htmlFor="done-halves">{fromFridge ? "Half-barrels used" : "Half-barrels"}</Label>
+                <Label htmlFor="done-halves">{fromFridge ? "Half-barrels used" : "Half-barrels filled"}</Label>
                 <Input id="done-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={halves} onChange={(e) => setHalves(e.target.value)} data-testid="input-done-halves" />
               </div>
             )}
             <div className="space-y-1">
-              <Label htmlFor="done-sixths">{fromFridge ? (fridgeSize === "half" ? "Sixtels filled" : "Sixtels to sale stock") : "Sixtels"}</Label>
+              <Label htmlFor="done-sixths">{fromFridge ? (fridgeSize === "half" ? "Sixtels filled" : "Sixtels to sale stock") : "Sixtels filled"}</Label>
               <Input id="done-sixths" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={sixths} onChange={(e) => setSixths(e.target.value)} data-testid="input-done-sixths" />
             </div>
           </div>
         )}
+        {goalLine && <p className="text-xs text-muted-foreground" data-testid="text-done-goal">{goalLine}</p>}
         {needsLeaves && vessel && batch && <LeavesPicker vessel={vessel} options={leavesList} value={leaves ?? null} onPick={setPicked} />}
         <ul className="space-y-0.5 text-sm text-muted-foreground" data-testid="text-done-lines">
           {lines.map((l) => <li key={l}>{l}</li>)}
