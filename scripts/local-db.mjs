@@ -10,6 +10,7 @@
 //
 //   node scripts/local-db.mjs init                          create the cluster (once)
 //   node scripts/local-db.mjs start | stop | status
+//   node scripts/local-db.mjs seed                          make the dev logins again
 //   node --env-file=.env scripts/local-db.mjs refresh       replace sound_dev with a copy of
 //                                                           prod: schema + data, minus sessions
 //
@@ -39,15 +40,25 @@ const running = () => spawnSync(bin("pg_ctl"), ["status", "-D", DATA_DIR], { std
 // password hashes. Same hashing as server/auth.ts (scrypt, "hash.salt"), so the
 // normal staff login accepts it. Dev-only credentials, for this laptop's database.
 const DEV_STAFF = { username: "dev", email: "dev@sound.local", password: "test1234", firstName: "Dev", lastName: "Local" };
+// One login for each kind of portal user, all with the password above. Pages and endpoints
+// are gated by role, so a change gets checked as the role it keeps out as well as the one
+// it is for: devstaff is a staff login, devadmin an admin, dev the super admin.
+const DEV_LOGINS = [
+  { ...DEV_STAFF, role: "super_admin" },
+  { ...DEV_STAFF, username: "devadmin", email: "devadmin@sound.local", lastName: "Admin", role: "admin" },
+  { ...DEV_STAFF, username: "devstaff", email: "devstaff@sound.local", lastName: "Staff", role: "staff" },
+];
 async function seedStaffLogin() {
   const { scrypt, randomBytes } = await import("node:crypto");
   const { promisify } = await import("node:util");
-  const salt = randomBytes(16).toString("hex");
-  const hash = (await promisify(scrypt)(DEV_STAFF.password, salt, 64)).toString("hex") + "." + salt;
-  psql(["-c", `INSERT INTO users (username, email, password, first_name, last_name, role, is_admin)
-    VALUES ('${DEV_STAFF.username}', '${DEV_STAFF.email}', '${hash}', '${DEV_STAFF.firstName}', '${DEV_STAFF.lastName}', 'super_admin', true)
-    ON CONFLICT (username) DO UPDATE SET password = EXCLUDED.password, role = 'super_admin', is_admin = true, deleted_at = NULL`], DB);
-  console.log(`staff login seeded: ${DEV_STAFF.email} (password in scripts/local-db.mjs)`);
+  for (const login of DEV_LOGINS) {
+    const salt = randomBytes(16).toString("hex");
+    const hash = (await promisify(scrypt)(login.password, salt, 64)).toString("hex") + "." + salt;
+    psql(["-c", `INSERT INTO users (username, email, password, first_name, last_name, role, is_admin)
+      VALUES ('${login.username}', '${login.email}', '${hash}', '${login.firstName}', '${login.lastName}', '${login.role}', ${login.role !== "staff"})
+      ON CONFLICT (username) DO UPDATE SET password = EXCLUDED.password, role = EXCLUDED.role, is_admin = EXCLUDED.is_admin, deleted_at = NULL`], DB);
+    console.log(`${login.role} login seeded: ${login.email} (password in scripts/local-db.mjs)`);
+  }
 }
 
 if (!existsSync(bin("pg_ctl"))) {
@@ -107,6 +118,6 @@ if (cmd === "init") {
 } else if (cmd === "seed") {
   await seedStaffLogin();
 } else {
-  console.error("usage: node scripts/local-db.mjs init | start | stop | status | refresh");
+  console.error("usage: node scripts/local-db.mjs init | start | stop | status | refresh | seed");
   process.exit(1);
 }

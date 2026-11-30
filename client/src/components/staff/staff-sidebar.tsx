@@ -61,7 +61,7 @@ interface NavSection {
 /**
  * Checklist tasks that came due before this week and were never checked off: the very
  * list the Weekly Checklist page shows (hooks/use-overdue-checklist), so the badge and
- * the page always agree.
+ * the page always agree. Always zero for a staff login, which has no checklist.
  */
 function useOverdueChecklistCount(): number {
   return useOverdueChecklist().length;
@@ -85,15 +85,17 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
 
   // Ordered by how often each page is touched: daily work first, setup and money last.
   // Admin-only pages cluster into admin-only sections so staff never see stubs of things
-  // they can't open; the "Admin" pill appears only on Invoices, the one admin item left
-  // inside a shared section.
+  // they can't open. Two admin items stay inside shared sections, hidden from staff:
+  // Invoices, which wears the "Admin" pill, and the Weekly Checklist, whose pill is its
+  // count of overdue tasks.
   const navSections: NavSection[] = [
     {
       title: "Today",
       items: [
         { title: "Orders Board", href: "/staff-portal/orders-board", icon: CalendarDays },
         { title: "Driver Mode", href: "/driver", icon: Navigation },
-        { title: "Weekly Checklist", href: "/staff-portal/checklist", icon: ClipboardCheck, count: overdueCount },
+        // The owner's list of filings, payroll and renewals: admins and up (owner, 2026-11-30).
+        { title: "Weekly Checklist", href: "/staff-portal/checklist", icon: ClipboardCheck, adminOnly: true, count: overdueCount },
       ],
     },
     {

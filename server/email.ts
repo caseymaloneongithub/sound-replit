@@ -3215,7 +3215,7 @@ export async function sendStaffInviteEmail(params: { to: string; name: string; s
 You've been added as ${roleLabel} user on the Puget Sound Kombucha portal. Set a password here (link is good for 7 days):
 ${params.setPasswordUrl}
 
-Then sign in at ${process.env.APP_URL || ''}/staff/login for orders, deliveries, the weekly checklist, and the rest of the portal.
+Then sign in at ${process.env.APP_URL || ''}/staff/login for orders, deliveries, the tank map, and the rest of the portal.
 
 Thank you,
 Puget Sound Kombucha Co.`,
@@ -3228,7 +3228,7 @@ Puget Sound Kombucha Co.`,
       <p style="margin: 0 0 16px; color: ${BRAND_COLORS.darkGrey}; font-size: 16px;">Hi ${params.name},</p>
       <p style="margin: 0 0 16px; color: ${BRAND_COLORS.darkGrey};">You've been added as ${roleLabel} user on the Puget Sound Kombucha portal. Set a password to get started — the link is good for 7 days.</p>
       <p style="margin: 0 0 24px;"><a href="${params.setPasswordUrl}" style="display:inline-block; background:${BRAND_COLORS.black}; color:${BRAND_COLORS.white}; text-decoration:none; padding: 12px 22px; border-radius: 6px; font-weight: 600;">Set your password</a></p>
-      <p style="margin: 0 0 8px; color: ${BRAND_COLORS.darkGrey};">Then sign in at the staff portal for orders, deliveries, and the weekly checklist.</p>
+      <p style="margin: 0 0 8px; color: ${BRAND_COLORS.darkGrey};">Then sign in at the staff portal for orders, deliveries, and the tank map.</p>
       ${getEmailFooter()}
     </div>
   </div>

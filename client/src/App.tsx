@@ -139,7 +139,10 @@ function Router() {
       <StaffProtectedRoute path="/staff-portal/wholesale/invoices" component={WholesaleInvoices} />
       <StaffProtectedRoute path="/staff-portal/orders-board" component={OrdersBoard} />
       <StaffProtectedRoute path="/staff-portal/tanks" component={TankMap} />
-      <StaffProtectedRoute path="/staff-portal/checklist" component={AdminChecklist} />
+      {/* The Weekly Checklist is the owner's list of filings, payroll and renewals: admins
+          and up, like its API (owner, 2026-11-30). The floor's weekly checklists are on the
+          Tank Map, which staff keep. */}
+      <AdminProtectedRoute path="/staff-portal/checklist" component={AdminChecklist} />
       
       {/* A shared invoice link (owner, 2026-10-29): the signature in the URL is the key, no login. */}
       <Route path="/invoice/:orderId/:signature/payment-success" component={WholesalePaymentSuccess} />

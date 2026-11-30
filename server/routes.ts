@@ -11781,9 +11781,13 @@ If you have any questions, please don't hesitate to reach out!`,
   // ============================================
   // ADMIN TASKS - Recurring Checklist Management
   // ============================================
+  // The Weekly Checklist is the owner's list: tax filings, payroll, licence renewals.
+  // Admins and up only, reading and checking off included (owner, 2026-11-30: "Weekly
+  // Checklist shouldn't be for staff"). The floor's own weekly checklists are a separate
+  // thing (floor-tasks.ts) and stay open to staff.
 
   // Get all admin tasks
-  app.get("/api/admin-tasks", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/admin-tasks", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const includeInactive = req.query.includeInactive === 'true';
       const tasks = await storage.getAdminTasks(includeInactive);
@@ -11795,7 +11799,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get single admin task
-  app.get("/api/admin-tasks/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/admin-tasks/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const task = await storage.getAdminTask(req.params.id);
       if (!task) {
@@ -11884,7 +11888,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get task completions for a date
-  app.get("/api/admin-tasks/completions/by-date", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/admin-tasks/completions/by-date", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const dateStr = req.query.date as string;
       if (!dateStr) {
@@ -11900,7 +11904,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get task completions for a week range
-  app.get("/api/admin-tasks/completions/by-week", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/admin-tasks/completions/by-week", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const startStr = req.query.start as string;
       const endStr = req.query.end as string;
@@ -11918,7 +11922,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Complete a task
-  app.post("/api/admin-tasks/:taskId/complete", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/admin-tasks/:taskId/complete", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const completionSchema = z.object({
         instanceDate: z.string().transform(s => new Date(s)),
@@ -11944,7 +11948,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Undo task completion
-  app.delete("/api/admin-tasks/completions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/admin-tasks/completions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteAdminTaskCompletion(req.params.id);
       res.json({ success: true });
