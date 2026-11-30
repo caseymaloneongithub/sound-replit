@@ -1175,7 +1175,7 @@ export class PostgresStorage implements IStorage {
    * used, and add its finished stock. What logging a batch and re-logging an edited one
    * share (createProduction, updateProduction).
    */
-  private async applyProductionStock(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], prod: Production, edited = false): Promise<void> {
+  private async applyProductionStock(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], prod: Production, edited = false, stockProductId?: string): Promise<void> {
     // The snapshot is the record of truth for reversal, so later recipe edits can't change
     // what this batch "used". Each line is drawn with its material's waste rate on top
     // (shared/material-waste.ts): 2% waste on cans means the batch uses 2% more cans than
@@ -1197,11 +1197,14 @@ export class PostgresStorage implements IStorage {
     `);
 
     const [proc] = await tx.select().from(processes).where(eq(processes.id, prod.processId));
-    if (proc?.finishedProductId) {
+    // The recipe's product, unless the batch is being logged again and stays with the
+    // product it stocked the first time (updateProduction).
+    const productId = stockProductId ?? proc?.finishedProductId;
+    if (proc && productId) {
       const qty = Math.round(Number(prod.units));
       if (qty !== 0) {
         await tx.insert(inventoryAdjustments).values({
-          productId: proc.finishedProductId,
+          productId,
           quantity: qty,
           reason: 'production',
           batchMetadata: JSON.stringify({ productionId: prod.id, processTitle: proc.title, ...(edited ? { edited: true } : {}) }),
@@ -1209,9 +1212,41 @@ export class PostgresStorage implements IStorage {
         });
         await tx.update(products)
           .set({ stockQuantity: sql`${products.stockQuantity} + ${qty}`, inStock: sql`(${products.stockQuantity} + ${qty}) > 0` })
-          .where(eq(products.id, proc.finishedProductId));
+          .where(eq(products.id, productId));
       }
     }
+  }
+
+  /**
+   * The finished product a batch stocked, read from the ledger lines the batch wrote
+   * (review, 2026-11-30). A recipe's link to a product can be changed afterwards (Bottle
+   * to Can), and a correction or a deletion has to reach the product that received the
+   * units, not the one the recipe points at today.
+   *   productId  the product of the batch's latest logging or correction line
+   *   net        what the batch still accounts for, product by product
+   *   known      false for a batch the ledger never heard of: one logged before
+   *              productions wrote ledger lines, or one that stocked nothing. For those
+   *              the recipe as it stands is all there is to go on.
+   */
+  private async productionStocked(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], productionId: string): Promise<{ known: boolean; productId: string | null; net: { productId: string; quantity: number }[] }> {
+    // The two ways a ledger line names a batch, exactly as JSON.stringify wrote them.
+    const made = `"productionId":${JSON.stringify(productionId)}`;
+    const undone = `"reversedProductionId":${JSON.stringify(productionId)}`;
+    const rows = (await tx.execute(sql`
+      SELECT product_id AS "productId", quantity, (strpos(batch_metadata, ${made}) > 0) AS made
+      FROM inventory_adjustments
+      WHERE batch_metadata IS NOT NULL
+        AND (strpos(batch_metadata, ${made}) > 0 OR strpos(batch_metadata, ${undone}) > 0)
+      ORDER BY created_at, id
+    `)).rows as { productId: string; quantity: number; made: boolean }[];
+    const totals = new Map<string, number>();
+    let productId: string | null = null;
+    for (const r of rows) {
+      totals.set(r.productId, (totals.get(r.productId) ?? 0) + Number(r.quantity));
+      if (r.made) productId = r.productId;
+    }
+    const net = Array.from(totals, ([id, quantity]) => ({ productId: id, quantity })).filter((n) => n.quantity !== 0);
+    return { known: rows.length > 0, productId, net };
   }
 
   /**
@@ -1242,21 +1277,26 @@ export class PostgresStorage implements IStorage {
     }
     await tx.delete(productionMaterialUsage).where(eq(productionMaterialUsage.productionId, prod.id));
 
+    // The finished stock comes back off the product that received it. The ledger says
+    // which, and how much is still there on the batch's account; the recipe may point at
+    // another product by now (review, 2026-11-30).
     const [proc] = await tx.select().from(processes).where(eq(processes.id, prod.processId));
-    if (proc?.finishedProductId) {
-      const qty = Math.round(Number(prod.units));
-      if (qty !== 0) {
-        await tx.insert(inventoryAdjustments).values({
-          productId: proc.finishedProductId,
-          quantity: -qty,
-          reason: 'correction',
-          batchMetadata: JSON.stringify({ reversedProductionId: prod.id, why }),
-          notes: `Reversal of ${why} production: ${proc.title}`,
-        });
-        await tx.update(products)
-          .set({ stockQuantity: sql`${products.stockQuantity} - ${qty}`, inStock: sql`(${products.stockQuantity} - ${qty}) > 0` })
-          .where(eq(products.id, proc.finishedProductId));
-      }
+    const stocked = await this.productionStocked(tx, prod.id);
+    const takeBack = stocked.known
+      ? stocked.net
+      : proc?.finishedProductId ? [{ productId: proc.finishedProductId, quantity: Math.round(Number(prod.units)) }] : [];
+    for (const { productId, quantity: qty } of takeBack) {
+      if (qty === 0) continue;
+      await tx.insert(inventoryAdjustments).values({
+        productId,
+        quantity: -qty,
+        reason: 'correction',
+        batchMetadata: JSON.stringify({ reversedProductionId: prod.id, why }),
+        notes: `Reversal of ${why} production: ${proc?.title ?? prod.processId}`,
+      });
+      await tx.update(products)
+        .set({ stockQuantity: sql`${products.stockQuantity} - ${qty}`, inStock: sql`(${products.stockQuantity} - ${qty}) > 0` })
+        .where(eq(products.id, productId));
     }
   }
 
@@ -1288,10 +1328,14 @@ export class PostgresStorage implements IStorage {
    *   difference in whole units;
    * - a date or a note alone: the row changes, stock does not.
    * Returns undefined when there is no such batch.
+   *
+   * The batch's row is locked first (review, 2026-11-30): two corrections at once would
+   * both work from the count as it was, and each would move stock by its own difference.
+   * The second now waits and starts from what the first left. Deleting takes the same lock.
    */
   async updateProduction(id: string, data: Partial<Pick<InsertProduction, 'processId' | 'units' | 'date' | 'notes'>>): Promise<Production | undefined> {
     return await db.transaction(async (tx) => {
-      const [prod] = await tx.select().from(productions).where(eq(productions.id, id));
+      const [prod] = await tx.select().from(productions).where(eq(productions.id, id)).for('update');
       if (!prod) return undefined;
       if (Object.keys(data).length === 0) return prod;
       const recipeChanged = data.processId !== undefined && data.processId !== prod.processId;
@@ -1302,9 +1346,12 @@ export class PostgresStorage implements IStorage {
         .where(eq(productionMaterialUsage.productionId, id)).limit(1);
 
       if (recipeChanged || (unitsChanged && (snapshot.length === 0 || oldUnits <= 0))) {
+        // Logged again under the same recipe, the batch stays with the product it stocked;
+        // under another recipe it goes to that recipe's product.
+        const keepProduct = recipeChanged ? undefined : (await this.productionStocked(tx, id)).productId ?? undefined;
         await this.reverseProductionStock(tx, prod, 'edited');
         const [updated] = await tx.update(productions).set(data).where(eq(productions.id, id)).returning();
-        await this.applyProductionStock(tx, updated, true);
+        await this.applyProductionStock(tx, updated, true, keepProduct);
         return updated;
       }
 
@@ -1322,17 +1369,23 @@ export class PostgresStorage implements IStorage {
         `);
         const [proc] = await tx.select().from(processes).where(eq(processes.id, prod.processId));
         const delta = Math.round(newUnits) - Math.round(oldUnits);
-        if (proc?.finishedProductId && delta !== 0) {
+        // The difference goes to the product the batch stocked, which the ledger names. The
+        // recipe may have been pointed at another product since: a batch of bottle cases
+        // corrected from 10 to 12 is two more bottle cases, whatever the recipe makes now
+        // (review, 2026-11-30).
+        const stocked = await this.productionStocked(tx, id);
+        const productId = stocked.known ? stocked.productId : proc?.finishedProductId ?? null;
+        if (productId && delta !== 0) {
           await tx.insert(inventoryAdjustments).values({
-            productId: proc.finishedProductId,
+            productId,
             quantity: delta,
             reason: 'correction',
             batchMetadata: JSON.stringify({ productionId: id, edited: true, unitsFrom: oldUnits, unitsTo: newUnits }),
-            notes: `Production edited: ${proc.title}, ${oldUnits} to ${newUnits}`,
+            notes: `Production edited: ${proc?.title ?? prod.processId}, ${oldUnits} to ${newUnits}`,
           });
           await tx.update(products)
             .set({ stockQuantity: sql`${products.stockQuantity} + ${delta}`, inStock: sql`(${products.stockQuantity} + ${delta}) > 0` })
-            .where(eq(products.id, proc.finishedProductId));
+            .where(eq(products.id, productId));
         }
       }
 
@@ -1344,7 +1397,8 @@ export class PostgresStorage implements IStorage {
   /** Delete a batch, restoring what it consumed (reverseProductionStock says how). */
   async deleteProduction(id: string): Promise<void> {
     await db.transaction(async (tx) => {
-      const [prod] = await tx.select().from(productions).where(eq(productions.id, id));
+      // Locked like a correction, so a delete and an edit of one batch can't both act on it.
+      const [prod] = await tx.select().from(productions).where(eq(productions.id, id)).for('update');
       if (!prod) return;
       await this.reverseProductionStock(tx, prod, 'deleted');
       await tx.delete(productions).where(eq(productions.id, id));
