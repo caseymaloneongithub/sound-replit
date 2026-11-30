@@ -21,6 +21,9 @@ import { isNull } from "drizzle-orm";
 import { formatInTimeZone } from "date-fns-tz";
 import {
   flavors,
+  productTypes,
+  products as earlierProducts,
+  retailOrderItems,
   retailOrderItemsV2,
   retailOrders,
   retailProductFlavors,
@@ -88,14 +91,15 @@ const pacificDay = (d: Date | null | undefined) => (d ? formatInTimeZone(d, TZ, 
  * one as midnight on whatever device picked it, so a delivery day chosen in New York sits
  * three hours before the same day chosen in Seattle, and reading every value as Pacific
  * time would put it on the evening before. Midnight anywhere in the US is on the hour
- * between 04:00 and 10:00 UTC of that same date, so a value like that is its UTC date;
- * anything else was stamped with the time of day and is read as Pacific time.
+ * between 04:00 and 10:00 UTC of that same date. A day sent as plain YYYY-MM-DD is stored
+ * as 00:00 UTC of that date (review, 2026-11-30: a pickup typed as November 30 came out as
+ * the 29th). So a value on the hour from 00:00 to 10:00 UTC is its UTC date; anything else
+ * was stamped with the time of day and is read as Pacific time.
  */
 export function pickedDay(d: Date | null | undefined): string | null {
   if (!d) return null;
   const onTheHour = d.getUTCMinutes() === 0 && d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0;
-  const hour = d.getUTCHours();
-  return onTheHour && hour >= 4 && hour <= 10 ? d.toISOString().slice(0, 10) : pacificDay(d);
+  return onTheHour && d.getUTCHours() <= 10 ? d.toISOString().slice(0, 10) : pacificDay(d);
 }
 
 function cellText(kind: Kind, v: Cell): string {
@@ -172,6 +176,15 @@ async function readSite() {
           unitPrice: retailOrderItemsV2.unitPrice,
         })
         .from(retailOrderItemsV2);
+      // Lines recorded against the site's earlier product list. Subscriptions billed by
+      // Stripe itself still write these, and an order can carry both kinds of line.
+      const legacyLines = await tx
+        .select({ orderId: retailOrderItems.orderId, productId: retailOrderItems.productId, quantity: retailOrderItems.quantity, unitPrice: retailOrderItems.unitPrice })
+        .from(retailOrderItems);
+      const legacyProducts = await tx
+        .select({ id: earlierProducts.id, name: earlierProducts.name, flavorId: earlierProducts.flavorId, container: earlierProducts.container, productTypeId: earlierProducts.productTypeId })
+        .from(earlierProducts);
+      const legacyTypes = await tx.select({ id: productTypes.id, name: productTypes.name }).from(productTypes);
       const wholesale = await tx
         .select({
           id: wholesaleOrders.id,
@@ -220,6 +233,8 @@ async function readSite() {
           startDate: retailSubscriptions.startDate,
           nextDeliveryDate: retailSubscriptions.nextDeliveryDate,
           cancelledAt: retailSubscriptions.cancelledAt,
+          // Read to tie an order to its subscription; never written to a file.
+          lastPaymentIntentId: retailSubscriptions.lastPaymentIntentId,
         })
         .from(retailSubscriptions);
       const subItems = await tx
@@ -261,7 +276,7 @@ async function readSite() {
         .from(wholesaleUnitTypes);
       const unitTypeFlavors = await tx.select({ unitTypeId: wholesaleUnitTypeFlavors.unitTypeId, flavorId: wholesaleUnitTypeFlavors.flavorId }).from(wholesaleUnitTypeFlavors);
       const flavorRows = await tx.select({ id: flavors.id, name: flavors.name, isActive: flavors.isActive, displayOrder: flavors.displayOrder }).from(flavors);
-      return { retail, retailLines, wholesale, wholesaleLines, adjustments, customers, locations, subs, subItems, products, productFlavors, unitTypes, unitTypeFlavors, flavorRows };
+      return { retail, retailLines, legacyLines, legacyProducts, legacyTypes, wholesale, wholesaleLines, adjustments, customers, locations, subs, subItems, products, productFlavors, unitTypes, unitTypeFlavors, flavorRows };
     },
     { accessMode: "read only", isolationLevel: "repeatable read" },
   );
@@ -351,9 +366,50 @@ function retailPaymentState(status: string, paid: number, owed: number): string 
 /** The name a retail product is sold under: its own name, or its unit when it has none. */
 const retailProductName = (p: Site["products"][number]) => p.productName?.trim() || p.unitType;
 
+/**
+ * Order lines recorded against the site's earlier product list (retail_order_items), said
+ * in today's terms, by order. Leaving them out would understate what was sold: an order
+ * with only these would have no lines at all, and one with both kinds would lose a part
+ * (review, 2026-11-30). The earlier list knows the flavor and the package; the product in
+ * products.csv is filled in when exactly one package there is the same thing.
+ */
+function earlierLines(site: Site): Map<string, Line[]> {
+  const flavorName = new Map(site.flavorRows.map((f) => [f.id, f.name]));
+  const today = new Map(site.products.map((p) => [p.id, p]));
+  const earlier = new Map(site.legacyProducts.map((p) => [p.id, p]));
+  const typeName = new Map(site.legacyTypes.map((t) => [t.id, t.name]));
+  const offered = groupBy(site.productFlavors, (pf) => pf.retailProductId);
+  const out = new Map<string, Line[]>();
+  for (const l of site.legacyLines) {
+    const old = earlier.get(l.productId);
+    // The code that writes these falls back to today's product id when it finds no earlier product.
+    const direct = today.get(l.productId);
+    const flavorId = old?.flavorId ?? direct?.flavorId ?? null;
+    const container = old?.container ?? direct?.container ?? null;
+    const same = direct ? [direct]
+      : container ? site.products.filter((p) => p.container === container && (!flavorId || p.flavorId === flavorId || (offered.get(p.id) ?? []).some((pf) => pf.flavorId === flavorId)))
+      : [];
+    const p = same.length === 1 ? same[0] : undefined;
+    const line: Line = {
+      productId: p?.id ?? null,
+      productName: p ? retailProductName(p) : old ? typeName.get(old.productTypeId) ?? old.name : null,
+      container,
+      flavorId,
+      flavor: flavorId ? flavorName.get(flavorId) ?? null : old?.name ?? null,
+      quantity: l.quantity,
+      unitPrice: num(l.unitPrice),
+    };
+    const list = out.get(l.orderId);
+    if (list) list.push(line);
+    else out.set(l.orderId, [line]);
+  }
+  return out;
+}
+
 function orderRows(site: Site, subscriptionOf: (order: Site["retail"][number]) => string | null): OrderLine[] {
   const flavorName = new Map(site.flavorRows.map((f) => [f.id, f.name]));
   const product = new Map(site.products.map((p) => [p.id, p]));
+  const earlier = earlierLines(site);
   const unitType = new Map(site.unitTypes.map((u) => [u.id, u]));
   const customer = new Map(site.customers.map((c) => [c.id, c]));
   const location = new Map(site.locations.map((l) => [l.id, l]));
@@ -377,7 +433,7 @@ function orderRows(site: Site, subscriptionOf: (order: Site["retail"][number]) =
         quantity: l.quantity,
         unitPrice: num(l.unitPrice),
       };
-    });
+    }).concat(earlier.get(o.id) ?? []);
     const shipped = o.fulfillmentMethod === "ship";
     rows.push(
       ...spread(
@@ -512,7 +568,7 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
       {
         name: "subscription_id",
         kind: "id",
-        about: "For a subscription order, the subscription that produced it: `subscription_id` in subscriptions.csv. Blank for every other order, and for a subscription order whose subscription could not be matched.",
+        about: "For a subscription order, the subscription that produced it: `subscription_id` in subscriptions.csv. Blank for every other order. Also blank for a subscription order whose customer had more than one subscription running when it was placed, where the site cannot tell which one it renewed.",
         get: (r) => r.subscriptionId,
       },
       {
@@ -579,7 +635,7 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
       { name: "paid_date", kind: "date", about: "Wholesale: the day the payment arrived. Blank for retail, which is paid when ordered.", get: (r) => r.paidDay },
       { name: "order_line_count", kind: "whole number", about: "How many lines the order has. 0 for an order with no product lines, which still has one row.", get: (r) => r.lineCount },
       { name: "line_number", kind: "whole number", about: "Which line of the order this row is, from 1. Every order has exactly one row numbered 1.", get: (r) => r.lineNumber },
-      { name: "product_id", kind: "id", about: "What was sold: `product_id` in products.csv.", get: (r) => r.productId },
+      { name: "product_id", kind: "id", about: "What was sold: `product_id` in products.csv. Blank on a line recorded against the site's earlier product list when no one package in products.csv is the same thing; `container` and `flavor` still say what it was.", get: (r) => r.productId },
       { name: "product_name", kind: "text", about: "The package sold, for example `Case of 12 Cans` or `1/6 Barrel Keg`.", get: (r) => r.productName },
       { name: "container", kind: "text", about: "The physical package. The same words are used for retail and wholesale, so this is the column to group packages by.", values: CONTAINERS, get: (r) => r.container },
       { name: "flavor_id", kind: "id", about: "The flavor: `flavor_id` in products.csv.", get: (r) => r.flavorId },
@@ -628,22 +684,32 @@ type SubscriptionRow = {
 
 /**
  * Which subscription a subscription order belongs to. An order row has no link to its
- * subscription, so it is matched by customer: the subscription of theirs that had most
- * recently started when the order was placed (a day's grace, since the first order is
- * written moments before or after the subscription), or their earliest if none had.
+ * subscription, so the export says only what it can be sure of (review, 2026-11-30):
+ *   - the order's payment is the one the subscription says it took last; or
+ *   - the customer has only ever had one subscription; or
+ *   - only one of theirs was running when the order was placed (a day's grace either
+ *     side: the first order is written moments before or after the subscription).
+ * A customer with two running at once, a weekly and a monthly say, gets a blank instead of
+ * a guess. Picking the one that started last put the weekly's renewals on the monthly, and
+ * with them its `orders_count` and `paid_to_date`.
  */
 function subscriptionMatcher(site: Site): (order: Site["retail"][number]) => string | null {
   const email = (s: string | null | undefined) => (s ?? "").trim().toLowerCase();
   const byUser = groupBy(site.subs, (s) => s.userId);
   const byEmail = groupBy(site.subs, (s) => email(s.customerEmail) || null);
+  const byPayment = new Map<string, string>();
+  for (const s of site.subs) if (s.lastPaymentIntentId) byPayment.set(s.lastPaymentIntentId, s.id);
   const DAY = 24 * 60 * 60 * 1000;
   return (order) => {
+    const paidBy = order.stripePaymentIntentId ? byPayment.get(order.stripePaymentIntentId) : undefined;
+    if (paidBy) return paidBy;
     const theirs = new Map<string, Site["subs"][number]>();
     for (const s of [...(order.userId ? byUser.get(order.userId) ?? [] : []), ...(byEmail.get(email(order.customerEmail)) ?? [])]) theirs.set(s.id, s);
-    const candidates = Array.from(theirs.values()).sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
-    if (!candidates.length) return null;
-    const started = candidates.filter((s) => s.startDate.getTime() <= order.orderDate.getTime() + DAY);
-    return (started.length ? started[started.length - 1] : candidates[0]).id;
+    const candidates = Array.from(theirs.values());
+    if (candidates.length <= 1) return candidates[0]?.id ?? null;
+    const at = order.orderDate.getTime();
+    const running = candidates.filter((s) => s.startDate.getTime() <= at + DAY && (!s.cancelledAt || at <= s.cancelledAt.getTime() + DAY));
+    return running.length === 1 ? running[0].id : null;
   };
 }
 
@@ -770,7 +836,7 @@ function subscriptionsTable(rows: SubscriptionRow[]): Table<SubscriptionRow> {
       { name: "order_subtotal", kind: "dollars", about: "What each renewal charges for its products, before sales tax. The price was fixed when the customer signed up, subscriber discount included.", get: (r) => r.subtotal },
       { name: "failed_charge_attempts", kind: "whole number", about: "Charges that have failed since the last one that went through. 0 when all is well.", get: (r) => r.failedAttempts },
       { name: "payment_problem", kind: "true/false", about: "True when a subscription that has not been cancelled has a failed charge outstanding or a charge waiting on the customer or the bank. The one column to filter on for failed charges.", get: (r) => r.paymentProblem },
-      { name: "orders_count", kind: "whole number", about: "How many orders it has produced, the first one included, cancelled ones left out.", get: (r) => r.ordersCount },
+      { name: "orders_count", kind: "whole number", about: "How many orders it has produced, the first one included, cancelled ones left out. Counts the orders in orders.csv that carry this `subscription_id`.", get: (r) => r.ordersCount },
       { name: "first_order_date", kind: "date", about: "The day of its first order on this site. Blank if it has none yet.", get: (r) => r.firstOrderDay },
       { name: "last_order_date", kind: "date", about: "The day of its most recent order: the last renewal that went through.", get: (r) => r.lastOrderDay },
       { name: "paid_to_date", kind: "dollars", about: "What those orders brought in: the sum of their `amount_paid`, tax included.", get: (r) => r.paidToDate },
@@ -813,7 +879,10 @@ function productRows(site: Site): ProductRow[] {
   };
 
   const retailFlavors = groupBy(site.productFlavors, (pf) => pf.retailProductId);
-  const retailSold = groupBy([...site.retailLines.map((l) => ({ id: l.retailProductId, flavorId: l.selectedFlavorId })), ...site.subItems.map((i) => ({ id: i.retailProductId, flavorId: i.selectedFlavorId }))], (x) => x.id);
+  // Lines from the earlier product list count as sold too, where they name a package here,
+  // so every product and flavor an order row carries has its row in this file.
+  const earlierSold = ([] as Line[]).concat(...Array.from(earlierLines(site).values())).map((l) => ({ id: l.productId, flavorId: l.flavorId }));
+  const retailSold = groupBy([...site.retailLines.map((l) => ({ id: l.retailProductId, flavorId: l.selectedFlavorId })), ...site.subItems.map((i) => ({ id: i.retailProductId, flavorId: i.selectedFlavorId })), ...earlierSold], (x) => x.id);
   for (const p of site.products) {
     const { now, ever } = flavorsOf(p.flavorId ? [p.flavorId] : (retailFlavors.get(p.id) ?? []).map((pf) => pf.flavorId), (retailSold.get(p.id) ?? []).map((x) => x.flavorId));
     const price = num(p.price);
