@@ -137,7 +137,15 @@ export default function AdminProfitability() {
   const { toast } = useToast();
   const { data: basisData, isLoading: basisLoading, error: basisError } = useQuery<BasisResponse>({ queryKey: ["/api/profitability/basis"] });
   const { data: scenarios, isLoading: scenariosLoading } = useQuery<Scenario[]>({ queryKey: ["/api/profitability/scenarios"] });
-  const { data: draftData, isLoading: draftLoading } = useQuery<{ draft: Draft | null }>({ queryKey: ["/api/profitability/draft"] });
+  // The draft is asked for again each time the page opens, and the editor waits for that
+  // answer. The copy this browser kept is from before the autosaves that followed it, and
+  // starting from it brought back inputs that had since been changed: rent saved as $2,400
+  // came back as $1,000 (review, 2026-11-30).
+  const { data: draftData, isLoading: draftLoading, isFetchedAfterMount: draftFresh } = useQuery<{ draft: Draft | null }>({
+    queryKey: ["/api/profitability/draft"],
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
 
   const [inputs, setInputs] = useState<ProjectionInputs | null>(null);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
@@ -155,7 +163,7 @@ export default function AdminProfitability() {
   // First load: where this admin left off, else the most recently saved scenario,
   // else a fresh projection from recent sales.
   useEffect(() => {
-    if (inputs || !basisData || !scenarios || draftData === undefined) return;
+    if (inputs || !basisData || !scenarios || !draftFresh || draftData === undefined) return;
     const draft = draftData?.draft;
     if (draft) {
       const stillThere = draft.scenarioId ? scenarios.find((s) => s.id === draft.scenarioId) : undefined;
@@ -171,7 +179,7 @@ export default function AdminProfitability() {
       setName("This week");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [basisData, scenarios, draftData, inputs]);
+  }, [basisData, scenarios, draftData, draftFresh, inputs]);
 
   // Kept as typed, a moment after the last change, so leaving the page loses
   // nothing. The first value after loading is what was just loaded, not a change.
