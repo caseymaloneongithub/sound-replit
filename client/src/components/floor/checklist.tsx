@@ -29,6 +29,7 @@ import {
   kegsWord,
   taskGallonsOut,
   taskProblem,
+  taskRecordedNothing,
   taskText,
   type BrewOnto,
   type FloorTask,
@@ -674,7 +675,7 @@ export function WeekChecklist({ area, data, map, plan, isAdmin }: {
                   ? late ? `was due ${calendarDayWord(t.dueDate, "EEE, MMM d")}` : t.dueDate === data.today ? "due today" : `due ${calendarDayWord(t.dueDate, "EEE, MMM d")}`
                   : late ? "overdue" : null;
                 const records = [recordsLine(t, data.recipes), dueNote].filter(Boolean).join(" · ");
-                const canReopen = isAdmin && done && (t.result?.markOnly || t.kind === "other" || t.kind === "clean" || (!t.fillId && !t.productionId));
+                const canReopen = isAdmin && done && taskRecordedNothing(t.kind, t.result);
                 return (
                   <li key={t.id} className="flex items-start gap-3 py-2.5" data-testid={`task-${t.id}`}>
                     <button

@@ -40,6 +40,7 @@ import {
   completeInputSchema,
   taskFieldsSchema,
   taskProblem,
+  taskRecordedNothing,
   type CompleteInput,
   type FloorTask,
   type FloorTasksData,
@@ -56,6 +57,7 @@ import {
   flavorRecipes,
   fmtGal,
   galText,
+  lockTankMap,
   logProduction,
   moveFill,
   num,
@@ -86,6 +88,9 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
   const kind = task.kind as TaskKind;
   if (kind === "other") return { result: {}, ...nothing };
 
+  // Everything from here reads the tanks and then changes them: one at a time, with every
+  // other tank operation (server/tank-map.ts lockTankMap).
+  await lockTankMap(tx);
   const at = body.at ?? new Date();
   const notes = body.notes ?? null;
   if (!task.vesselId) throw new HttpError(400, "This task has no tank.");
@@ -471,18 +476,24 @@ export function registerFloorTaskRoutes(
     }
   });
 
-  // Uncheck a task that recorded nothing. One that recorded a batch is corrected on the tank or in Productions.
+  // Uncheck a task that recorded nothing. One that recorded work is corrected on the tank or in Productions.
   app.post("/api/floor/tasks/:id/reopen", isAuthenticated, isAdmin, async (req, res) => {
     try {
-      const [task] = await db.select().from(floorTasks).where(eq(floorTasks.id, req.params.id));
-      if (!task) throw new HttpError(404, "No such task");
-      if (!task.doneAt) throw new HttpError(409, "That one isn't checked off.");
-      const result = (task.result as TaskResult | null) ?? {};
-      const recordedNothing = result.markOnly || task.kind === "other" || task.kind === "clean";
-      if (!recordedNothing && (task.fillId || task.productionId)) {
-        throw new HttpError(409, "Checking this off recorded a batch. Correct it on the tank or in Productions.");
-      }
-      await db.update(floorTasks).set({ doneAt: null, doneByUserId: null, result: null, fillId: null, productionId: null }).where(eq(floorTasks.id, task.id));
+      await db.transaction(async (tx) => {
+        // The same row lock as checking off, so the two can't cross.
+        await tx.execute(sql`SELECT id FROM floor_tasks WHERE id = ${req.params.id} FOR UPDATE`);
+        const [task] = await tx.select().from(floorTasks).where(eq(floorTasks.id, req.params.id));
+        if (!task) throw new HttpError(404, "No such task");
+        if (!task.doneAt) throw new HttpError(409, "That one isn't checked off.");
+        // A brew, a drain, a canning or a kegging always moved something unless it was only
+        // marked done. The ids it kept don't say so: kegs taken from the fridge for a flavor
+        // with no Keg recipe leave neither a fill nor a production behind, and unchecking that
+        // would not put the kegs back (review, 2026-11-30).
+        if (!taskRecordedNothing(task.kind as TaskKind, task.result as TaskResult | null)) {
+          throw new HttpError(409, "Checking this off recorded what was done. Correct it on the tank or in Productions.");
+        }
+        await tx.update(floorTasks).set({ doneAt: null, doneByUserId: null, result: null, fillId: null, productionId: null }).where(eq(floorTasks.id, task.id));
+      });
       res.json({ ok: true });
     } catch (e) {
       sendError(res, e, "Couldn't reopen the task");

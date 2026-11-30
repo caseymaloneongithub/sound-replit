@@ -180,6 +180,14 @@ export type TaskResult = {
   leaves?: Leaves;
 };
 
+/**
+ * Whether a checked-off task moved no kombucha, no kegs and no stock, which is what makes
+ * it safe to uncheck: one that was only marked done, a plain to-do, or a cleaning. Every
+ * other kind did the work it names when it was checked off.
+ */
+export const taskRecordedNothing = (kind: TaskKind, result: TaskResult | null | undefined): boolean =>
+  !!result?.markOnly || kind === "other" || kind === "clean";
+
 export type FloorTask = {
   id: string;
   dueDate: string;

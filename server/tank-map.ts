@@ -82,6 +82,18 @@ export function sendError(res: any, e: unknown, fallback: string) {
   return res.status(500).json({ message: fallback });
 }
 
+/**
+ * One tank operation at a time (review, 2026-11-30). Every operation reads what a vessel
+ * holds and then writes what is left, so two at once could both take the same kegs out of
+ * the fridge, or both fill the same tank. Each takes this lock before it reads anything
+ * and waits for the one ahead of it; the lock goes when its transaction ends. The tank map
+ * sees a handful of taps a day, so one lock for all of it costs nothing and, being one,
+ * cannot deadlock. The floor checklists take it too (server/floor-tasks.ts).
+ */
+export async function lockTankMap(tx: Tx): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('tank_map'))`);
+}
+
 export async function openFillsIn(q: Querier, vesselId: string) {
   return q.select().from(vesselFills).where(and(eq(vesselFills.vesselId, vesselId), isNull(vesselFills.emptiedAt)));
 }
@@ -106,6 +118,7 @@ async function leaveTank(q: Updater, vesselId: string, leaves: Leaves | undefine
 
 /** Something goes into a vessel: a batch into an empty tank, or kegs into the fridge. */
 export async function fillVessel(tx: Tx, vesselId: string, body: FillInput, by: string | null): Promise<VesselFill> {
+  await lockTankMap(tx);
   const [vessel] = await tx.select().from(vessels).where(eq(vessels.id, vesselId));
   if (!vessel || !vessel.isActive) throw new HttpError(404, "No such vessel");
   const [flavor] = await tx.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId));
@@ -139,6 +152,7 @@ export async function fillVessel(tx: Tx, vesselId: string, body: FillInput, by: 
  * half-barrels, sixtels or both, each its own group of kegs.
  */
 export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: string | null) {
+  await lockTankMap(tx);
   const [source] = await tx.select().from(vesselFills).where(eq(vesselFills.id, fillId));
   if (!source) throw new HttpError(404, "No such fill");
   if (source.emptiedAt) throw new HttpError(409, "That batch has already left its vessel. Reload the map.");
@@ -211,6 +225,7 @@ export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: stri
 
 /** Packaged, kegs out, dumped: the batch (or part of it) is gone. Or, with "starter", it stays as the tank's starter. */
 export async function emptyFill(tx: Tx, fillId: string, body: EmptyInput, by: string | null) {
+  await lockTankMap(tx);
   const [fill] = await tx.select().from(vesselFills).where(eq(vesselFills.id, fillId));
   if (!fill) throw new HttpError(404, "No such fill");
   if (fill.emptiedAt) throw new HttpError(409, "That batch has already left its vessel. Reload the map.");
@@ -348,6 +363,7 @@ export async function logProduction(tx: Tx, flavorId: string, kind: RecipeKind, 
  * are, half-barrels as the sixtels filled from them. The Keg production adds the stock.
  */
 export async function kegsToSale(tx: Tx, fillId: string, body: ToSaleInput, by: string | null) {
+  await lockTankMap(tx);
   const [fill] = await tx.select().from(vesselFills).where(eq(vesselFills.id, fillId));
   if (!fill) throw new HttpError(404, "No such fill");
   if (fill.emptiedAt) throw new HttpError(409, "Those kegs have already left. Reload the map.");
@@ -490,35 +506,40 @@ export function registerTankMapRoutes(
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     const body = parsed.data;
     try {
-      const [fill] = await db.select().from(vesselFills).where(eq(vesselFills.id, req.params.id));
-      if (!fill) throw new HttpError(404, "No such fill");
-      if (fill.emptiedAt) throw new HttpError(409, "That batch has already left its vessel.");
-      const [vessel] = await db.select().from(vessels).where(eq(vessels.id, fill.vesselId));
-      const kind = (vessel?.kind ?? "fermenter") as VesselKind;
-      if (body.flavorId) {
-        const [flavor] = await db.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId));
-        if (!flavor) throw new HttpError(400, "Pick a flavor");
-      }
-      const patch: Partial<typeof vesselFills.$inferInsert> = { updatedAt: new Date() };
-      if (body.flavorId) patch.flavorId = body.flavorId;
-      if (body.filledAt) patch.filledAt = body.filledAt;
-      if ("brewedAt" in body) patch.brewedAt = kind === "fermenter" ? null : body.brewedAt ?? null;
-      if ("notes" in body) patch.notes = body.notes ?? null;
-      // A corrected amount moves the "as it went in" figure by the same difference, so a
-      // batch that already lost a part keeps that part in its history.
-      if (kind === "fridge") {
-        if (body.kegs !== undefined && body.kegs !== null) {
-          if (!(body.kegs > 0)) throw new HttpError(400, "How many kegs are in there?");
-          patch.kegs = body.kegs;
-          patch.kegsIn = (fill.kegsIn ?? fill.kegs ?? 0) + (body.kegs - (fill.kegs ?? 0));
+      // Read and written under the lock: the amount typed is set against what the fill
+      // holds, and kegs can be leaving it at the same moment.
+      await db.transaction(async (tx) => {
+        await lockTankMap(tx);
+        const [fill] = await tx.select().from(vesselFills).where(eq(vesselFills.id, req.params.id));
+        if (!fill) throw new HttpError(404, "No such fill");
+        if (fill.emptiedAt) throw new HttpError(409, "That batch has already left its vessel.");
+        const [vessel] = await tx.select().from(vessels).where(eq(vessels.id, fill.vesselId));
+        const kind = (vessel?.kind ?? "fermenter") as VesselKind;
+        if (body.flavorId) {
+          const [flavor] = await tx.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId));
+          if (!flavor) throw new HttpError(400, "Pick a flavor");
         }
-        if (body.kegSize) patch.kegSize = body.kegSize;
-      } else if (body.volumeGal !== undefined && body.volumeGal !== null) {
-        if (!(body.volumeGal > 0)) throw new HttpError(400, "How many gallons are in there?");
-        patch.volumeGal = galText(body.volumeGal);
-        patch.volumeGalIn = galText((num(fill.volumeGalIn) ?? num(fill.volumeGal) ?? 0) + (body.volumeGal - (num(fill.volumeGal) ?? 0)));
-      }
-      await db.update(vesselFills).set(patch).where(eq(vesselFills.id, fill.id));
+        const patch: Partial<typeof vesselFills.$inferInsert> = { updatedAt: new Date() };
+        if (body.flavorId) patch.flavorId = body.flavorId;
+        if (body.filledAt) patch.filledAt = body.filledAt;
+        if ("brewedAt" in body) patch.brewedAt = kind === "fermenter" ? null : body.brewedAt ?? null;
+        if ("notes" in body) patch.notes = body.notes ?? null;
+        // A corrected amount moves the "as it went in" figure by the same difference, so a
+        // batch that already lost a part keeps that part in its history.
+        if (kind === "fridge") {
+          if (body.kegs !== undefined && body.kegs !== null) {
+            if (!(body.kegs > 0)) throw new HttpError(400, "How many kegs are in there?");
+            patch.kegs = body.kegs;
+            patch.kegsIn = (fill.kegsIn ?? fill.kegs ?? 0) + (body.kegs - (fill.kegs ?? 0));
+          }
+          if (body.kegSize) patch.kegSize = body.kegSize;
+        } else if (body.volumeGal !== undefined && body.volumeGal !== null) {
+          if (!(body.volumeGal > 0)) throw new HttpError(400, "How many gallons are in there?");
+          patch.volumeGal = galText(body.volumeGal);
+          patch.volumeGalIn = galText((num(fill.volumeGalIn) ?? num(fill.volumeGal) ?? 0) + (body.volumeGal - (num(fill.volumeGal) ?? 0)));
+        }
+        await tx.update(vesselFills).set(patch).where(eq(vesselFills.id, fill.id));
+      });
       res.json({ ok: true });
     } catch (e) {
       sendError(res, e, "Couldn't save the change");
@@ -567,6 +588,7 @@ export function registerTankMapRoutes(
   app.delete("/api/tank-map/fills/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       await db.transaction(async (tx) => {
+        await lockTankMap(tx);
         const [fill] = await tx.select().from(vesselFills).where(eq(vesselFills.id, req.params.id));
         if (!fill) throw new HttpError(404, "No such fill");
         if (fill.emptiedAt) throw new HttpError(409, "Only what is still in a vessel can be removed.");
@@ -581,8 +603,15 @@ export function registerTankMapRoutes(
               ? { kegs: Math.round(gallons / kegGallons(sizeOf(source))) }
               : { volumeGal: galText(gallons) });
             if (source.emptiedAt && source.outcome === "moved") {
-              // The batch goes back where it was. Where other parts of that move are still
-              // out there (half-barrels and sixtels from one tank), only this part returns.
+              // The batch goes back where it was, so that tank has to be free to take it: a
+              // tank holds one batch at a time, and a second one put back beside what was
+              // brewed into it since would be on the books and not on the map (review, 2026-11-30).
+              const [home] = await tx.select().from(vessels).where(eq(vessels.id, source.vesselId));
+              if (home && home.kind !== "fridge" && (await openFillsIn(tx, home.id)).length) {
+                throw new HttpError(409, `${home.name} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home.name} first.`);
+              }
+              // Where other parts of that move are still out there (half-barrels and sixtels
+              // from one tank), only this part returns.
               const others = await tx.select({ id: vesselFills.id }).from(vesselFills)
                 .where(and(eq(vesselFills.fromFillId, source.id), ne(vesselFills.id, fill.id), ne(vesselFills.vesselId, source.vesselId)));
               await tx.update(vesselFills)
@@ -642,22 +671,26 @@ export function registerTankMapRoutes(
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     const body = parsed.data;
     try {
-      const [vessel] = await db.select().from(vessels).where(eq(vessels.id, req.params.id));
-      if (!vessel || !vessel.isActive) throw new HttpError(404, "No such vessel");
-      if (vessel.kind === "fridge") throw new HttpError(400, "The fridge has no status.");
-      if ((await openFillsIn(db, vessel.id)).length) throw new HttpError(409, `${vessel.name} has a batch in it. Its status shows once it is empty.`);
-      let starterFlavorId: string | null = null;
-      if (body.status === "starter") {
-        const [flavor] = await db.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId ?? ""));
-        if (!flavor) throw new HttpError(400, "Pick the starter's flavor");
-        starterFlavorId = flavor.id;
-      }
-      await db.update(vessels).set({
-        status: body.status,
-        starterFlavorId,
-        starterGal: body.status === "starter" && body.starterGal ? galText(body.starterGal) : null,
-        statusAt: new Date(),
-      }).where(eq(vessels.id, vessel.id));
+      await db.transaction(async (tx) => {
+        // Under the lock, so the tank can't be filled between the check and the status.
+        await lockTankMap(tx);
+        const [vessel] = await tx.select().from(vessels).where(eq(vessels.id, req.params.id));
+        if (!vessel || !vessel.isActive) throw new HttpError(404, "No such vessel");
+        if (vessel.kind === "fridge") throw new HttpError(400, "The fridge has no status.");
+        if ((await openFillsIn(tx, vessel.id)).length) throw new HttpError(409, `${vessel.name} has a batch in it. Its status shows once it is empty.`);
+        let starterFlavorId: string | null = null;
+        if (body.status === "starter") {
+          const [flavor] = await tx.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, body.flavorId ?? ""));
+          if (!flavor) throw new HttpError(400, "Pick the starter's flavor");
+          starterFlavorId = flavor.id;
+        }
+        await tx.update(vessels).set({
+          status: body.status,
+          starterFlavorId,
+          starterGal: body.status === "starter" && body.starterGal ? galText(body.starterGal) : null,
+          statusAt: new Date(),
+        }).where(eq(vessels.id, vessel.id));
+      });
       res.json({ ok: true });
     } catch (e) {
       sendError(res, e, "Couldn't save the status");
