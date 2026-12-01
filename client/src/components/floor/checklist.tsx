@@ -26,6 +26,7 @@ import {
   AREA_KINDS,
   TASK_KIND_LABELS,
   brewStartsNewBatch,
+  halfBarrelsForCases,
   kegsWord,
   taskGallonsOut,
   taskProblem,
@@ -62,6 +63,14 @@ type Run = { method: string; url: string; body?: unknown; done: string };
 
 const one = (n: number) => Number(n.toFixed(1));
 const casesWord = (n: number) => `${n} ${n === 1 ? "case" : "cases"}`;
+/** How the cases entered compare with the task's goal; null until there is a count to compare. */
+const casesGoalLine = (cases: number, goal: number | null) =>
+  !goal || !(Number.isInteger(cases) && cases > 0) ? null
+    : cases === goal ? "That is the goal."
+    : `${Math.abs(cases - goal)} ${cases < goal ? "under" : "over"} the goal of ${casesWord(goal)}.`;
+/** Half-barrels of one flavor in the fridge. */
+const halfBarrelsIn = (fridge: TankMapVessel | null | undefined, flavorId: string | null | undefined) =>
+  (fridge?.fills ?? []).filter((f) => f.flavorId === flavorId && (f.kegSize ?? "half") === "half").reduce((sum, f) => sum + (f.kegs ?? 0), 0);
 
 /** What checking a task off will record, in a line. */
 function recordsLine(t: FloorTask, recipes: Recipes): string | null {
@@ -72,6 +81,10 @@ function recordsLine(t: FloorTask, recipes: Recipes): string | null {
     case "drain":
       return "Moves the batch on the map";
     case "can": {
+      if (t.vesselKind === "fridge") {
+        const kegs = kegCountWord(t.halfBarrels ?? halfBarrelsForCases(t.cases ?? 0), "half");
+        return r.can ? `Takes ${kegs} from the fridge and logs ${r.can}` : `Takes ${kegs} from the fridge; ${t.flavorName} has no Can recipe, so nothing is logged`;
+      }
       const g = gal(one(taskGallonsOut(t)));
       if (!t.flavorId) return `Takes ${g} and logs the Can recipe`;
       return r.can ? `Takes ${g} and logs ${r.can}` : `Takes ${g}; ${t.flavorName} has no Can recipe, so nothing is logged`;
@@ -100,7 +113,11 @@ function doneLine(t: FloorTask): string {
     const onto = r.starterGallons ? ` onto ${gal(r.starterGallons)} of starter` : r.toppedUp ? ", added to the batch" : "";
     what = `${gal(r.gallons ?? 0)} brewed${onto}, ${gal(r.tankGallons ?? 0)} in the tank`;
   } else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
-  else if (t.kind === "can") what = `${casesWord(r.cases ?? 0)}, ${gal(r.gallonsOut ?? 0)}`;
+  else if (t.kind === "can") {
+    what = t.vesselKind === "fridge"
+      ? `${casesWord(r.cases ?? 0)} from ${kegCountWord(r.halfBarrels ?? 0, "half")} in the fridge`
+      : `${casesWord(r.cases ?? 0)}, ${gal(r.gallonsOut ?? 0)}`;
+  }
   else if (t.kind === "keg") {
     what = t.vesselKind === "fridge"
       ? `${kegCountWord(r.sixtels ?? 0, "sixth")} to sale stock${r.halfBarrels ? ` from ${kegCountWord(r.halfBarrels, "half")}` : ""}`
@@ -120,7 +137,8 @@ function vesselChoices(kind: TaskKind, area: TaskArea, vessels: TankMapVessel[])
     case "drain":
       return fermenters;
     case "can":
-      return brites;
+      // Usually from a brite; also from half-barrels in the fridge (owner, 2026-11-30).
+      return [...brites, ...fridges];
     case "keg":
       return area === "brewing" ? fermenters : [...brites, ...fridges];
     case "clean":
@@ -175,7 +193,7 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
   const [notes, setNotes] = useState(initial?.notes ?? "");
   const choices = vesselChoices(kind, area, map.vessels);
   const vessel = map.vessels.find((v) => v.id === vesselId);
-  const fromFridge = kind === "keg" && vessel?.kind === "fridge";
+  const fromFridge = (kind === "keg" || kind === "can") && vessel?.kind === "fridge";
   const pickKind = (k: TaskKind) => {
     setKind(k);
     const v = firstVessel(k);
@@ -187,6 +205,11 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
     const v = map.vessels.find((x) => x.id === id);
     if (kind === "brew") {
       if (v?.status === "starter" && v.starterFlavorId) setFlavorId(v.starterFlavorId);
+    } else if (v?.kind === "fridge") {
+      // When the fridge holds kegs of one flavor only, that is the flavor. Canning takes half-barrels.
+      const kegs = v.fills.filter((f) => kind !== "can" || (f.kegSize ?? "half") === "half");
+      const theirs = Array.from(new Set(kegs.map((f) => f.flavorId)));
+      if (theirs.length === 1) setFlavorId(theirs[0]);
     } else if (batchFlavor(id)) setFlavorId(batchFlavor(id));
   };
   const fields: TaskFields = {
@@ -289,7 +312,12 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
           <div className="space-y-1">
             <Label htmlFor="task-cases">Cases</Label>
             <Input id="task-cases" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={cases} onChange={(e) => setCases(e.target.value)} data-testid="input-task-cases" />
-            {intOrNull(cases) ? <p className="text-xs text-muted-foreground">That takes {gal(one(Number(cases) * GALLONS_PER_CASE))}.</p> : null}
+            {fromFridge ? (
+              <p className="text-xs text-muted-foreground" data-testid="text-task-can-fridge">
+                {intOrNull(cases) ? `That takes ${kegCountWord(halfBarrelsForCases(Number(cases)), "half")}. ` : "Canned from half-barrels: each one fills about 13 cases. "}
+                {flavorId ? `The fridge has ${kegCountWord(halfBarrelsIn(vessel, flavorId), "half")} of ${map.flavors.find((f) => f.id === flavorId)?.name ?? "that flavor"}.` : ""}
+              </p>
+            ) : intOrNull(cases) ? <p className="text-xs text-muted-foreground">That takes {gal(one(Number(cases) * GALLONS_PER_CASE))}.</p> : null}
           </div>
         )}
         {kind === "keg" && (
@@ -362,6 +390,9 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   // Can: the cases, and the gallons they took.
   const [cases, setCases] = useState(task.cases !== null ? String(task.cases) : "");
   const [outTyped, setOutTyped] = useState<string | null>(null);
+  // Canned from half-barrels in the fridge: how many were opened. Follows the cases until it is typed.
+  const canFromFridge = task.kind === "can" && vessel?.kind === "fridge";
+  const [canHalvesTyped, setCanHalvesTyped] = useState<string | null>(task.halfBarrels ? String(task.halfBarrels) : null);
   // Keg: how many of each.
   const fromFridge = task.kind === "keg" && vessel?.kind === "fridge";
   const fridgeSize: KegSize = task.halfBarrels ? "half" : "sixth";
@@ -410,6 +441,21 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     else if (dest.capacityGal && movedN > dest.capacityGal + REMAINDER_GALLONS) problem = `${dest.name} holds ${gal(dest.capacityGal)}.`;
     body = { toVesselId: toId, gallons: movedN };
     if (dest?.status === "needs_cleaning") lines.push(`${dest.name} is marked as needing cleaning.`);
+  } else if (task.kind === "can" && vessel && canFromFridge) {
+    // Each half-barrel that was opened leaves the fridge, and the cases are logged.
+    const casesN = Number(cases);
+    const haveKegs = halfBarrelsIn(vessel, task.flavorId);
+    const halvesN = canHalvesTyped === null ? (casesN > 0 ? halfBarrelsForCases(casesN) : 0) : Number(canHalvesTyped);
+    const took = casesN * GALLONS_PER_CASE;
+    if (!(Number.isInteger(casesN) && casesN > 0)) problem = casesN > 0 ? "Count whole cases." : "How many cases?";
+    else if (!(Number.isInteger(halvesN) && halvesN > 0)) problem = "How many half-barrels were used?";
+    else if (halvesN > haveKegs) problem = `The fridge has ${kegCountWord(haveKegs, "half")} of ${task.flavorName}.`;
+    else if (took > halvesN * KEG_GALLONS.half + REMAINDER_GALLONS) problem = `${kegCountWord(halvesN, "half")} ${halvesN === 1 ? "holds" : "hold"} ${gal(halvesN * KEG_GALLONS.half)}; ${casesN} cases take ${gal(one(took))}.`;
+    body = { cases: casesN, halfBarrels: halvesN };
+    goalLine = casesGoalLine(casesN, task.cases);
+    lines.push(`The fridge has ${kegCountWord(haveKegs, "half")} of ${task.flavorName}. A half-barrel that was opened counts as used.`);
+    const canRecipe = recipes(task.flavorId).can;
+    lines.push(canRecipe ? `Logs ${canRecipe} for the cases: cans, ends, boxes and stickers are drawn, and the cases go to stock.` : `${task.flavorName} has no Can recipe, so nothing is logged in the inventory.`);
   } else if (task.kind === "can" && vessel) {
     const casesN = Number(cases);
     const outN = outTyped === null ? one(casesN * GALLONS_PER_CASE) : Number(outTyped);
@@ -420,10 +466,7 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     else if (!(outN > 0)) problem = "How many gallons did they take?";
     else if (outN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}; ${casesN} cases take ${gal(outN)}.`;
     body = { cases: casesN, gallonsOut: outN };
-    const goalCases = task.cases ?? 0;
-    if (goalCases > 0 && Number.isInteger(casesN) && casesN > 0) {
-      goalLine = casesN === goalCases ? "That is the goal." : `${Math.abs(casesN - goalCases)} ${casesN < goalCases ? "under" : "over"} the goal of ${casesWord(goalCases)}.`;
-    }
+    goalLine = casesGoalLine(casesN, task.cases);
     if (batch && task.flavorId && batch.flavorId !== task.flavorId) lines.push(`${vessel.name} holds ${batch.flavorName}, not ${task.flavorName}: it is recorded as ${batch.flavorName}.`);
     const canRecipe = recipes(batch?.flavorId).can;
     if (batch) lines.push(canRecipe ? `Logs ${canRecipe} for the cases: cans, ends, boxes and stickers are drawn, and the cases go to stock.` : `${batch.flavorName} has no Can recipe, so nothing is logged in the inventory.`);
@@ -551,11 +594,19 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
               <Label htmlFor="done-cases">Cases canned</Label>
               <Input id="done-cases" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={cases} onChange={(e) => setCases(e.target.value)} data-testid="input-done-cases" />
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="done-out">Gallons taken</Label>
-              <Input id="done-out" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
-                value={outTyped ?? String(body.gallonsOut ?? "")} onChange={(e) => setOutTyped(e.target.value)} data-testid="input-done-out" />
-            </div>
+            {canFromFridge ? (
+              <div className="space-y-1">
+                <Label htmlFor="done-can-halves">Half-barrels used</Label>
+                <Input id="done-can-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0"
+                  value={canHalvesTyped ?? String(body.halfBarrels ?? "")} onChange={(e) => setCanHalvesTyped(e.target.value)} data-testid="input-done-can-halves" />
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <Label htmlFor="done-out">Gallons taken</Label>
+                <Input id="done-out" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
+                  value={outTyped ?? String(body.gallonsOut ?? "")} onChange={(e) => setOutTyped(e.target.value)} data-testid="input-done-out" />
+              </div>
+            )}
           </div>
         )}
         {task.kind === "keg" && (

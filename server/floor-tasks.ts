@@ -13,7 +13,9 @@
  *          its starter (owner, 2026-11-30); or, when the staff say so, it is more of the
  *          batch already there.
  *   drain  moves the batch to a brite.
- *   can    takes the gallons out of the brite and logs the Can recipe for the cases.
+ *   can    takes the gallons out of the brite and logs the Can recipe for the cases. Out
+ *          of the fridge it takes the half-barrels that were opened instead (owner,
+ *          2026-11-30: "We can also can or keg from 1/2 barrel kegs in the fridge").
  *   keg    from a brite: sixtels go to sale stock (the Keg recipe), half-barrels to the
  *          fridge. From a fermenter: everything goes to the fridge to chill and carbonate
  *          ("Sometimes we keg 1/2 and 1/6 from the fermenters, chill in fridge and
@@ -32,12 +34,13 @@ import { checkMaterialStockAlerts } from "./material-alerts";
 import { flavors, floorTasks, users, vesselFills, vessels, type FloorTaskRow } from "@shared/schema";
 import { PICKUP_POLICY, getPacificWeekRange } from "@shared/pickup-policy";
 import { GALLONS_PER_CASE } from "@shared/profitability";
-import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type KegSize, type VesselKind } from "@shared/tank-map";
+import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type FillOutcome, type KegSize, type VesselKind } from "@shared/tank-map";
 import {
   TASK_FIELD_NAMES,
   breweryDay,
   brewStartsNewBatch,
   completeInputSchema,
+  halfBarrelsForCases,
   taskFieldsSchema,
   taskProblem,
   taskRecordedNothing,
@@ -80,6 +83,22 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
 
 type Done = { result: TaskResult; fillId: string | null; productionId: string | null };
+
+/** Kegs of one flavor and size leave the fridge, oldest first. Refused when it doesn't hold that many. */
+async function takeFromFridge(tx: Tx, fridgeId: string, flavorId: string, size: KegSize, need: number, at: Date, outcome: FillOutcome, notes: string | null, by: string | null) {
+  const groups = (await openFillsIn(tx, fridgeId))
+    .filter((f) => f.flavorId === flavorId && f.kegs !== null && sizeOf(f) === size)
+    .sort((a, b) => +new Date(a.filledAt) - +new Date(b.filledAt));
+  const have = groups.reduce((s, g) => s + (g.kegs ?? 0), 0);
+  if (need > have) throw new HttpError(400, `The fridge has ${kegCountWord(have, size)} of that flavor.`);
+  let left = need;
+  for (const g of groups) {
+    if (left <= 0) break;
+    const take = Math.min(left, g.kegs ?? 0);
+    await takeKegs(tx, g, take, at, outcome, notes, by);
+    left -= take;
+  }
+}
 
 /** Do what the task says, with the amounts as they turned out, and say what was recorded. */
 async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by: string | null): Promise<Done> {
@@ -184,6 +203,29 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
     }
 
     case "can": {
+      if (vesselKind === "fridge") {
+        // Canned from half-barrels in the fridge. Each keg that was opened leaves it, the
+        // oldest first: the fridge counts whole kegs, so what is left in one isn't kept.
+        if (!task.flavorId) throw new HttpError(400, "This task has no flavor.");
+        const cases = body.cases ?? task.cases ?? 0;
+        if (!(cases > 0)) throw new HttpError(400, "How many cases?");
+        const halves = body.halfBarrels ?? task.halfBarrels ?? halfBarrelsForCases(cases);
+        if (!(halves > 0)) throw new HttpError(400, "How many half-barrels were used?");
+        const took = cases * GALLONS_PER_CASE;
+        if (took > halves * KEG_GALLONS.half + REMAINDER_GALLONS) {
+          throw new HttpError(400, `${kegCountWord(halves, "half")} ${halves === 1 ? "holds" : "hold"} ${fmtGal(halves * KEG_GALLONS.half)} gal; ${cases} cases take ${fmtGal(round1(took))} gal.`);
+        }
+        await takeFromFridge(tx, vessel.id, task.flavorId, "half", halves, at, "packaged", notes, by);
+        const logged = await logProduction(tx, task.flavorId, "can", cases, at, "Half-barrels from the fridge, from the production checklist");
+        return {
+          result: {
+            cases, halfBarrels: halves, gallonsOut: round1(took), flavorName: await flavorNameOf(task.flavorId),
+            recipeTitle: logged.recipeTitle, noRecipe: !logged.productionId,
+          },
+          fillId: null,
+          productionId: logged.productionId,
+        };
+      }
       if (!batch) throw new HttpError(409, `${vessel.name} has nothing in it.`);
       const cases = body.cases ?? task.cases ?? 0;
       if (!(cases > 0)) throw new HttpError(400, "How many cases?");
@@ -214,19 +256,7 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
         const made = size === "sixth" ? need : body.sixtels ?? task.sixtels ?? need * SIXTELS_PER_HALF_BARREL;
         if (size === "half" && made > need * SIXTELS_PER_HALF_BARREL) throw new HttpError(400, "A half-barrel fills three sixtels.");
         if (!(made > 0)) throw new HttpError(400, "How many sixtels went to sale stock?");
-        const groups = (await openFillsIn(tx, vessel.id))
-          .filter((f) => f.flavorId === task.flavorId && f.kegs !== null && sizeOf(f) === size)
-          .sort((a, b) => +new Date(a.filledAt) - +new Date(b.filledAt));
-        const haveKegs = groups.reduce((s, g) => s + (g.kegs ?? 0), 0);
-        if (need > haveKegs) throw new HttpError(400, `The fridge has ${kegCountWord(haveKegs, size)} of that flavor.`);
-        // Oldest kegs first.
-        let left = need;
-        for (const g of groups) {
-          if (left <= 0) break;
-          const take = Math.min(left, g.kegs ?? 0);
-          await takeKegs(tx, g, take, at, "sale", notes, by);
-          left -= take;
-        }
+        await takeFromFridge(tx, vessel.id, task.flavorId, size, need, at, "sale", notes, by);
         const logged = await logProduction(tx, task.flavorId, "keg", made, at, "Sixtels from the fridge, from the production checklist");
         return {
           result: { halfBarrels: size === "half" ? need : 0, sixtels: made, kegsTo: "sale", recipeTitle: logged.recipeTitle, noRecipe: !logged.productionId },
@@ -324,11 +354,13 @@ export function registerFloorTaskRoutes(
   }
 
   /** The tanks and the flavor a task names have to exist. */
-  async function checkReferences(t: { vesselId: string | null; toVesselId: string | null; flavorId: string | null }) {
+  async function checkReferences(t: { kind: string; vesselId: string | null; toVesselId: string | null; flavorId: string | null }) {
     for (const id of [t.vesselId, t.toVesselId]) {
       if (!id) continue;
-      const [v] = await db.select({ id: vessels.id }).from(vessels).where(and(eq(vessels.id, id), eq(vessels.isActive, true)));
+      const [v] = await db.select({ id: vessels.id, kind: vessels.kind }).from(vessels).where(and(eq(vessels.id, id), eq(vessels.isActive, true)));
       if (!v) throw new HttpError(400, "That tank isn't on the map.");
+      // Out of the fridge, the flavor is what says which kegs.
+      if (id === t.vesselId && v.kind === "fridge" && (t.kind === "can" || t.kind === "keg") && !t.flavorId) throw new HttpError(400, "Pick the flavor of the kegs");
     }
     if (t.flavorId) {
       const [f] = await db.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, t.flavorId));

@@ -81,7 +81,7 @@ export function taskProblem(t: TaskFields): string | null {
     case "drain":
       return t.vesselId ? null : "Pick the fermenter to drain";
     case "can":
-      if (!t.vesselId) return "Pick the brite";
+      if (!t.vesselId) return "Pick the brite, or the fridge";
       if (!(t.cases !== null && t.cases > 0)) return "How many cases?";
       return null;
     case "keg":
@@ -229,6 +229,13 @@ export type FloorTasksData = {
 
 const galWord = (n: number) => `${Number.isInteger(n) ? n : Number(n.toFixed(1))} gal`;
 
+/**
+ * Half-barrels it takes to can that many cases out of the fridge (owner, 2026-11-30: "We
+ * can also can or keg from 1/2 barrel kegs in the fridge"). One holds 15.5 gal, which is
+ * 13 cases and most of a 14th.
+ */
+export const halfBarrelsForCases = (cases: number) => Math.max(1, Math.ceil((cases * GALLONS_PER_CASE - REMAINDER_GALLONS) / KEG_GALLONS.half));
+
 /** Gallons a canning or kegging task takes out of its tank. */
 export const taskGallonsOut = (t: Pick<FloorTask, "cases" | "halfBarrels" | "sixtels">) =>
   (t.cases ?? 0) * GALLONS_PER_CASE + (t.halfBarrels ?? 0) * KEG_GALLONS.half + (t.sixtels ?? 0) * KEG_GALLONS.sixth;
@@ -250,7 +257,8 @@ export function taskText(t: FloorTask): string {
     case "drain":
       return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${t.toVesselName ?? "a brite"}`;
     case "can":
-      return `Can ${flavor ? `${flavor}, ` : ""}${t.cases ?? 0} ${t.cases === 1 ? "case" : "cases"} from ${t.vesselName ?? "a brite"}`;
+      // Out of the fridge it is canned from half-barrels.
+      return `Can ${flavor ? `${flavor}, ` : ""}${t.cases ?? 0} ${t.cases === 1 ? "case" : "cases"} from ${t.vesselKind === "fridge" ? "half-barrels in the fridge" : t.vesselName ?? "a brite"}`;
     case "keg":
       if (t.vesselKind === "fridge") {
         // Out of the fridge kegs go to sale stock: sixtels as they are, or filled from half-barrels.
