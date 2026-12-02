@@ -210,13 +210,10 @@ export interface PaymentFailureCustomerEmailParams extends PaymentFailureEmailPa
  *
  * Every step it gives has to work as the site is today:
  *  - not paused: the next automatic try picks up whatever card is on file then.
- *  - paused with no card on file: "Try payment again" on the subscription works,
- *    because Stripe never saw a request for that charge.
- *  - paused after a decline: the customer's "Try payment again" re-sends the
- *    refused request and Stripe refuses it again for about a day, even with a new
- *    card (seen on staging, 2026-12-01). Staff's retry sends a new one, so this
- *    email asks for a reply. Point it at the button once the customer's retry
- *    sends a new request too.
+ *  - paused, for want of a card or after a decline: "Try payment again" on the
+ *    subscription makes a fresh attempt on the card on file now (see
+ *    chargeSubscriptionNow), and a reply reaches the office.
+ *  - a failure on our side asks nothing of the customer.
  * Built apart from the send so the wording can be checked without a mail transport.
  */
 export function buildPaymentFailureEmail(params: PaymentFailureCustomerEmailParams): { subject: string; text: string; html: string } {
@@ -245,9 +242,9 @@ export function buildPaymentFailureEmail(params: PaymentFailureCustomerEmailPara
       `Sign in if asked, then tap ${name('Manage Payment Method')} at the top of the page.`,
     ];
     if (!paused) return [...fixCard, retryLine];
-    return params.cause === 'no-card'
-      ? [...fixCard, `Once your card is saved, tap ${name('Try payment again')} on your subscription, under Subscriptions on that same page. That charges the card and puts your next case back on the schedule. Or reply to this email and we'll take care of it.`]
-      : [...fixCard, `Once your card is saved, reply to this email and we'll restart your subscription.`];
+    // After a decline the same card may be the fix (funds added), so "ready", not "saved".
+    const ready = params.cause === 'no-card' ? 'Once your card is saved' : 'When your card is ready';
+    return [...fixCard, `${ready}, tap ${name('Try payment again')} on your subscription, under Subscriptions on that same page. That charges the card and puts your next case back on the schedule. Or reply to this email and we'll take care of it.`];
   };
 
   const text = [

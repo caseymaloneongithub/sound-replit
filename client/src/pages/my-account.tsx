@@ -228,7 +228,7 @@ export default function MyAccount() {
       queryClient.invalidateQueries({ queryKey: ["/api/my-orders"] });
       toast({ title: "Payment retried", description: res.message });
     },
-    onError: (e: any) => toast({ title: "Payment didn't go through", description: e.message, variant: "destructive" }),
+    onError: (e: unknown) => toast({ title: "Payment didn't go through", description: apiErrorMessage(e, "Please try again."), variant: "destructive" }),
   });
 
   const lifecycleMutation = useMutation({

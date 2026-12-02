@@ -6989,8 +6989,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     return { nextDeliveryDate, nextChargeAt: getBillingDateForPickup(nextDeliveryDate) };
   }
 
-  // "I fixed my card — charge it now." Only valid on a failed/retrying payment;
-  // double-charge-safe (idempotency key is the billing period, unchanged here).
+  // "I fixed my card — charge it now." Only valid on a failed/retrying payment.
+  // A fresh attempt; see chargeSubscriptionNow for what makes that double-charge-safe.
   app.post("/api/my-subscriptions/:id/retry-charge", isAuthenticated, async (req: any, res) => {
     try {
       const sub = await loadOwnedSubscription(req.params.id, req.user.id);

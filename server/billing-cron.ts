@@ -794,12 +794,14 @@ const hasFailedCharge = (sub: { billingStatus: string; retryCount: number }, byS
   ['retrying', 'payment_failed', 'awaiting_auth'].includes(sub.billingStatus) || (byStaff && sub.retryCount > 0);
 
 /**
- * Customer-initiated immediate retry after a failed payment ("I fixed my card,
- * charge it now"). Safe against double-charges: the idempotency key derives from
- * nextChargeAt, which this does not change, so re-presenting the same billing
- * period returns the original PaymentIntent. retryCount is deliberately kept —
- * repeated failed retries still march toward the pause. Before either path
- * charges, settlePriorAttempts() settles whatever the last attempt left open.
+ * An immediate retry after a failed payment ("I fixed my card, charge it now"),
+ * asked for by the customer on My Account or by staff. It is a FRESH attempt
+ * with a new idempotency key, made safe against double-charges by what comes
+ * first: the processing lock, settlePriorAttempts() settling whatever earlier
+ * attempts left open (or refusing), and one compare-and-set claim of the cycle.
+ * retryCount is deliberately kept — repeated failed retries still march toward
+ * the pause. The two callers differ only in which subscriptions they may retry
+ * (hasFailedCharge) and in the words of the reply.
  */
 export async function chargeSubscriptionNow(subscriptionId: string, options: { byStaff?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
   if (!stripe) return { ok: false, message: "Billing isn't configured" };
@@ -870,7 +872,7 @@ export async function chargeSubscriptionNow(subscriptionId: string, options: { b
     if (items.length === 0) return { ok: false, message: 'This subscription has no items' };
     // Claim the failed cycle in ONE compare-and-set against the row as read under
     // the lock: back to active, so the charge and its bookkeeping run the normal
-    // path, and for staff re-keyed to now. Staff asked for a NEW attempt: the last
+    // path, and re-keyed to now. A retry asks for a NEW attempt: the last
     // attempt's key carries Stripe's refusal (a detached card, a decline), and
     // re-presenting it replays that refusal even after the customer saved a new
     // card. A new key can't double an open attempt — settlePriorAttempts above
@@ -879,7 +881,16 @@ export async function chargeSubscriptionNow(subscriptionId: string, options: { b
     // moves nextChargeAt and resets the retries, so the row no longer matches,
     // nothing is claimed, and no key is minted. What remains is the moment
     // between this claim and Stripe accepting the charge.
-    const nextChargeAt = options.byStaff ? new Date() : current.nextChargeAt;
+    //
+    // The customer's own retry is re-keyed too (owner, 2026-12-01). It used to
+    // keep nextChargeAt, and with it the key of the request Stripe had just
+    // refused: with a new card Stripe rejected the changed request ("Keys for
+    // idempotent requests can only be used with the same parameters"), with the
+    // same card it replayed the stored decline, and "Try payment again" could
+    // not succeed for about a day. Everything above that makes a new key safe
+    // is the same whoever asks: the processing lock, the settling of earlier
+    // attempts, and this compare-and-set.
+    const nextChargeAt = new Date();
     const claimed = await db.update(retailSubscriptions)
       .set({ status: 'active', billingStatus: 'active', nextChargeAt })
       .where(and(
