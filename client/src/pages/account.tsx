@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
+import { useBillingPortal } from "@/hooks/use-billing-portal";
 import { useLocation } from "wouter";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -81,22 +82,7 @@ export default function Account() {
     enabled: !!user,
   });
 
-  const createBillingPortalMutation = useMutation({
-    mutationFn: async () => {
-      return await apiRequest("POST", "/api/create-billing-portal", {});
-    },
-    onSuccess: (data: { url: string }) => {
-      // Open Stripe billing portal in new tab
-      window.open(data.url, '_blank');
-    },
-    onError: (error: any) => {
-      toast({
-        title: "Error",
-        description: error.message || "Failed to open billing portal",
-        variant: "destructive",
-      });
-    },
-  });
+  const billingPortal = useBillingPortal();
 
   if (isLoading || subscriptionsLoading) {
     return (
@@ -327,13 +313,13 @@ export default function Account() {
               <p className="text-sm text-muted-foreground mb-4">
                 Manage your payment methods and billing information through Stripe's secure portal.
               </p>
-              <Button 
-                onClick={() => createBillingPortalMutation.mutate()}
-                disabled={createBillingPortalMutation.isPending}
+              <Button
+                onClick={billingPortal.open}
+                disabled={billingPortal.opening}
                 data-testid="button-update-payment-method"
                 className="w-full"
               >
-                {createBillingPortalMutation.isPending ? (
+                {billingPortal.opening ? (
                   <>
                     <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                     Opening...

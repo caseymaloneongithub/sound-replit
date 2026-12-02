@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Subscription, Product, RetailOrder } from "@shared/schema";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -14,6 +14,7 @@ import { apiRequest, apiErrorMessage, queryClient } from "@/lib/queryClient";
 import { reloadCart } from "@/lib/cart-refresh";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
+import { useBillingPortal } from "@/hooks/use-billing-portal";
 import { ToastAction } from "@/components/ui/toast";
 import { useLocation } from "wouter";
 import { PickupInfo } from "@/components/pickup-info";
@@ -45,6 +46,27 @@ type OrderWithDetails = {
   order: RetailOrder;
   lines: OrderLine[];
 };
+
+// Going to Stripe and back is a full page load, so the tab the customer left
+// from is kept for the trip and read back when the page opens again.
+type AccountTab = "orders" | "subscriptions";
+const RETURN_TAB_KEY = "my-account-return-tab";
+const asTab = (value: string | null): AccountTab | null =>
+  value === "orders" || value === "subscriptions" ? value : null;
+function returnTab(): AccountTab | null {
+  try {
+    return asTab(sessionStorage.getItem(RETURN_TAB_KEY));
+  } catch {
+    return null; // storage can be blocked; the page then opens on its usual tab
+  }
+}
+function forgetReturnTab() {
+  try {
+    sessionStorage.removeItem(RETURN_TAB_KEY);
+  } catch {
+    // nothing was kept
+  }
+}
 
 export default function MyAccount() {
   const { toast } = useToast();
@@ -266,21 +288,23 @@ export default function MyAccount() {
     },
   });
 
-  const createBillingPortalMutation = useMutation({
-    mutationFn: async () => {
-      return await apiRequest("POST", "/api/create-billing-portal", {});
-    },
-    onSuccess: (data: { url: string }) => {
-      window.open(data.url, '_blank');
-    },
-    onError: (error: any) => {
-      toast({
-        title: "Error",
-        description: error.message || "Failed to open billing portal",
-        variant: "destructive",
-      });
-    },
-  });
+  const billingPortal = useBillingPortal();
+  const [tab, setTab] = useState<AccountTab>(() => returnTab() ?? "orders");
+  // Read once: a later visit opens on the usual tab again. "pageshow" also covers
+  // Back from Stripe, which can bring this page back without loading it.
+  useEffect(() => {
+    forgetReturnTab();
+    window.addEventListener("pageshow", forgetReturnTab);
+    return () => window.removeEventListener("pageshow", forgetReturnTab);
+  }, []);
+  const openBillingPortal = () => {
+    try {
+      sessionStorage.setItem(RETURN_TAB_KEY, tab);
+    } catch {
+      // storage can be blocked; coming back then opens on the usual tab
+    }
+    billingPortal.open();
+  };
 
   const updateFlavorMutation = useMutation({
     mutationFn: async ({ subscriptionId, itemId, selectedFlavorId }: { subscriptionId: string; itemId: string; selectedFlavorId: string }) => {
@@ -559,19 +583,19 @@ export default function MyAccount() {
             </p>
           </div>
           <Button
-            onClick={() => createBillingPortalMutation.mutate()}
-            disabled={createBillingPortalMutation.isPending}
+            onClick={openBillingPortal}
+            disabled={billingPortal.opening}
             data-testid="button-manage-payment"
           >
             <CreditCard className="w-4 h-4 mr-2" />
-            {createBillingPortalMutation.isPending ? "Opening..." : "Manage Payment Method"}
+            {billingPortal.opening ? "Opening..." : "Manage Payment Method"}
           </Button>
         </div>
         <div className="mb-6 -mt-2">
           <PaymentMethodsOnFile />
         </div>
 
-        <Tabs defaultValue="orders" className="w-full" data-testid="tabs-my-account">
+        <Tabs value={tab} onValueChange={(value) => setTab(asTab(value) ?? "orders")} className="w-full" data-testid="tabs-my-account">
           <TabsList className="grid w-full grid-cols-2 max-w-md mb-8">
             <TabsTrigger value="orders" data-testid="tab-orders">
               <Package className="w-4 h-4 mr-2" />
