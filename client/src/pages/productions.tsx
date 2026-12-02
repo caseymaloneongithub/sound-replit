@@ -18,7 +18,8 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { Loader2, Plus } from "lucide-react";
+import { Loader2 } from "lucide-react";
+import { Link } from "wouter";
 import { lineDraw } from "@shared/material-waste";
 
 type Recipe = {
@@ -48,20 +49,16 @@ const fmtDate = (d: string) => {
   return new Date(y, m - 1, day).toLocaleDateString("en-US",
     { year: "numeric", month: "short", day: "numeric" });
 };
-// Local calendar date — toISOString() is UTC, which after 5pm Pacific is tomorrow.
-const todayISO = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-};
 
-// With `initial`, the form corrects that batch instead of logging a new one; the server
-// moves stock by the difference (owner, 2026-11-18).
-function LogProductionForm({ recipes, showCost, initial, onClose }: { recipes: Recipe[]; showCost: boolean; initial?: Production | null; onClose: () => void }) {
+// Corrects a batch; the server moves stock by the difference (owner, 2026-11-18). A new
+// batch is not logged here any more: the Tank Map records them all, with the tank they
+// came from (owner, 2026-12-02: "It should all be done on the tank map page").
+function EditProductionForm({ recipes, showCost, initial, onClose }: { recipes: Recipe[]; showCost: boolean; initial: Production; onClose: () => void }) {
   const { toast } = useToast();
-  const [processId, setProcessId] = useState<string>(initial?.processId ?? recipes[0]?.id ?? "");
-  const [units, setUnits] = useState(initial ? String(n(initial.units)) : "1");
-  const [date, setDate] = useState(initial ? initial.date.slice(0, 10) : todayISO());
-  const [notes, setNotes] = useState(initial?.notes ?? "");
+  const [processId, setProcessId] = useState<string>(initial.processId);
+  const [units, setUnits] = useState(String(n(initial.units)));
+  const [date, setDate] = useState(initial.date.slice(0, 10));
+  const [notes, setNotes] = useState(initial.notes ?? "");
 
   const recipe = recipes.find((r) => r.id === processId);
   const costPerUnit = recipe
@@ -70,21 +67,14 @@ function LogProductionForm({ recipes, showCost, initial, onClose }: { recipes: R
 
   const save = useMutation({
     mutationFn: async () =>
-      apiRequest(initial ? "PATCH" : "POST", initial ? `/api/productions/${initial.id}` : "/api/productions", {
+      apiRequest("PATCH", `/api/productions/${initial.id}`, {
         processId, units: String(n(units)), date, notes: notes.trim() || null,
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/productions"] });
       queryClient.invalidateQueries({ queryKey: ["/api/products"] }); // finished stock may have changed
       refreshStockViews(); // raw stock and usage changed: Materials and every dashboard panel
-      toast(initial
-        ? { title: "Production updated", description: "Material and finished stock follow the change." }
-        : {
-          title: "Production logged",
-          description: recipe?.finishedProductName
-            ? `Materials drawn down; ${recipe.finishedProductName} stock increased.`
-            : "Material stock has been drawn down.",
-        });
+      toast({ title: "Production updated", description: "Material and finished stock follow the change." });
       onClose();
     },
     onError: (e: any) => toast({ title: "Error", description: e.message, variant: "destructive" }),
@@ -144,7 +134,7 @@ function LogProductionForm({ recipes, showCost, initial, onClose }: { recipes: R
         <Button onClick={() => save.mutate()} disabled={!processId || n(units) <= 0 || save.isPending}
           data-testid="button-save-production">
           {save.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-          {initial ? "Save changes" : "Log production"}
+          Save changes
         </Button>
       </DialogFooter>
     </div>
@@ -169,10 +159,9 @@ function StatCard({ label, value }: {
 export default function Productions() {
   const { toast } = useToast();
   const { user } = useAuth();
-  // Material costs are for admins and up; staff log batches without seeing what they cost
+  // Material costs are for admins and up; staff see the batches without what they cost
   // (owner, 2026-11-18). Hidden on this page only: the Materials and Recipes pages are unchanged.
   const showCost = user?.role === "admin" || user?.role === "super_admin";
-  const [logOpen, setLogOpen] = useState(false);
   const [editing, setEditing] = useState<Production | null>(null);
 
   const { data: productions = [], isLoading } = useQuery<Production[]>({
@@ -228,17 +217,13 @@ export default function Productions() {
   return (
     <StaffLayout>
       <div className="max-w-7xl mx-auto px-6 py-10">
-        <div className="flex items-start justify-between gap-4 mb-6">
-          <div>
-            <h1 className="text-2xl font-bold mb-1" data-testid="text-productions-title">Productions</h1>
-            <p className="text-muted-foreground">
-              Log a batch — recording one draws down the raw materials it consumed
-            </p>
-          </div>
-          <Button onClick={() => setLogOpen(true)} disabled={recipes.length === 0}
-            data-testid="button-log-production">
-            <Plus className="w-4 h-4 mr-2" /> Log production
-          </Button>
+        <div className="mb-6">
+          <h1 className="text-2xl font-bold mb-1" data-testid="text-productions-title">Productions</h1>
+          <p className="text-muted-foreground" data-testid="text-productions-where">
+            Every batch recorded on the{" "}
+            <Link href="/staff-portal/tanks" className="underline underline-offset-2 hover:text-foreground" data-testid="link-productions-tank-map">Tank Map</Link>
+            , and the raw materials it drew down. Edit or delete one here to correct it.
+          </p>
         </div>
 
         <div className="grid grid-cols-2 gap-4 mb-6 max-w-md">
@@ -262,7 +247,7 @@ export default function Productions() {
                 {productions.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={showCost ? 5 : 4} className="text-center text-muted-foreground py-10">
-                      No productions logged yet.
+                      No productions yet. Batches are recorded on the Tank Map.
                     </TableCell>
                   </TableRow>
                 )}
@@ -305,24 +290,24 @@ export default function Productions() {
         </Card>
       </div>
 
-      <Dialog open={logOpen || editing !== null} onOpenChange={(open) => { if (!open) { setLogOpen(false); setEditing(null); } }}>
+      <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) setEditing(null); }}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{editing ? "Edit production" : "Log production"}</DialogTitle>
+            <DialogTitle>Edit production</DialogTitle>
             <DialogDescription>
-              {editing
-                ? "Correct the batch. Stock moves by the difference: a changed count scales what it used, a changed recipe draws the new one."
-                : "Record a completed batch. Stock is drawn down via the recipe."}
+              Correct the batch. Stock moves by the difference: a changed count scales what it used, a changed recipe draws the new one.
             </DialogDescription>
           </DialogHeader>
-          {/* Only recipes that can be made: switched on, for a flavor that's switched on; plus the batch's own when editing. */}
-          <LogProductionForm
-            key={editing?.id ?? "new"}
-            recipes={recipes.filter((r) => (r.isActive && !r.flavorRetired) || r.id === editing?.processId)}
-            showCost={showCost}
-            initial={editing}
-            onClose={() => { setLogOpen(false); setEditing(null); }}
-          />
+          {/* Only recipes that can be made: switched on, for a flavor that's switched on; plus the batch's own. */}
+          {editing && (
+            <EditProductionForm
+              key={editing.id}
+              recipes={recipes.filter((r) => (r.isActive && !r.flavorRetired) || r.id === editing.processId)}
+              showCost={showCost}
+              initial={editing}
+              onClose={() => setEditing(null)}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </StaffLayout>

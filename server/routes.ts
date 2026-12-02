@@ -2739,7 +2739,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Productions (logging a batch draws down materials via the recipe)
+  // Productions: the batches the Tank Map recorded, each drawing down materials via its
+  // recipe. There is no route to log one here any more (owner, 2026-12-02: "It should
+  // all be done on the tank map page"); the tank map and its checklists create them
+  // (server/tank-map.ts logProduction). This page lists them and corrects them.
   app.get("/api/productions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 200;
@@ -2749,19 +2752,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/productions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
-    try {
-      const body = { ...req.body };
-      if (typeof body.date === 'string') body.date = new Date(body.date);
-      const data = insertProductionSchema.parse(body);
-      res.json(await storage.createProduction(data));
-      void checkMaterialStockAlerts(); // a batch draws materials down
-    } catch (error: any) {
-      if (error.name === 'ZodError') {
-        return res.status(400).json({ message: "Validation error", errors: error.errors });
-      }
-      res.status(500).json({ message: "Error logging production: " + error.message });
-    }
+  // Refused, not just missing: with no route at all the request falls through to the
+  // page itself and comes back 200, and a copy of the old Productions page still open on
+  // a tablet would say "Production logged" over a batch that was never recorded.
+  app.post("/api/productions", isAuthenticated, isStaffOrAdmin, (_req, res) => {
+    res.status(410).json({ message: "Productions are recorded on the Tank Map now. Nothing was logged. Reload this page." });
   });
 
   // Correct a logged batch; stock follows the correction (owner, 2026-11-18; storage.updateProduction says how).
