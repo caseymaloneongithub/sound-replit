@@ -7,6 +7,7 @@ import { retailOrders, retailOrderItemsV2, retailSubscriptions, retailSubscripti
 import { eq, ne, and, lte, sql, gte, lt, or, isNull, inArray } from 'drizzle-orm';
 import { normalizeToAllowedPickupDay, getBillingDateForPickup, PICKUP_POLICY, addPickupDays } from '../shared/pickup-policy';
 import { frequencyToDays } from '../shared/subscription-frequency';
+import { getBaseUrl } from './app-url';
 
 /** A processing lock older than this is treated as stranded and reclaimed. */
 const STALE_LOCK_MINUTES = 30;
@@ -570,10 +571,21 @@ async function processRetailSubscriptionBilling(subscription: any, items: any[])
     // AMBIGUOUS: the charge may well have succeeded and we simply lost the reply.
     const cardUnusable = error?.type === 'StripeInvalidRequestError' && /payment ?method/i.test(error?.message ?? '');
     const isDefiniteDecline = error?.type === 'StripeCardError' || cardUnusable;
-    // The customer gets a sentence about what to do, not Stripe's own.
-    const customerReason = cardUnusable
-      ? "The card we have on file can no longer be charged. Please add a new card under My Account and we'll try again."
-      : (error?.message || 'Your card was declined.');
+    // The customer gets a sentence about what happened, written to them. What to do
+    // about it is the email's own steps. Stripe's wording is passed on only for a
+    // decline, which Stripe writes for the cardholder ("Your card was declined.");
+    // its other errors are about our request, and the no-card message thrown above
+    // is written for staff (owner, 2026-12-01).
+    const customerCause: 'no-card' | 'card' | 'our-side' = error?.code === 'no_payment_method'
+      ? 'no-card'
+      : (cardUnusable || error?.type === 'StripeCardError') ? 'card' : 'our-side';
+    const customerReason = customerCause === 'no-card'
+      ? "We don't have a card on file for your subscription."
+      : cardUnusable
+        ? 'The card we have on file can no longer be charged.'
+        : customerCause === 'card'
+          ? (error?.message || 'Your card was declined.')
+          : 'Something went wrong on our side, not with your card.';
 
     // Only back off for definite declines. The idempotency key is derived from
     // nextChargeAt, so moving that date mints a NEW key — which is correct for a
@@ -621,6 +633,13 @@ async function processRetailSubscriptionBilling(subscription: any, items: any[])
           subscriptionItems,
           amount: totalAmount,
           errorMessage: customerReason,
+          // Straight to the subscription: its card sits under Subscriptions.
+          accountUrl: `${getBaseUrl()}/my-account?tab=subscriptions`,
+          // Set only for a decline that still has tries left; anything else that
+          // is not paused is tried again at the next daily run.
+          retryOn: retryAt ?? null,
+          paused: exhausted,
+          cause: customerCause,
         });
       }
 

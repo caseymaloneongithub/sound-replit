@@ -1,6 +1,6 @@
 ﻿import { useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
-import { useLocation, Link } from "wouter";
+import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -46,14 +46,32 @@ const registerSchema = insertUserSchema.extend({
   path: ["confirmPassword"],
 });
 
+/**
+ * The "redirect" a link asked for, when it is a path on this site. A full page
+ * load can leave the site, so anything that resolves elsewhere is dropped.
+ */
+function ownPath(asked: string | null): string | null {
+  if (!asked || !asked.startsWith('/')) return null;
+  try {
+    const url = new URL(asked, window.location.origin);
+    return url.origin === window.location.origin ? url.pathname + url.search + url.hash : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function AuthPage() {
   const { loginMutation, registerMutation } = useAuth();
-  const [, setLocation] = useLocation();
   const { toast } = useToast();
   
-  // Get redirect URL from query params
+  // Where to go after signing in: the page that sent the visitor here.
   const searchParams = new URLSearchParams(window.location.search);
-  const redirectUrl = searchParams.get('redirect') || '/';
+  const redirectUrl = ownPath(searchParams.get('redirect')) ?? '/';
+  // Leaves with a full page load, so the whole app starts again knowing who is
+  // signed in. Moving on inside the app after a password sign-in left the header
+  // on "Log In" and the signed-in pages still seeing nobody, so a link to My
+  // Account came straight back here (seen 2026-12-01).
+  const leaveSignedIn = () => window.location.assign(redirectUrl);
   const [loginMethod, setLoginMethod] = useState<'password' | 'email'>('password');
   const [emailLoginCodeSent, setEmailLoginCodeSent] = useState(false);
   const [sendingEmailLoginCode, setSendingEmailLoginCode] = useState(false);
@@ -151,7 +169,7 @@ export default function AuthPage() {
         title: "Success",
         description: "Logged in successfully",
       });
-      setLocation(redirectUrl);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Error",
@@ -180,7 +198,7 @@ export default function AuthPage() {
       
       // Regular login success - update auth state
       resetCachesForIdentityChange(response);
-      setLocation(redirectUrl);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Login Failed",
@@ -212,7 +230,7 @@ export default function AuthPage() {
         title: "Success",
         description: "Logged in successfully",
       });
-      setLocation(redirectUrl);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Verification Failed",
@@ -252,7 +270,7 @@ export default function AuthPage() {
   const onRegister = async (values: z.infer<typeof registerSchema>) => {
     const { confirmPassword, ...userData } = values;
     await registerMutation.mutateAsync(userData);
-    setLocation(redirectUrl);
+    leaveSignedIn();
   };
 
   return (

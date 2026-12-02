@@ -183,72 +183,137 @@ interface SendFileEmailParams {
   attachmentFilename: string;
 }
 
-export async function sendPaymentFailureEmail(params: PaymentFailureEmailParams): Promise<void> {
-  const transporter = createTransporter();
-  
-  if (!transporter) {
-    console.log('[EMAIL] Would send payment failure email to:', params.customerEmail);
-    console.log('[EMAIL] Customer:', params.customerName);
-    console.log('[EMAIL] Amount:', params.amount);
-    console.log('[EMAIL] Error:', params.errorMessage);
-    return;
-  }
+/**
+ * What a subscriber is told when a charge on their subscription fails.
+ * `errorMessage` is already in words for them (billing-cron's customerReason).
+ */
+export interface PaymentFailureCustomerEmailParams extends PaymentFailureEmailParams {
+  /** The site's My Account page, where a card is added or changed. */
+  accountUrl: string;
+  /**
+   * Whose problem it was. 'no-card': nothing on file to charge. 'card': the card
+   * was declined or can no longer be charged. 'our-side': the request itself
+   * failed (Stripe unreachable, a refused request), so the card is not the fix.
+   */
+  cause: 'no-card' | 'card' | 'our-side';
+  /** When the next automatic try is, when one is on the calendar. */
+  retryOn?: Date | null;
+  /** This failure used up the automatic tries and paused the subscription. */
+  paused?: boolean;
+}
 
-  const itemsList = params.subscriptionItems
-    .map(item => `- ${item.productName} (${item.quantity} case${item.quantity > 1 ? 's' : ''})`)
-    .join('\n');
+/**
+ * A subscription charge that didn't go through: what happened, where the card is
+ * fixed, and what happens next. The email used to say only "please update your
+ * payment method", with no link and no page or button to look for (owner,
+ * 2026-12-01). This one links to My Account and names what is on that page.
+ *
+ * Every step it gives has to work as the site is today:
+ *  - not paused: the next automatic try picks up whatever card is on file then.
+ *  - paused with no card on file: "Try payment again" on the subscription works,
+ *    because Stripe never saw a request for that charge.
+ *  - paused after a decline: the customer's "Try payment again" re-sends the
+ *    refused request and Stripe refuses it again for about a day, even with a new
+ *    card (seen on staging, 2026-12-01). Staff's retry sends a new one, so this
+ *    email asks for a reply. Point it at the button once the customer's retry
+ *    sends a new request too.
+ * Built apart from the send so the wording can be checked without a mail transport.
+ */
+export function buildPaymentFailureEmail(params: PaymentFailureCustomerEmailParams): { subject: string; text: string; html: string } {
+  const paused = !!params.paused;
+  const subject = paused ? 'Your kombucha subscription is paused' : 'Payment Issue with Your Kombucha Subscription';
+  const amount = `$${params.amount.toFixed(2)}`;
+  const cases = (quantity: number) => `${quantity} case${quantity > 1 ? 's' : ''}`;
+  // The day in Seattle, which is also the day My Account shows as the next charge.
+  const retryDay = params.retryOn
+    ? params.retryOn.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'America/Los_Angeles' })
+    : null;
+  const retryLine = retryDay ? `We'll try the payment again on ${retryDay}.` : `We'll try the payment again within a day.`;
+  const pausedLine = ['Your subscription is now paused.', `Nothing more will be charged until it's restarted.`];
 
-  const mailOptions = {
-    from: process.env.GMAIL_USER,
-    to: params.customerEmail,
-    subject: 'Payment Issue with Your Kombucha Subscription',
-    text: `
-Hi ${params.customerName},
+  // What to do, in order. A string is a paragraph; `lead` introduces the link to
+  // My Account. `name` marks something to tap: quoted in text, bold in HTML.
+  type Part = string | { lead: string };
+  const parts = (name: (label: string) => string): Part[] => {
+    if (params.cause === 'our-side') {
+      return paused
+        ? [`Reply to this email and we'll restart it.`, { lead: 'Your subscription is under My Account:' }]
+        : [`You don't need to do anything. ${retryLine}`, { lead: 'Your subscription is under My Account:' }];
+    }
+    const fixCard: Part[] = [
+      { lead: `${params.cause === 'no-card' ? 'To add your card' : 'To add or change your card'}, go to My Account:` },
+      `Sign in if asked, then tap ${name('Manage Payment Method')} at the top of the page.`,
+    ];
+    if (!paused) return [...fixCard, retryLine];
+    return params.cause === 'no-card'
+      ? [...fixCard, `Once your card is saved, tap ${name('Try payment again')} on your subscription, under Subscriptions on that same page. That charges the card and puts your next case back on the schedule. Or reply to this email and we'll take care of it.`]
+      : [...fixCard, `Once your card is saved, reply to this email and we'll restart your subscription.`];
+  };
 
-We were unable to process your subscription payment for the following items:
+  const text = [
+    `Hi ${params.customerName},`,
+    `We weren't able to take the payment for your kombucha subscription:`,
+    params.subscriptionItems.map((item) => `- ${item.productName} (${cases(item.quantity)})`).join('\n'),
+    `Amount: ${amount}\nReason: ${params.errorMessage}`,
+    paused ? pausedLine.join(' ') : null,
+    ...parts((label) => `"${label}"`).map((part) => (typeof part === 'string' ? part : `${part.lead}\n${params.accountUrl}`)),
+    paused ? null : `Questions? Just reply to this email.`,
+    `Thank you,\nPuget Sound Kombucha Co.\n${ADMIN_EMAIL} · (206) 789-5219`,
+  ].filter((part) => part).join('\n\n');
 
-${itemsList}
-
-Amount: $${params.amount.toFixed(2)}
-
-Reason: ${params.errorMessage}
-
-Please update your payment method or contact us at your earliest convenience to ensure uninterrupted service.
-
-Thank you,
-Puget Sound Kombucha Co.
-    `.trim(),
-    html: `
+  const p = `color: ${BRAND_COLORS.darkGrey}; line-height: 1.6; margin: 0 0 16px 0;`;
+  const button = `<p style="margin: 0 0 16px 0;"><a href="${escapeHtml(params.accountUrl)}" style="display: inline-block; background-color: ${BRAND_COLORS.black}; color: ${BRAND_COLORS.white}; text-decoration: none; padding: 14px 28px; border-radius: 6px; font-weight: 600;">Go to My Account</a></p>`;
+  const html = `
 <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: ${BRAND_COLORS.white};">
-  ${getEmailHeader('Payment Issue')}
-  
+  ${getEmailHeader(paused ? 'Subscription Paused' : 'Payment Issue')}
+
   <div style="padding: 32px 24px;">
-    <p style="color: ${BRAND_COLORS.darkGrey}; line-height: 1.6; margin: 0 0 16px 0;">Hi ${params.customerName},</p>
-    
-    <p style="color: ${BRAND_COLORS.darkGrey}; line-height: 1.6; margin: 0 0 24px 0;">We were unable to process your subscription payment for the following items:</p>
-    
-    <ul style="margin: 20px 0; padding-left: 24px; color: ${BRAND_COLORS.darkGrey};">
-      ${params.subscriptionItems.map(item => 
-        `<li style="margin: 8px 0;">${item.productName} (${item.quantity} case${item.quantity > 1 ? 's' : ''})</li>`
-      ).join('')}
+    <p style="${p}">Hi ${escapeHtml(params.customerName)},</p>
+
+    <p style="${p}">We weren't able to take the payment for your kombucha subscription:</p>
+
+    <ul style="margin: 0 0 24px 0; padding-left: 24px; color: ${BRAND_COLORS.darkGrey};">
+      ${params.subscriptionItems.map((item) => `<li style="margin: 8px 0;">${escapeHtml(item.productName)} (${cases(item.quantity)})</li>`).join('')}
     </ul>
-    
-    <div style="background-color: ${BRAND_COLORS.backgroundGrey}; padding: 16px; border-radius: 4px; margin: 24px 0; border-left: 4px solid ${BRAND_COLORS.black};">
-      <p style="margin: 0 0 8px 0; color: ${BRAND_COLORS.darkGrey};"><strong>Amount:</strong> $${params.amount.toFixed(2)}</p>
-      <p style="margin: 0; color: ${BRAND_COLORS.mediumGrey}; font-size: 14px;"><strong>Reason:</strong> ${params.errorMessage}</p>
+
+    <div style="background-color: ${BRAND_COLORS.backgroundGrey}; padding: 16px; border-radius: 4px; margin: 0 0 24px 0; border-left: 4px solid ${BRAND_COLORS.black};">
+      <p style="margin: 0 0 8px 0; color: ${BRAND_COLORS.darkGrey};"><strong>Amount:</strong> ${amount}</p>
+      <p style="margin: 0; color: ${BRAND_COLORS.darkGrey};"><strong>Reason:</strong> ${escapeHtml(params.errorMessage)}</p>
     </div>
-    
-    <p style="color: ${BRAND_COLORS.darkGrey}; line-height: 1.6; margin: 24px 0 0 0;">Please update your payment method or contact us at your earliest convenience to ensure uninterrupted service.</p>
-    
+
+    ${paused ? `<p style="${p}"><strong>${pausedLine[0]}</strong> ${pausedLine[1]}</p>` : ''}
+    ${parts((label) => `<strong>${label}</strong>`).map((part) => (typeof part === 'string' ? `<p style="${p}">${part}</p>` : `<p style="${p}">${part.lead}</p>\n    ${button}`)).join('\n    ')}
+    ${paused ? '' : `<p style="${p}">Questions? Just reply to this email.</p>`}
+
     ${getEmailFooter()}
   </div>
 </div>
-    `.trim(),
-    attachments: getLogoAttachment(),
-  };
+  `.trim();
+
+  return { subject, text, html };
+}
+
+export async function sendPaymentFailureEmail(params: PaymentFailureCustomerEmailParams): Promise<void> {
+  const { subject, text, html } = buildPaymentFailureEmail(params);
+  const transporter = createTransporter();
+
+  if (!transporter) {
+    // Log-only, where mail isn't set up: the whole message, so what a customer would read can be checked.
+    console.log(`[EMAIL] Would send payment failure email to ${params.customerEmail} ("${subject}"):\n${text}`);
+    return;
+  }
 
   try {
-    await transporter.sendMail(mailOptions);
+    await transporter.sendMail({
+      from: process.env.GMAIL_USER,
+      to: params.customerEmail,
+      // "Reply to this email" has to reach the office, whatever address mail goes out from.
+      replyTo: ADMIN_EMAIL,
+      subject,
+      text,
+      html,
+      attachments: getLogoAttachment(),
+    });
     console.log(`[EMAIL] ✅ Sent payment failure notification to ${params.customerEmail}`);
   } catch (error) {
     console.error('[EMAIL] Failed to send payment failure email:', error);

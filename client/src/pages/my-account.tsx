@@ -53,6 +53,8 @@ type AccountTab = "orders" | "subscriptions";
 const RETURN_TAB_KEY = "my-account-return-tab";
 const asTab = (value: string | null): AccountTab | null =>
   value === "orders" || value === "subscriptions" ? value : null;
+// A link can ask for a tab: the failed-payment email opens on the subscription.
+const linkedTab = () => asTab(new URLSearchParams(window.location.search).get("tab"));
 function returnTab(): AccountTab | null {
   try {
     return asTab(sessionStorage.getItem(RETURN_TAB_KEY));
@@ -289,7 +291,7 @@ export default function MyAccount() {
   });
 
   const billingPortal = useBillingPortal();
-  const [tab, setTab] = useState<AccountTab>(() => returnTab() ?? "orders");
+  const [tab, setTab] = useState<AccountTab>(() => linkedTab() ?? returnTab() ?? "orders");
   // Read once: a later visit opens on the usual tab again. "pageshow" also covers
   // Back from Stripe, which can bring this page back without loading it.
   useEffect(() => {

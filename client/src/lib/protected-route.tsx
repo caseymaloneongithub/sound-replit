@@ -3,6 +3,17 @@ import { useQuery } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { Redirect, Route } from "wouter";
 
+/**
+ * To the sign-in page, which then comes back to the page that was asked for. It
+ * used to go to the home page after signing in, so a link to My Account in an
+ * email (the failed-payment one) left a signed-out customer to find their own
+ * way there (owner, 2026-12-01). The sign-in page already reads "redirect".
+ */
+function RedirectToSignIn() {
+  const askedFor = window.location.pathname + window.location.search;
+  return <Redirect to={`/auth?redirect=${encodeURIComponent(askedFor)}`} />;
+}
+
 export function ProtectedRoute({
   path,
   component: Component,
@@ -25,7 +36,7 @@ export function ProtectedRoute({
   if (!user) {
     return (
       <Route path={path}>
-        <Redirect to="/auth" />
+        <RedirectToSignIn />
       </Route>
     );
   }
