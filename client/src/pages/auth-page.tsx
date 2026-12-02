@@ -68,9 +68,10 @@ export default function AuthPage() {
   const searchParams = new URLSearchParams(window.location.search);
   const redirectUrl = ownPath(searchParams.get('redirect')) ?? '/';
   // Leaves with a full page load, so the whole app starts again knowing who is
-  // signed in. Moving on inside the app after a password sign-in left the header
-  // on "Log In" and the signed-in pages still seeing nobody, so a link to My
-  // Account came straight back here (seen 2026-12-01).
+  // signed in. Moving on inside the app right after a password sign-in draws the
+  // next page one step before the app has heard who signed in, so a signed-in
+  // page (My Account, from an email link) sent the visitor straight back here
+  // (seen 2026-12-01, and again after the app's own sign-in state was fixed).
   const leaveSignedIn = () => window.location.assign(redirectUrl);
   const [loginMethod, setLoginMethod] = useState<'password' | 'email'>('password');
   const [emailLoginCodeSent, setEmailLoginCodeSent] = useState(false);

@@ -71,7 +71,17 @@ export const getQueryFn: <T>(options: {
  * show the previous identity's data until each query happens to refetch.
  */
 export function resetCachesForIdentityChange(user: unknown) {
-  queryClient.clear();
+  // Everything cached for the previous identity goes. The signed-in user itself is
+  // updated in place, not thrown away with the rest: the app's auth state watches
+  // that one query, and a query that is removed and made again is a new object
+  // nothing is watching. Clearing it too left the app seeing the OLD identity
+  // until something else re-rendered it. A toast did, which is the only reason
+  // most sign-ins worked; without one the header stayed on "Log In" after a
+  // password sign-in, and a wholesale sign-in link for a new contact landed back
+  // on the sign-in page (both seen 2026-12-01).
+  const isSignedInUser = (key: readonly unknown[]) => key.length === 1 && key[0] === "/api/user";
+  queryClient.removeQueries({ predicate: (query) => !isSignedInUser(query.queryKey) });
+  queryClient.getMutationCache().clear();
   queryClient.setQueryData(["/api/user"], user);
 }
 
