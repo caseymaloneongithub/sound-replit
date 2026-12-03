@@ -390,7 +390,7 @@ function FillForm({ vessel, flavors, initial, lastGal, pending, onSubmit, onCanc
       )}
       <div className="space-y-1">
         <Label htmlFor="fill-notes">Notes</Label>
-        <Textarea id="fill-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Gravity, dry hop, anything worth remembering" />
+        <Textarea id="fill-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
       </div>
       <div className="flex justify-end gap-2">
         {onCancel && <Button type="button" variant="ghost" className={TOUCH} onClick={onCancel}>Cancel</Button>}
