@@ -22,6 +22,8 @@ const PERIODS = [
   { value: '6', label: 'Last 6 months' },
   { value: '9', label: 'Last 9 months' },
   { value: '12', label: 'Last 12 months' },
+  // The calendar year so far: the stretch Wave's yearly report covers (2026-12-03).
+  { value: 'year', label: 'This year' },
   { value: 'all', label: 'All time' },
 ] as const;
 type Period = (typeof PERIODS)[number]['value'];
@@ -33,8 +35,33 @@ const PALETTE = [
 const OTHER_COLOR = '#94a3b8';
 const money0 = (v: number) => `$${Math.round(v).toLocaleString()}`;
 
-type ShareEntry = { key: string; name: string; value: number; count: number };
+// `wave` is the part of `value` that Wave invoiced: dollars with no order count behind them.
+type ShareEntry = { key: string; name: string; value: number; count: number; wave?: number };
 type Slice = ShareEntry & { share: string; color: string };
+
+// ---- Wave ---------------------------------------------------------------------------
+// Wave did the invoicing until the app took it over on 2026-08-30. Its Income By
+// Customer report is stored (owner, 2026-12-03: "store this in our database for
+// integration into sales reports. We don't have the product mix, but it does have
+// dollar amounts") as one total per customer for the report's date range. A total
+// can't be cut to fit a shorter period, so a report is counted whole in a period that
+// holds all of it and left out of one that starts partway through it.
+type WaveIncomeRow = {
+  periodStart: string; // 'YYYY-MM-DD'
+  periodEnd: string; // the last day its invoices can carry
+
+  customerName: string;
+  customerId: string | null;
+  locationId: string | null;
+  invoiced: number;
+  paid: number;
+};
+/** A report's day on this device's calendar, which is how the periods are cut. */
+const dayOf = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d);
+};
+const dayWord = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 
 function toShares(entries: ShareEntry[], otherNoun: [string, string]): Slice[] {
   const total = entries.reduce((s, e) => s + e.value, 0);
@@ -54,6 +81,7 @@ function toShares(entries: ShareEntry[], otherNoun: [string, string]): Slice[] {
       name: `Other (${small.length} ${small.length === 1 ? otherNoun[0] : otherNoun[1]})`,
       value,
       count: small.reduce((s, e) => s + e.count, 0),
+      wave: small.reduce((s, e) => s + (e.wave ?? 0), 0) || undefined,
       share: share(value),
       color: OTHER_COLOR,
     });
@@ -128,6 +156,9 @@ function SharePie({ slices, countNoun, layout, testId, empty }: {
     return <p className="text-muted-foreground text-sm py-12 text-center">{empty}</p>;
   }
   const noun = (n: number) => (n === 1 ? countNoun[0] : countNoun[1]);
+  // Wave's dollars come with no count, so a slice that holds some says so beside its own.
+  const counted = (s: { count: number; wave?: number }) =>
+    s.wave ? (s.count > 0 ? `${s.count} ${noun(s.count)} + Wave` : 'Wave') : `${s.count} ${noun(s.count)}`;
   return (
     <div className={layout === 'side' ? 'grid gap-6 md:grid-cols-2 items-center' : 'space-y-3'}>
       <ResponsiveContainer width="100%" height={layout === 'side' ? 300 : 240}>
@@ -148,10 +179,10 @@ function SharePie({ slices, countNoun, layout, testId, empty }: {
             ))}
           </Pie>
           <Tooltip
-            formatter={(v: number, name: string, item: any) => {
-              const n = Number(item?.payload?.count ?? 0);
-              return [`${money0(v)} · ${n} ${noun(n)}`, name];
-            }}
+            formatter={(v: number, name: string, item: any) => [
+              `${money0(v)} · ${counted({ count: Number(item?.payload?.count ?? 0), wave: item?.payload?.wave })}`,
+              name,
+            ]}
           />
         </PieChart>
       </ResponsiveContainer>
@@ -162,8 +193,11 @@ function SharePie({ slices, countNoun, layout, testId, empty }: {
               <span className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: s.color }} />
               <span className="truncate">{s.name}</span>
             </span>
-            <span className="tabular-nums text-muted-foreground text-right">
-              {money0(s.value)} · {s.count} {noun(s.count)} · {s.share}%
+            <span
+              className="tabular-nums text-muted-foreground text-right"
+              title={s.wave ? `${money0(s.wave)} of this was invoiced in Wave` : undefined}
+            >
+              {money0(s.value)} · {counted(s)} · {s.share}%
             </span>
           </li>
         ))}
@@ -197,6 +231,19 @@ export default function Reports() {
   });
 
   const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
+  const { data: waveIncome } = useQuery<{ rows: WaveIncomeRow[] }>({
+    queryKey: ['/api/reports/wave-income'],
+    enabled: isAdmin,
+  });
+  const waveRows = waveIncome?.rows;
+  const waveTotal = waveRows?.reduce((sum, w) => sum + Number(w.invoiced), 0) ?? 0;
+  // Where the headline figure begins once Wave is in it: its earliest report, or the
+  // app's first order if that is earlier still.
+  const salesSince = useMemo(() => {
+    if (!waveRows?.length) return null;
+    const days = waveRows.map(w => dayOf(w.periodStart)).concat((orders ?? []).map(o => new Date(o.orderDate)));
+    return days.reduce((first, d) => (d < first ? d : first));
+  }, [waveRows, orders]);
   const totalWholesaleRevenue = orders?.reduce((sum, o) => sum + Number(o.totalAmount), 0) || 0;
   const totalOrders = orders?.length || 0;
   const activeSubscriptions = subscriptions?.filter(s => s.status === 'active').length || 0;
@@ -221,21 +268,24 @@ export default function Reports() {
   // subMonths clamps to the month's last day (May 31 → Feb 28); building the date
   // from day-of-month rolled past short months and dropped their first days
   // (reviewer, 2026-10-22).
-  const since = useMemo(
-    () => (period === 'all' ? null : startOfDay(subMonths(new Date(), Number(period)))),
-    [period],
-  );
+  const since = useMemo(() => {
+    if (period === 'all') return null;
+    if (period === 'year') return new Date(new Date().getFullYear(), 0, 1);
+    return startOfDay(subMonths(new Date(), Number(period)));
+  }, [period]);
+  const periodPhrase = period === 'all' ? 'all time' : period === 'year' ? 'this year' : `in the ${periodLabel.toLowerCase()}`;
 
   // Memoized so a slice array keeps its identity between renders: recharts restarts
   // a pie's sweep whenever its data changes, and these pages re-render on every
   // query refetch.
-  const customerSlices = useMemo(() => {
+  const { customerSlices, waveIn, waveOut } = useMemo(() => {
     const counted = (orders ?? []).filter(o => o.status !== 'cancelled' && (!since || new Date(o.orderDate) >= since));
     const byCustomer = new Map<string, ShareEntry>();
+    const nameOf = (id: string) => customers?.find(c => c.id === id)?.businessName;
     for (const o of counted) {
       const entry = byCustomer.get(o.customerId) ?? {
         key: o.customerId,
-        name: customers?.find(c => c.id === o.customerId)?.businessName ?? 'Unknown customer',
+        name: nameOf(o.customerId) ?? 'Unknown customer',
         value: 0,
         count: 0,
       };
@@ -243,8 +293,40 @@ export default function Reports() {
       entry.count += 1;
       byCustomer.set(o.customerId, entry);
     }
-    return toShares(Array.from(byCustomer.values()), ['customer', 'customers']);
-  }, [orders, customers, since]);
+    // Wave's totals join their customer's slice when the period holds the whole report.
+    // A report the period starts partway through is left out and said so on the card;
+    // one that ended before the period began is simply outside it.
+    const waveIn = { dollars: 0, from: null as Date | null, to: null as Date | null };
+    const waveOut = { dollars: 0, from: null as Date | null, to: null as Date | null };
+    for (const w of waveRows ?? []) {
+      const start = dayOf(w.periodStart);
+      const end = dayOf(w.periodEnd);
+      const dollars = Number(w.invoiced);
+      if (since && start < since) {
+        if (end >= since) {
+          waveOut.dollars += dollars;
+          if (!waveOut.from || start < waveOut.from) waveOut.from = start;
+          if (!waveOut.to || end > waveOut.to) waveOut.to = end;
+        }
+        continue;
+      }
+      waveIn.dollars += dollars;
+      if (!waveIn.from || start < waveIn.from) waveIn.from = start;
+      if (!waveIn.to || end > waveIn.to) waveIn.to = end;
+      // A line with no customer in the app keeps Wave's name for it.
+      const key = w.customerId ?? `wave-${w.customerName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      const entry = byCustomer.get(key) ?? {
+        key,
+        name: (w.customerId ? nameOf(w.customerId) : undefined) ?? w.customerName,
+        value: 0,
+        count: 0,
+      };
+      entry.value += dollars;
+      entry.wave = (entry.wave ?? 0) + dollars;
+      byCustomer.set(key, entry);
+    }
+    return { customerSlices: toShares(Array.from(byCustomer.values()), ['customer', 'customers']), waveIn, waveOut };
+  }, [orders, customers, since, waveRows]);
 
   // Line revenue (quantity × unit price) by unit type and flavor, from the server —
   // admin-only, like the rest of the page's money. The three product pies group it
@@ -352,9 +434,13 @@ export default function Reports() {
             </CardHeader>
             <CardContent>
               <div className="text-2xl font-bold" data-testid="text-wholesale-revenue">
-                ${totalWholesaleRevenue.toFixed(2)}
+                ${(totalWholesaleRevenue + waveTotal).toFixed(2)}
               </div>
-              <p className="text-xs text-muted-foreground">All-time B2B sales</p>
+              <p className="text-xs text-muted-foreground" data-testid="text-wholesale-revenue-basis">
+                {salesSince
+                  ? `Since ${dayWord(salesSince)}: ${money0(waveTotal)} invoiced in Wave, the rest in the app`
+                  : 'All-time B2B sales'}
+              </p>
             </CardContent>
           </Card>
         )}
@@ -462,7 +548,8 @@ export default function Reports() {
             <div>
               <h2 className="text-lg font-semibold" data-testid="text-revenue-breakdown">Revenue breakdown</h2>
               <p className="text-sm text-muted-foreground">
-                Wholesale orders placed {period === 'all' ? 'all time' : `in the ${periodLabel.toLowerCase()}`} that weren't cancelled; anything under 1% pools into Other.
+                Wholesale orders placed {periodPhrase} that weren't cancelled; anything under 1% pools into Other.
+                {!!waveRows?.length && " The three product charts show the app's orders only: Wave's report has no product detail."}
               </p>
             </div>
             <Select value={period} onValueChange={(v) => setPeriod(v as Period)}>
@@ -481,6 +568,18 @@ export default function Reports() {
             <CardHeader>
               <CardTitle>Orders by Customer</CardTitle>
               <CardDescription>Share of wholesale order value by customer, {periodLabel.toLowerCase()}</CardDescription>
+              {waveIn.from && waveIn.to && (
+                <CardDescription data-testid="text-wave-counted">
+                  Includes {money0(waveIn.dollars)} that Wave invoiced between {dayWord(waveIn.from)} and {dayWord(waveIn.to)}, before the app took over invoicing.
+                  Wave gives one total per customer, so those dollars carry no order count.
+                </CardDescription>
+              )}
+              {waveOut.from && waveOut.to && (
+                <CardDescription data-testid="text-wave-left-out">
+                  Not counted: {money0(waveOut.dollars)} that Wave invoiced between {dayWord(waveOut.from)} and {dayWord(waveOut.to)}.
+                  Wave gives one total for that stretch, and it can't be cut to fit this period.
+                </CardDescription>
+              )}
             </CardHeader>
             <CardContent>
               <SharePie slices={customerSlices} countNoun={['order', 'orders']} layout="side" testId="list-orders-by-customer" empty="No wholesale orders in this period." />

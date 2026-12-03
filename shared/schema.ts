@@ -721,6 +721,38 @@ export const wholesalePricing = pgTable("wholesale_pricing", {
   customPrice: decimal("custom_price", { precision: 10, scale: 2 }).notNull(),
 });
 
+// Wave's "Income By Customer" report (owner, 2026-12-03: "Please store this in our
+// database for integration into sales reports. We don't have the product mix, but it
+// does have dollar amounts"). Wave did the invoicing until the app took it over on
+// 2026-08-30, so sales from before then exist only here. One row is one customer
+// line of one report, and a report is a date range: Wave gives a total for the range,
+// with no dates and no products, so a row can be counted whole or left out, never
+// split. Loaded by scripts/import-wave-income.mjs, which keeps reports from
+// overlapping; table from scripts/migrate-wave-income.sql.
+export const waveCustomerIncome = pgTable("wave_customer_income", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  // The report's date range, as calendar days.
+  periodStart: date("period_start").notNull(),
+  periodEnd: date("period_end").notNull(),
+  // The last day any of the report's invoices can carry, when that is earlier than
+  // the range's end: the 2026 report runs to the day it was exported, but Wave
+  // issued nothing after 2026-08-30. Null means the range's own end.
+  invoicedThrough: date("invoiced_through"),
+  customerName: text("customer_name").notNull(), // as Wave names the customer
+  // The app's customer, when the name matches one. Wave kept each store of a
+  // multi-store account as its own customer ("Evergreens PDX Airport - OR03");
+  // those lines carry the store too.
+  customerId: varchar("customer_id").references(() => wholesaleCustomers.id, { onDelete: 'set null' }),
+  locationId: varchar("location_id").references(() => wholesaleLocations.id, { onDelete: 'set null' }),
+  invoiced: decimal("invoiced", { precision: 12, scale: 2 }).notNull(), // Wave's ALL INCOME: invoiced in the range
+  paid: decimal("paid", { precision: 12, scale: 2 }).notNull(), // Wave's PAID INCOME: received in the range, earlier invoices included
+  sourceFile: text("source_file").notNull(),
+  importedAt: timestamp("imported_at").notNull().defaultNow(),
+}, (table) => ({
+  periodCustomer: unique("wave_customer_income_period_customer").on(table.periodStart, table.customerName),
+}));
+export type WaveCustomerIncome = typeof waveCustomerIncome.$inferSelect;
+
 export const impersonationLogs = pgTable("impersonation_logs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   adminUserId: varchar("admin_user_id").notNull().references(() => users.id),

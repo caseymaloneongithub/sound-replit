@@ -2930,6 +2930,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  /**
+   * What Wave invoiced before the app took over invoicing, for the Reports page
+   * (owner, 2026-12-03: "store this in our database for integration into sales
+   * reports. We don't have the product mix, but it does have dollar amounts"). One
+   * row per customer line of each stored report (scripts/import-wave-income.mjs):
+   * a total for the report's date range, with no dates inside it and no products.
+   * The page therefore counts a report whole in a period that holds all of it and
+   * leaves it out of one that doesn't. periodEnd is the last day the invoices can
+   * carry: the day Wave stopped invoicing when the report records one, else the end
+   * of its range. Admin-and-up, like the rest of that page's money.
+   */
+  app.get("/api/reports/wave-income", isAuthenticated, isAdmin, async (_req, res) => {
+    try {
+      const result = await db.execute(sql`
+        SELECT period_start::text AS "periodStart", COALESCE(invoiced_through, period_end)::text AS "periodEnd",
+               customer_name AS "customerName", customer_id AS "customerId", location_id AS "locationId",
+               invoiced::float8 AS invoiced, paid::float8 AS paid
+        FROM wave_customer_income
+        ORDER BY period_start, customer_name`);
+      res.json({ rows: result.rows });
+    } catch (error: any) {
+      res.status(500).json({ message: "Error reading Wave income: " + error.message });
+    }
+  });
+
   app.get("/api/inventory/cogs-report", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const days = req.query.days ? parseInt(req.query.days as string, 10) : 90;
