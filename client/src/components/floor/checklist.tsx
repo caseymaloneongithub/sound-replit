@@ -424,6 +424,8 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     if (!brewInto) {
       if (starter > 0) lines.push(`Goes onto ${gal(starter)} of ${vessel.starterFlavorName} starter.`);
       else if (vessel.status === "starter" && vessel.starterFlavorId === task.flavorId) lines.push(`Goes onto the ${vessel.starterFlavorName} starter: add its gallons to what is in the tank.`);
+      // A change of flavor: that starter is dumped or removed first (owner, 2026-12-02).
+      else if (vessel.status === "starter" && !batch) lines.push(`The ${vessel.starterFlavorName ?? "other"} starter in ${vessel.name} isn't counted: it is dumped or removed before a different flavor goes in.`);
       else if (vessel.status === "needs_cleaning" && !batch) lines.push(`${vessel.name} is marked as needing cleaning.`);
     }
     const brewRecipe = recipes(task.flavorId).brew;
@@ -654,12 +656,18 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   );
 }
 
-export function WeekChecklist({ area, data, map, plan, isAdmin }: {
+export function WeekChecklist({ area, data, map, plan, isAdmin, following }: {
   area: TaskArea;
   data: FloorTasksData;
   map: TankMapData;
   plan: WeekPlan | null;
   isAdmin: boolean;
+  /**
+   * Set on the second card, the week after the one shown (owner, 2026-12-02: "Add a
+   * Next Week card below this"): what that week is called and its dates. `data` and
+   * `plan` are that week's.
+   */
+  following?: { name: string; dates: string };
 }) {
   const { toast } = useToast();
   const [adding, setAdding] = useState(false);
@@ -691,9 +699,11 @@ export function WeekChecklist({ area, data, map, plan, isAdmin }: {
 
   const mine = data.tasks.filter((t) => t.area === area);
   const groups = [
-    { key: "earlier", label: "Earlier, still open", tasks: mine.filter((t) => t.dueDate < data.mondayISO) },
+    // The week after lists its own days only: what is still open from before it is on the card above.
+    ...(following ? [] : [{ key: "earlier", label: "Earlier, still open", tasks: mine.filter((t) => t.dueDate < data.mondayISO) }]),
     ...data.days.map((d) => ({ key: d, label: `${calendarDayWord(d)}${d === data.today ? " · today" : ""}`, tasks: mine.filter((t) => t.dueDate === d) })),
   ].filter((g) => g.tasks.length > 0);
+  const testSuffix = following ? "-next" : "";
 
   const tap = (t: FloorTask) => {
     if (t.doneAt || pending) return;
@@ -704,15 +714,17 @@ export function WeekChecklist({ area, data, map, plan, isAdmin }: {
   };
 
   return (
-    <Card data-testid={`checklist-${area}`}>
+    <Card data-testid={`checklist-${area}${testSuffix}`}>
       <CardContent className="p-4">
         <div className="flex items-center justify-between gap-2">
-          <div className="text-base font-semibold">{AREA_CHECKLIST_TITLES[area]}</div>
-          <Button variant="outline" className={TOUCH} onClick={() => setAdding(true)} data-testid={`button-add-task-${area}`}>
+          <div className="text-base font-semibold" data-testid={`text-checklist-title-${area}${testSuffix}`}>
+            {following ? <>{following.name}<span className="ml-2 text-sm font-normal text-muted-foreground">{following.dates}</span></> : AREA_CHECKLIST_TITLES[area]}
+          </div>
+          <Button variant="outline" className={TOUCH} onClick={() => setAdding(true)} data-testid={`button-add-task-${area}${testSuffix}`}>
             <Plus className="mr-1.5 h-4 w-4" />Add task
           </Button>
         </div>
-        {!groups.length && <p className="mt-3 text-sm text-muted-foreground">Nothing on this week's list yet.</p>}
+        {!groups.length && <p className="mt-3 text-sm text-muted-foreground">{following ? "Nothing on this list yet." : "Nothing on this week's list yet."}</p>}
         {groups.map((g) => (
           <div key={g.key} className="mt-3">
             <div className={`text-xs font-semibold uppercase tracking-wide ${g.key === data.today ? "text-foreground" : "text-muted-foreground"}`}>{g.label}</div>

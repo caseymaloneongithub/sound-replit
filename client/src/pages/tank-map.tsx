@@ -125,8 +125,19 @@ export default function TankMapPage() {
     placeholderData: keepPreviousData,
   });
 
+  // The week after the one shown, for the second card under each checklist (owner,
+  // 2026-12-02: "Add a Next Week card below this", "On both tabs please"). Its tasks come
+  // with whatever is still open from before it, so its plan starts where this week ends.
+  const followingLists = useQuery<FloorTasksData>({
+    queryKey: [FLOOR_TASKS_URL, weekOffset + 1],
+    queryFn: () => apiRequest("GET", `${FLOOR_TASKS_URL}?weekOffset=${weekOffset + 1}`),
+    refetchInterval: 60_000,
+    placeholderData: keepPreviousData,
+  });
+
   const data = map.data;
   const week = lists.data;
+  const following = followingLists.data;
   const vessels = data?.vessels ?? [];
   const byKind = (kind: VesselKind) => vessels.filter((v) => v.kind === kind);
   const fermenters = byKind("fermenter");
@@ -134,6 +145,7 @@ export default function TankMapPage() {
   const fridges = byKind("fridge");
   const selected = vessels.find((v) => v.id === selectedId) ?? null;
   const plan = useMemo(() => (data && week ? planWeek(data.vessels, week.tasks, week.days, week.today) : null), [data, week]);
+  const followingPlan = useMemo(() => (data && following ? planWeek(data.vessels, following.tasks, following.days, following.today) : null), [data, following]);
 
   const pickTab = (t: TaskArea) => {
     setTab(t);
@@ -144,8 +156,10 @@ export default function TankMapPage() {
     window.history.replaceState(window.history.state, "", url.pathname + url.search);
   };
 
-  const weekLabel = week ? `${calendarDayWord(week.days[0], "MMM d")} – ${calendarDayWord(week.days[6], "MMM d")}` : "";
-  const weekName = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week" : "Week of";
+  const datesOf = (w: FloorTasksData) => `${calendarDayWord(w.days[0], "MMM d")} – ${calendarDayWord(w.days[6], "MMM d")}`;
+  const nameOfWeek = (offset: number) => (offset === 0 ? "This week" : offset === 1 ? "Next week" : offset === -1 ? "Last week" : "Week of");
+  const weekLabel = week ? datesOf(week) : "";
+  const weekName = nameOfWeek(weekOffset);
   const openCount = (area: TaskArea) => (week ? week.tasks.filter((t) => t.area === area && !t.doneAt).length : 0);
   const updatedAt = Math.max(map.dataUpdatedAt, lists.dataUpdatedAt);
   const wide = width === "wide";
@@ -156,7 +170,14 @@ export default function TankMapPage() {
 
   const checklist = (area: TaskArea) =>
     week && data ? (
-      <WeekChecklist area={area} data={week} map={data} plan={plan} isAdmin={isAdmin} />
+      <div className="space-y-6">
+        <WeekChecklist area={area} data={week} map={data} plan={plan} isAdmin={isAdmin} />
+        {/* Only once it is the week after the one above: while a new week loads, the last answer is still held. */}
+        {following && following.mondayISO > week.mondayISO && (
+          <WeekChecklist area={area} data={following} map={data} plan={followingPlan} isAdmin={isAdmin}
+            following={{ name: nameOfWeek(weekOffset + 1), dates: datesOf(following) }} />
+        )}
+      </div>
     ) : (
       <Card>
         <CardContent className="p-4 text-sm text-muted-foreground">

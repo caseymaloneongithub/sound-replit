@@ -347,8 +347,12 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
         } else {
           // A new batch: into an empty tank, onto its starter, or onto what the last batch left, which becomes its starter.
           if (s.state === "needs_cleaning") warn(t, `${v.name} needs cleaning first.`);
-          if (s.state === "starter" && otherFlavor) warn(t, `${v.name} holds ${s.flavorName} starter.`);
-          const total = fresh + (s.state === "starter" || s.state === "batch" ? s.gallons : 0);
+          // Starter is carried only into its own flavor. On a change of flavor it is dumped
+          // or removed first, so it is no part of the new batch and nothing to warn about
+          // (owner, 2026-12-02: "When we change flavors, the starter will get dumped or
+          // removed"). The check-off counts it the same way (server/floor-tasks.ts).
+          const ownStarter = s.state === "starter" && !!t.flavorName && s.flavorName === t.flavorName;
+          const total = fresh + (s.state === "batch" || ownStarter ? s.gallons : 0);
           sim.set(v.id, { state: "batch", flavorName: t.flavorName, gallons: total, planned: true, since: on, gallonsIn: total });
         }
         const now = sim.get(v.id)!;
