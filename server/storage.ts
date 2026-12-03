@@ -1227,7 +1227,10 @@ export class PostgresStorage implements IStorage {
    *   net        what the batch still accounts for, product by product
    *   known      false for a batch the ledger never heard of: one logged before
    *              productions wrote ledger lines, or one that stocked nothing. For those
-   *              the recipe as it stands is all there is to go on.
+   *              the recipe as it stands is all there is to go on. The first correction
+   *              of such a batch writes what it had stocked onto the ledger before its
+   *              own lines (recordStockedBeforeLedger), so the batch is known from then
+   *              on and `net` is its whole account.
    */
   private async productionStocked(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], productionId: string): Promise<{ known: boolean; productId: string | null; net: { productId: string; quantity: number }[] }> {
     // The two ways a ledger line names a batch, exactly as JSON.stringify wrote them.
@@ -1248,6 +1251,35 @@ export class PostgresStorage implements IStorage {
     }
     const net = Array.from(totals, ([id, quantity]) => ({ productId: id, quantity })).filter((n) => n.quantity !== 0);
     return { known: rows.length > 0, productId, net };
+  }
+
+  /**
+   * What a batch had stocked before the ledger heard of it goes on the ledger first
+   * (review, 2026-12-03). A batch logged before productions wrote ledger lines has none,
+   * and productionStocked's callers go by the recipe instead. But a correction writes
+   * lines of its own, and from then on those read as the whole of what the batch stocked:
+   * 10 corrected to 12 left "+2" (or "-10, +12") on the ledger, and deleting the batch
+   * took back 2 and left 10 on the shelf with no batch behind them.
+   *
+   * The line moves no stock, since those units are in it already. It names the recipe's
+   * product as it stands, the same reading the callers make for a batch this old. And it
+   * is dated the batch's own day, so it sorts ahead of the correction written in the same
+   * transaction: productionStocked takes the latest line that names a batch for its
+   * product, and lines of one transaction share a timestamp.
+   */
+  private async recordStockedBeforeLedger(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], prod: Production): Promise<void> {
+    if ((await this.productionStocked(tx, prod.id)).known) return;
+    const [proc] = await tx.select().from(processes).where(eq(processes.id, prod.processId));
+    const qty = Math.round(Number(prod.units));
+    if (!proc?.finishedProductId || qty === 0) return;
+    await tx.insert(inventoryAdjustments).values({
+      productId: proc.finishedProductId,
+      quantity: qty,
+      reason: 'correction',
+      batchMetadata: JSON.stringify({ productionId: prod.id, processTitle: proc.title, beforeLedger: true }),
+      notes: `In stock from before the ledger: ${proc.title}. Recorded when the batch was first corrected; no stock moved.`,
+      createdAt: new Date(Math.min(prod.date.getTime(), Date.now() - 1000)),
+    });
   }
 
   /**
@@ -1345,6 +1377,11 @@ export class PostgresStorage implements IStorage {
       const unitsChanged = newUnits !== oldUnits;
       const snapshot = await tx.select({ id: productionMaterialUsage.id }).from(productionMaterialUsage)
         .where(eq(productionMaterialUsage.productionId, id)).limit(1);
+
+      // Either way of moving stock below writes ledger lines for the batch. One the
+      // ledger has never heard of gets what it stocked until now written first, or those
+      // lines would pass for its whole history (recordStockedBeforeLedger).
+      if (recipeChanged || unitsChanged) await this.recordStockedBeforeLedger(tx, prod);
 
       if (recipeChanged || (unitsChanged && (snapshot.length === 0 || oldUnits <= 0))) {
         // Logged again under the same recipe, the batch stays with the product it stocked;

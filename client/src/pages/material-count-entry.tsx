@@ -231,7 +231,7 @@ export default function MaterialCountEntry() {
     const differed = recorded.rows.filter((r) => Math.abs(r.delta) >= 0.0005);
     return (
       <StaffLayout>
-        <div className="mx-auto max-w-4xl px-6 py-10">
+        <div className="mx-auto max-w-[min(56rem,100vw)] px-6 py-10">
           <h1 className="mb-1 text-2xl font-bold" data-testid="text-count-recorded">Count recorded</h1>
           <p className="text-muted-foreground" data-testid="text-count-recorded-summary">
             {recorded.rows.length} {recorded.rows.length === 1 ? "material" : "materials"} counted {recorded.when}.{" "}
@@ -241,7 +241,7 @@ export default function MaterialCountEntry() {
           </p>
           {differed.length > 0 && (
             <Card className="mt-6">
-              <CardContent className="p-0">
+              <CardContent className="overflow-x-auto p-0">
                 <Table data-testid="table-count-differences">
                   <TableHeader>
                     <TableRow>
@@ -289,7 +289,10 @@ export default function MaterialCountEntry() {
   const canSave = !timeProblem && toRecord.length > 0 && badCount === 0 && !save.isPending;
   return (
     <StaffLayout>
-      <div className="mx-auto max-w-5xl px-6 pb-28 pt-10">
+      {/* Never wider than the screen: the staff layout grows to fit its widest content, and
+          on a phone the table then carried the whole page, and the Record button with it,
+          off to the right. Capped, the table scrolls sideways inside its own card. */}
+      <div className="mx-auto max-w-[min(64rem,100vw)] px-6 pb-28 pt-10">
         <div className="mb-6 flex items-start justify-between gap-4">
           <div>
             <h1 className="mb-1 text-2xl font-bold" data-testid="text-count-entry-title">Enter a count</h1>
@@ -304,165 +307,171 @@ export default function MaterialCountEntry() {
           </Button>
         </div>
 
-        {resumed && (
-          <p className="mb-4 text-sm text-muted-foreground" data-testid="text-count-resumed">
-            Picked up the count that was being typed {breweryWhen(resumed)}.{" "}
-            <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={startOver} data-testid="button-count-start-over">
-              Start over
-            </button>
-          </p>
-        )}
-
-        <Card className="mb-4">
-          <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
-            <label htmlFor="count-day" className="text-sm font-medium">Counted on</label>
-            <Input id="count-day" type="date" className="w-auto" value={day} onChange={(e) => setDay(e.target.value)} data-testid="input-count-day" />
-            <label htmlFor="count-time" className="text-sm font-medium">at</label>
-            <Input id="count-time" type="time" className="w-auto" value={time} onChange={(e) => setTime(e.target.value)} data-testid="input-count-time" />
-            <span className="text-sm text-muted-foreground">brewery time</span>
-            {inactiveCount > 0 && (
-              <label className="ml-auto flex items-center gap-2 text-sm text-muted-foreground">
-                <Switch checked={withInactive} onCheckedChange={setWithInactive} data-testid="switch-entry-inactive" />
-                Include inactive ({inactiveCount})
-              </label>
-            )}
-            <p className={`basis-full text-sm ${timeProblem ? "text-destructive" : "text-muted-foreground"}`} data-testid="text-count-since">
-              {timeProblem ?? (movements.length === 0
-                ? "Nothing has been logged since then."
-                : `${movements.length} ${movements.length === 1 ? "thing was" : "things were"} logged since then, listed below.`)}
+        {/* Locked while a save is under way. What was sent is what is recorded, and the
+            page clears itself afterwards: a box changed in that moment was saved as it had
+            been and then wiped, 10 recorded and the 25 typed over it gone (review,
+            2026-12-03). A disabled fieldset disables every box, tick and switch in it. */}
+        <fieldset disabled={save.isPending} className="min-w-0" data-testid="fieldset-count-entry">
+          {resumed && (
+            <p className="mb-4 text-sm text-muted-foreground" data-testid="text-count-resumed">
+              Picked up the count that was being typed {breweryWhen(resumed)}.{" "}
+              <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={startOver} data-testid="button-count-start-over">
+                Start over
+              </button>
             </p>
-          </CardContent>
-        </Card>
+          )}
 
-        {movements.length > 0 && (
-          <Card className="mb-4" data-testid="card-logged-since">
-            <CardContent className="p-4">
-              <div className="text-sm font-medium">Logged since the count</div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Tick what happened after the shelves were counted: it is kept on top of the count.
-                Leave unticked what the count already takes in.
+          <Card className="mb-4">
+            <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
+              <label htmlFor="count-day" className="text-sm font-medium">Counted on</label>
+              <Input id="count-day" type="date" className="w-auto" value={day} onChange={(e) => setDay(e.target.value)} data-testid="input-count-day" />
+              <label htmlFor="count-time" className="text-sm font-medium">at</label>
+              <Input id="count-time" type="time" className="w-auto" value={time} onChange={(e) => setTime(e.target.value)} data-testid="input-count-time" />
+              <span className="text-sm text-muted-foreground">brewery time</span>
+              {inactiveCount > 0 && (
+                <label className="ml-auto flex items-center gap-2 text-sm text-muted-foreground">
+                  <Switch checked={withInactive} onCheckedChange={setWithInactive} data-testid="switch-entry-inactive" />
+                  Include inactive ({inactiveCount})
+                </label>
+              )}
+              <p className={`basis-full text-sm ${timeProblem ? "text-destructive" : "text-muted-foreground"}`} data-testid="text-count-since">
+                {timeProblem ?? (movements.length === 0
+                  ? "Nothing has been logged since then."
+                  : `${movements.length} ${movements.length === 1 ? "thing was" : "things were"} logged since then, listed below.`)}
               </p>
-              <ul className="mt-3 divide-y">
-                {movements.map((m) => (
-                  <li key={m.key} className="flex items-start gap-3 py-2.5" data-testid={`movement-${m.key}`}>
-                    <Checkbox
-                      id={`keep-${m.key}`}
-                      className="mt-0.5"
-                      checked={isKept(m, choices)}
-                      onCheckedChange={(v) => setChoices((all) => ({ ...all, [m.key]: v === true }))}
-                      data-testid={`checkbox-keep-${m.key}`}
-                    />
-                    <label htmlFor={`keep-${m.key}`} className="min-w-0 flex-1 cursor-pointer text-sm">
-                      <span className="font-medium">
-                        {m.kind === "batch" ? `${m.title}${m.detail ? `, ${m.detail}` : ""}` : `Delivery from ${m.title}`}
-                      </span>
-                      <span className="text-muted-foreground">
-                        {" "}· {m.kind === "batch" ? "logged" : "marked received"} {breweryWhen(m.at)}
-                        {m.lateLog && " · a batch dated before the count"}
-                      </span>
-                      <span className="block tabular-nums text-muted-foreground">
-                        {m.lines.map((l) => `${nameOf(l.materialId)} ${signed(l.delta)} ${byId.get(l.materialId)?.unit ?? ""}`.trim()).join(" · ")}
-                      </span>
-                    </label>
-                  </li>
-                ))}
-              </ul>
             </CardContent>
           </Card>
-        )}
 
-        <Card>
-          <CardContent className="overflow-x-auto p-0">
-            {isError ? (
-              <p className="py-16 text-center text-sm text-muted-foreground">The materials didn't load. Reload this page.</p>
-            ) : (
-              <Table data-testid="table-count-entry">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Material</TableHead>
-                    <TableHead className="text-right">System has</TableHead>
-                    <TableHead className="w-48">Counted</TableHead>
-                    <TableHead className="w-40">Difference</TableHead>
-                    <TableHead>Note</TableHead>
-                  </TableRow>
-                </TableHeader>
-                {groups.map((group) => (
-                  <TableBody key={group.category}>
-                    <TableRow className="bg-muted/50 hover:bg-muted/50">
-                      <TableCell colSpan={5} className="py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{group.category}</TableCell>
+          {movements.length > 0 && (
+            <Card className="mb-4" data-testid="card-logged-since">
+              <CardContent className="p-4">
+                <div className="text-sm font-medium">Logged since the count</div>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Tick what happened after the shelves were counted: it is kept on top of the count.
+                  Leave unticked what the count already takes in.
+                </p>
+                <ul className="mt-3 divide-y">
+                  {movements.map((m) => (
+                    <li key={m.key} className="flex items-start gap-3 py-2.5" data-testid={`movement-${m.key}`}>
+                      <Checkbox
+                        id={`keep-${m.key}`}
+                        className="mt-0.5"
+                        checked={isKept(m, choices)}
+                        onCheckedChange={(v) => setChoices((all) => ({ ...all, [m.key]: v === true }))}
+                        data-testid={`checkbox-keep-${m.key}`}
+                      />
+                      <label htmlFor={`keep-${m.key}`} className="min-w-0 flex-1 cursor-pointer text-sm">
+                        <span className="font-medium">
+                          {m.kind === "batch" ? `${m.title}${m.detail ? `, ${m.detail}` : ""}` : `Delivery from ${m.title}`}
+                        </span>
+                        <span className="text-muted-foreground">
+                          {" "}· {m.kind === "batch" ? "logged" : "marked received"} {breweryWhen(m.at)}
+                          {m.lateLog && " · a batch dated before the count"}
+                        </span>
+                        <span className="block tabular-nums text-muted-foreground">
+                          {m.lines.map((l) => `${nameOf(l.materialId)} ${signed(l.delta)} ${byId.get(l.materialId)?.unit ?? ""}`.trim()).join(" · ")}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </CardContent>
+            </Card>
+          )}
+
+          <Card>
+            <CardContent className="overflow-x-auto p-0">
+              {isError ? (
+                <p className="py-16 text-center text-sm text-muted-foreground">The materials didn't load. Reload this page.</p>
+              ) : (
+                <Table data-testid="table-count-entry">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Material</TableHead>
+                      <TableHead className="text-right">System has</TableHead>
+                      <TableHead className="w-48">Counted</TableHead>
+                      <TableHead className="w-40">Difference</TableHead>
+                      <TableHead>Note</TableHead>
                     </TableRow>
-                    {group.rows.map(({ material: m, name }) => {
-                      const line = lineOf(m);
-                      return (
-                        <TableRow key={m.id} className={m.isActive ? undefined : "opacity-60"} data-testid={`row-count-${m.id}`}>
-                          <TableCell className="font-medium">
-                            {name}
-                            {!m.isActive && <span className="ml-2 text-xs font-normal text-muted-foreground">inactive</span>}
-                          </TableCell>
-                          <TableCell className="text-right tabular-nums" data-testid={`text-system-${m.id}`}>
-                            {fmt(line.system)} <span className="text-xs text-muted-foreground">{m.unit}</span>
-                            {line.keptHere !== 0 && (
-                              <div className="text-xs text-muted-foreground">at the count; {fmt(line.stockNow)} now</div>
-                            )}
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex items-center gap-2">
-                              <Input
-                                data-count-input
-                                inputMode="decimal"
-                                autoComplete="off"
-                                aria-label={`${name}, counted`}
-                                aria-invalid={line.bad}
-                                className={`h-9 w-28 text-right tabular-nums ${line.bad ? "border-destructive focus-visible:ring-destructive" : ""}`}
-                                value={line.typed}
-                                disabled={!!line.recount}
-                                onChange={(e) => setEntry(m.id, { counted: e.target.value })}
-                                onKeyDown={walkCounts}
-                                data-testid={`input-count-${m.id}`}
-                              />
-                              <span className="text-xs text-muted-foreground">{m.unit}</span>
-                            </div>
-                            {line.bad && <div className="mt-1 text-xs text-destructive">Not a number</div>}
-                            {line.recount && (
-                              <div className="mt-1 text-xs text-muted-foreground" data-testid={`text-recount-${m.id}`}>
-                                Counted again {breweryWhen(line.recount.at)}: {fmt(line.recount.stockAfter)} {m.unit}
+                  </TableHeader>
+                  {groups.map((group) => (
+                    <TableBody key={group.category}>
+                      <TableRow className="bg-muted/50 hover:bg-muted/50">
+                        <TableCell colSpan={5} className="py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{group.category}</TableCell>
+                      </TableRow>
+                      {group.rows.map(({ material: m, name }) => {
+                        const line = lineOf(m);
+                        return (
+                          <TableRow key={m.id} className={m.isActive ? undefined : "opacity-60"} data-testid={`row-count-${m.id}`}>
+                            <TableCell className="font-medium">
+                              {name}
+                              {!m.isActive && <span className="ml-2 text-xs font-normal text-muted-foreground">inactive</span>}
+                            </TableCell>
+                            <TableCell className="text-right tabular-nums" data-testid={`text-system-${m.id}`}>
+                              {fmt(line.system)} <span className="text-xs text-muted-foreground">{m.unit}</span>
+                              {line.keptHere !== 0 && (
+                                <div className="text-xs text-muted-foreground">at the count; {fmt(line.stockNow)} now</div>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-2">
+                                <Input
+                                  data-count-input
+                                  inputMode="decimal"
+                                  autoComplete="off"
+                                  aria-label={`${name}, counted`}
+                                  aria-invalid={line.bad}
+                                  className={`h-9 w-28 text-right tabular-nums ${line.bad ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                                  value={line.typed}
+                                  disabled={!!line.recount}
+                                  onChange={(e) => setEntry(m.id, { counted: e.target.value })}
+                                  onKeyDown={walkCounts}
+                                  data-testid={`input-count-${m.id}`}
+                                />
+                                <span className="text-xs text-muted-foreground">{m.unit}</span>
                               </div>
-                            )}
-                          </TableCell>
-                          <TableCell className="tabular-nums" data-testid={`text-difference-${m.id}`}>
-                            {line.diff !== null && (
-                              <>
-                                <span className={Math.abs(line.diff) < 0.0005 ? "text-muted-foreground" : line.diff > 0 ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}>
-                                  {Math.abs(line.diff) < 0.0005 ? "Matches" : signed(line.diff)}
-                                </span>
-                                {line.keptHere !== 0 && (
-                                  <div className={`text-xs ${line.after! < 0 ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
-                                    stock becomes {fmt(line.after!)}
-                                  </div>
-                                )}
-                              </>
-                            )}
-                          </TableCell>
-                          <TableCell>
-                            <Input
-                              aria-label={`${name}, note`}
-                              className="h-9 min-w-40"
-                              maxLength={300}
-                              value={entries[m.id]?.note ?? ""}
-                              disabled={!!line.recount}
-                              onChange={(e) => setEntry(m.id, { note: e.target.value })}
-                              data-testid={`input-count-note-${m.id}`}
-                            />
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                ))}
-              </Table>
-            )}
-          </CardContent>
-        </Card>
+                              {line.bad && <div className="mt-1 text-xs text-destructive">Not a number</div>}
+                              {line.recount && (
+                                <div className="mt-1 text-xs text-muted-foreground" data-testid={`text-recount-${m.id}`}>
+                                  Counted again {breweryWhen(line.recount.at)}: {fmt(line.recount.stockAfter)} {m.unit}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="tabular-nums" data-testid={`text-difference-${m.id}`}>
+                              {line.diff !== null && (
+                                <>
+                                  <span className={Math.abs(line.diff) < 0.0005 ? "text-muted-foreground" : line.diff > 0 ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}>
+                                    {Math.abs(line.diff) < 0.0005 ? "Matches" : signed(line.diff)}
+                                  </span>
+                                  {line.keptHere !== 0 && (
+                                    <div className={`text-xs ${line.after! < 0 ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
+                                      stock becomes {fmt(line.after!)}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                aria-label={`${name}, note`}
+                                className="h-9 min-w-40"
+                                maxLength={300}
+                                value={entries[m.id]?.note ?? ""}
+                                disabled={!!line.recount}
+                                onChange={(e) => setEntry(m.id, { note: e.target.value })}
+                                data-testid={`input-count-note-${m.id}`}
+                              />
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  ))}
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </fieldset>
       </div>
 
       <div className="sticky bottom-0 z-30 border-t bg-background/95 backdrop-blur">

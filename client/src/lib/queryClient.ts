@@ -82,6 +82,14 @@ export function resetCachesForIdentityChange(user: unknown) {
   const isSignedInUser = (key: readonly unknown[]) => key.length === 1 && key[0] === "/api/user";
   queryClient.removeQueries({ predicate: (query) => !isSignedInUser(query.queryKey) });
   queryClient.getMutationCache().clear();
+  // A request for the signed-in user that is still in the air was asked as the identity
+  // being left, and its answer would land after this and put that identity back. Coming
+  // back to the tab refetches the user; Log out clicked straight after left the header
+  // showing the account that had just signed out, with the server's session gone
+  // (review, 2026-12-03). So that request is dropped first. Cancelling takes effect at
+  // once (the query goes back to how it stood before the request, and the answer is
+  // ignored when it arrives), so the value set on the next line is the one that stays.
+  void queryClient.cancelQueries({ queryKey: ["/api/user"], exact: true });
   queryClient.setQueryData(["/api/user"], user);
 }
 
