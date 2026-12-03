@@ -85,7 +85,7 @@ export function ReadingForm({ fill, onSaved }: { fill: TankMapFill; onSaved?: ()
       <div className="flex items-end gap-2">
         <div className="flex-1 space-y-1">
           <Label htmlFor="reading-note">Note</Label>
-          <Input id="reading-note" className={TOUCH} value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} placeholder="Taste, anything odd" />
+          <Input id="reading-note" className={TOUCH} value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} />
         </div>
         <Button type="submit" className={TOUCH} disabled={!ok || save.isPending} data-testid="button-save-reading">
           {save.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save reading

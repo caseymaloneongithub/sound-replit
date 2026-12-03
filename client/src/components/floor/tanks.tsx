@@ -570,7 +570,7 @@ function EmptyForm({ fill, vessel, pending, onSubmit, onCancel }: {
       )}
       <div className="space-y-1">
         <Label htmlFor="empty-notes">Notes</Label>
-        <Textarea id="empty-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={outcome === "packaged" ? "Cases and kegs filled" : ""} />
+        <Textarea id="empty-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
       </div>
       <div className="flex justify-end gap-2">
         <Button type="button" variant="ghost" className={TOUCH} onClick={onCancel}>Cancel</Button>

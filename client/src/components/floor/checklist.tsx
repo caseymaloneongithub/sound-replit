@@ -89,13 +89,16 @@ function recordsLine(t: FloorTask, recipes: Recipes): string | null {
       if (!t.flavorId) return `Takes ${g} and logs the Can recipe`;
       return r.can ? `Takes ${g} and logs ${r.can}` : `Takes ${g}; ${t.flavorName} has no Can recipe, so nothing is logged`;
     }
-    case "keg":
+    case "keg": {
       if (t.vesselKind === "fridge") return "Adds the sixtels to sale stock";
-      if (t.vesselKind === "brite") {
-        return t.sixtels && t.halfBarrels ? "Sixtels go to sale stock, half-barrels to the fridge"
-          : t.sixtels ? "Sixtels go to sale stock" : "Half-barrels go to the fridge";
-      }
-      return "Kegs go to the fridge to chill and carbonate";
+      // Out of a tank the kegs take their gallons with them, as canning does. The line
+      // says so (owner, 2026-12-02: "does the kegging take gallons out too?").
+      const out = taskGallonsOut(t);
+      const where = t.vesselKind !== "brite" ? "kegs go to the fridge to chill and carbonate"
+        : t.sixtels && t.halfBarrels ? "sixtels go to sale stock, half-barrels to the fridge"
+        : t.sixtels ? "sixtels go to sale stock" : "half-barrels go to the fridge";
+      return out > 0 ? `Takes ${gal(one(out))}; ${where}` : where.charAt(0).toUpperCase() + where.slice(1);
+    }
     case "clean":
       return `Marks ${t.vesselName} clean`;
     case "other":
