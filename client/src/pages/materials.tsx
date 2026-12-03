@@ -18,7 +18,9 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Loader2, Search, Plus } from "lucide-react";
+import { Loader2, Search, Plus, Printer } from "lucide-react";
+import { Link } from "wouter";
+import { UNCATEGORIZED, splitTitle } from "@/lib/material-title";
 import type { Material, Supplier } from "@shared/schema";
 import {
   MATERIAL_LEVEL_LABELS,
@@ -67,15 +69,6 @@ const daysLeft = (d: number) => {
   const days = Math.max(0, Math.floor(d));
   return days >= 365 ? "over a year" : `${days} ${days === 1 ? "day" : "days"}`;
 };
-
-// Titles are namespaced "Category:Name" (e.g. "Packaging:Bottles")
-function splitTitle(title: string): { category: string; name: string } {
-  const idx = title.indexOf(":");
-  if (idx === -1) return { category: "Uncategorized", name: title };
-  return { category: title.slice(0, idx).trim(), name: title.slice(idx + 1).trim() };
-}
-
-const UNCATEGORIZED = "Uncategorized";
 
 function MaterialForm({
   material,
@@ -396,9 +389,17 @@ export default function Materials() {
               Raw process inputs and current stock on hand
             </p>
           </div>
-          <Button onClick={() => setCreateOpen(true)} data-testid="button-create-material">
-            <Plus className="w-4 h-4 mr-2" /> Add material
-          </Button>
+          <div className="flex flex-wrap justify-end gap-2">
+            {/* A sheet to carry round the shelves; the counts come back in with Count, below. */}
+            <Button variant="outline" asChild data-testid="link-count-sheet">
+              <Link href="/inventory/materials/count-sheet">
+                <Printer className="w-4 h-4 mr-2" /> Print count sheet
+              </Link>
+            </Button>
+            <Button onClick={() => setCreateOpen(true)} data-testid="button-create-material">
+              <Plus className="w-4 h-4 mr-2" /> Add material
+            </Button>
+          </div>
         </div>
 
         {/* Insight summary */}

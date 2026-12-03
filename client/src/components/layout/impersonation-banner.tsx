@@ -49,7 +49,7 @@ export function ImpersonationBanner() {
   }
 
   return (
-    <div className="bg-yellow-500 text-black px-4 py-2 flex items-center justify-between" data-testid="banner-impersonation">
+    <div className="bg-yellow-500 text-black px-4 py-2 flex items-center justify-between print:hidden" data-testid="banner-impersonation">
       <div className="flex items-center gap-2">
         <AlertTriangle className="w-5 h-5" />
         <span className="font-medium">

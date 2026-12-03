@@ -27,7 +27,7 @@ export function Navbar() {
   ];
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b bg-background/95 backdrop-blur">
+    <header className="sticky top-0 z-50 w-full border-b bg-background/95 backdrop-blur print:hidden">
       <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between gap-4">
         {/* shrink-0: as a flex child the logo used to compress horizontally when
             the row got tight (~43px wide at 768px), visibly distorting the mark. */}

@@ -42,6 +42,7 @@ import RetailOrders from "@/pages/retail-orders";
 import RetailSubscriptions from "@/pages/retail-subscriptions";
 import RetailCustomers from "@/pages/retail-customers";
 import Materials from "@/pages/materials";
+import MaterialCountSheet from "@/pages/material-count-sheet";
 import Suppliers from "@/pages/suppliers";
 import Recipes from "@/pages/recipes";
 import Productions from "@/pages/productions";
@@ -176,6 +177,7 @@ function Router() {
       <Route path="/inventory" component={() => <Redirect to="/inventory/dashboard" />} />
       <StaffProtectedRoute path="/inventory/dashboard" component={InventoryDashboard} />
       <StaffProtectedRoute path="/inventory/materials" component={Materials} />
+      <StaffProtectedRoute path="/inventory/materials/count-sheet" component={MaterialCountSheet} />
       <StaffProtectedRoute path="/inventory/suppliers" component={Suppliers} />
       <StaffProtectedRoute path="/inventory/recipes" component={Recipes} />
       <StaffProtectedRoute path="/inventory/productions" component={Productions} />
