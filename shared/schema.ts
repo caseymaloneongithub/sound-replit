@@ -336,6 +336,35 @@ export const retailOrderRefunds = pgTable("retail_order_refunds", {
   completedAt: timestamp("completed_at", { withTimezone: true }),
 });
 
+// A retail order placed by staff and charged to the customer's card on file (owner,
+// 2026-12-03: "We want to be able to place it on their behalf and have it charge").
+// One row per attempt, written BEFORE Stripe is asked, holding the order exactly as
+// it will be created; the order row itself is made only once the charge has
+// succeeded. The id is made up by the staff page and is the stem of the Stripe
+// idempotency key, so asking again about an attempt can never charge twice. See
+// server/staff-order-charge.ts; table from scripts/migrate-staff-order-charges.sql.
+export const retailStaffCharges = pgTable("retail_staff_charges", {
+  id: varchar("id").primaryKey(),
+  userId: varchar("user_id").notNull().references(() => users.id),
+  staffUserId: varchar("staff_user_id").references(() => users.id),
+  stripeCustomerId: text("stripe_customer_id").notNull(),
+  stripePaymentMethodId: text("stripe_payment_method_id").notNull(),
+  cardLabel: text("card_label").notNull(), // as staff saw it: "Visa ···· 4242"
+  amountCents: integer("amount_cents").notNull(),
+  snapshot: jsonb("snapshot").notNull(), // StaffOrderSnapshot: lines as priced, totals, pickup day, notes
+  // 'pending' (asked, no answer recorded yet) | 'succeeded' | 'failed' (certain:
+  // nothing was charged) | 'uncertain' (Stripe gave no answer; ask again, same id)
+  status: text("status").notNull().default('pending'),
+  stripePaymentIntentId: text("stripe_payment_intent_id"),
+  orderId: varchar("order_id").references((): AnyPgColumn => retailOrders.id),
+  failure: text("failure"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  byUser: index("retail_staff_charges_user_idx").on(table.userId, table.createdAt),
+}));
+export type RetailStaffCharge = typeof retailStaffCharges.$inferSelect;
+
 // NEW SCHEMA - Retail Subscriptions V2 (references retailProducts)
 export const retailSubscriptions = pgTable("retail_subscriptions", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),

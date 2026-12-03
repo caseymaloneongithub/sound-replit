@@ -5,18 +5,23 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Loader2, MoreHorizontal } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
+import { RETAIL_SALES_TAX_RATE, dollars, staffOrderTotals, type CardOnFile, type StaffChargeFailure } from "@shared/staff-order";
 
 interface RetailCustomer {
   id: string;
@@ -406,11 +411,40 @@ function ImportCustomersDialog({ open, onOpenChange }: { open: boolean; onOpenCh
 
 type OrderLine = { retailProductId: string; selectedFlavorId: string; quantity: number };
 
+// How a staff-placed order is paid for (owner, 2026-12-03: "We want to be able to place
+// it on their behalf and have it charge"): on the customer's card on file, at pickup, or
+// not at all. Pay at pickup stays the one chosen to begin with, so a card is only ever
+// charged by someone who picked that and then confirmed the amount.
+type PaymentChoice = "pickup" | "card" | "none";
+/** One charge: its id, and exactly what was sent, so asking again asks about the same thing. */
+type ChargeAttempt = { id: string; cents: number; card: string; body: Record<string, unknown> };
+
+/**
+ * What a failed charge request says. No readable answer at all is treated as "not
+ * known": the request may have reached the server and the card may have been charged.
+ */
+function chargeFailure(error: unknown): StaffChargeFailure {
+  const body = String((error as any)?.message ?? "").replace(/^\d{3}: /, "");
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed.problem === "string" && typeof parsed.message === "string") return parsed;
+  } catch {
+    // Not an answer from the order route.
+  }
+  return { problem: "uncertain", message: "The server didn't answer, so it isn't known whether the card was charged. Don't start a new charge. Press Check again." };
+}
+
 function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer | null; onOpenChange: (o: boolean) => void }) {
   const { toast } = useToast();
   const [lines, setLines] = useState<OrderLine[]>([{ retailProductId: "", selectedFlavorId: "", quantity: 1 }]);
   const [pickupDate, setPickupDate] = useState("");
   const [notes, setNotes] = useState("");
+  const [payment, setPayment] = useState<PaymentChoice>("pickup");
+  const [cardId, setCardId] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  // The charge under way, kept for as long as its outcome isn't known.
+  const [attempt, setAttempt] = useState<ChargeAttempt | null>(null);
+  const [failure, setFailure] = useState<StaffChargeFailure | null>(null);
 
   const { data: products = [] } = useQuery<ShopProduct[]>({
     queryKey: ["/api/retail-products"],
@@ -419,34 +453,99 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
   const active = products.filter((p) => p.isActive);
   const byId = useMemo(() => new Map(active.map((p) => [p.id, p])), [active]);
 
-  const total = lines.reduce((sum, l) => {
-    const p = byId.get(l.retailProductId);
-    return p ? sum + (Number(p.price) + Number(p.deposit || 0)) * l.quantity : sum;
-  }, 0);
+  // The cards a charge can go to, read from Stripe each time the dialog opens.
+  const cardsQuery = useQuery<{ ready: boolean; cards: CardOnFile[] }>({
+    queryKey: ["/api/retail/customers", customer?.id, "cards"],
+    enabled: !!customer,
+    staleTime: 0,
+    retry: false,
+  });
+  const cards = cardsQuery.data?.cards ?? [];
+  const card = cards.find((c) => c.id === cardId) ?? cards[0] ?? null;
 
-  const [noCharge, setNoCharge] = useState(false);
-  const reset = () => { setLines([{ retailProductId: "", selectedFlavorId: "", quantity: 1 }]); setPickupDate(""); setNotes(""); setNoCharge(false); };
+  const chosen = lines.filter((l) => byId.has(l.retailProductId));
+  const totals = staffOrderTotals(chosen.map((l) => {
+    const p = byId.get(l.retailProductId)!;
+    return { price: p.price, deposit: p.deposit, quantity: l.quantity };
+  }));
 
+  const reset = () => {
+    setLines([{ retailProductId: "", selectedFlavorId: "", quantity: 1 }]);
+    setPickupDate("");
+    setNotes("");
+    setPayment("pickup");
+    setCardId("");
+    setConfirming(false);
+    setAttempt(null);
+    setFailure(null);
+  };
+  const refreshOrders = () => {
+    queryClient.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("/api/retail/orders") });
+    queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
+  };
+  const items = () => chosen.map((l) => ({ retailProductId: l.retailProductId, selectedFlavorId: l.selectedFlavorId || null, quantity: l.quantity }));
+
+  const noCharge = payment === "none";
   const create = useMutation({
     mutationFn: async () =>
       apiRequest("POST", "/api/retail/orders", {
         userId: customer!.id,
-        items: lines
-          .filter((l) => l.retailProductId)
-          .map((l) => ({ retailProductId: l.retailProductId, selectedFlavorId: l.selectedFlavorId || null, quantity: l.quantity })),
+        items: items(),
         pickupDate: pickupDate || null,
         notes: notes || undefined,
         noCharge,
       }),
     onSuccess: (order: any) => {
-      queryClient.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("/api/retail/orders") });
-      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
+      refreshOrders();
       toast({ title: `Order ${order.orderNumber} created`, description: noCharge ? "No charge — nothing owed at pickup." : `$${Number(order.totalAmount).toFixed(2)} — pay at pickup.` });
       reset();
       onOpenChange(false);
     },
     onError: (e: any) => toast({ title: "Couldn't create order", description: e.message, variant: "destructive" }),
   });
+
+  const charge = useMutation({
+    mutationFn: async (a: ChargeAttempt): Promise<{ order: { orderNumber: string }; charged: { cents: number; card: string } }> =>
+      apiRequest("POST", "/api/retail/orders/charge-card", { ...a.body, attemptId: a.id }),
+    onSuccess: (res) => {
+      refreshOrders();
+      toast({
+        title: `Order ${res.order.orderNumber} created`,
+        description: `${dollars(res.charged.cents)} charged to ${res.charged.card}. ${customer?.email} gets the receipt.`,
+      });
+      reset();
+      onOpenChange(false);
+    },
+    onError: (e) => {
+      const failed = chargeFailure(e);
+      setFailure(failed);
+      // Certain that nothing was charged: that attempt is over, and another try is a new one.
+      if (failed.problem !== "uncertain" && failed.problem !== "in-progress") setAttempt(null);
+      if (failed.problem === "no-card") void cardsQuery.refetch();
+      if (failed.problem === "total-changed") void queryClient.invalidateQueries({ queryKey: ["/api/retail-products"] });
+    },
+  });
+
+  const startCharge = () => {
+    if (!customer || !card) return;
+    const next: ChargeAttempt = {
+      id: crypto.randomUUID(),
+      cents: totals.totalCents,
+      card: card.label,
+      body: {
+        userId: customer.id,
+        items: items(),
+        pickupDate: pickupDate || null,
+        notes: notes || undefined,
+        paymentMethodId: card.id,
+        expectedTotalCents: totals.totalCents,
+      },
+    };
+    setConfirming(false);
+    setFailure(null);
+    setAttempt(next);
+    charge.mutate(next);
+  };
 
   const setLine = (i: number, patch: Partial<OrderLine>) =>
     setLines((ls) => ls.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
@@ -456,17 +555,37 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
     const p = byId.get(l.retailProductId);
     return !p || p.productType !== "multi-flavor" || !!l.selectedFlavorId;
   });
+  // Nothing in the form can change while a card is being charged, or while it isn't
+  // known whether one was: the attempt is for the order exactly as it stood.
+  const locked = create.isPending || charge.isPending || !!attempt;
+  const unsettled = !!attempt && !charge.isPending;
+  const cardNote = cardsQuery.isLoading
+    ? "Looking for a card…"
+    : cardsQuery.isError
+      ? "Stripe couldn't be reached to look for a card."
+      : cardsQuery.data && !cardsQuery.data.ready
+        ? "Card payments aren't set up on this server."
+        : cards.length === 0
+          ? "No card on file. They can add one under My Account on the website."
+          : "Sales tax is added, as on the website. They get the usual receipt by email.";
+
+  const close = (open: boolean) => {
+    if (open || charge.isPending) return;
+    if (attempt && !window.confirm("It isn't known yet whether the card was charged. Close anyway? If it went through, the order is still created.")) return;
+    reset();
+    onOpenChange(false);
+  };
 
   return (
-    <Dialog open={!!customer} onOpenChange={(o) => { if (!o) reset(); onOpenChange(o); }}>
-      <DialogContent className="sm:max-w-[540px]">
+    <Dialog open={!!customer} onOpenChange={close}>
+      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-[560px]">
         <DialogHeader>
           <DialogTitle>New order</DialogTitle>
           <DialogDescription>
-            {customer ? `${customer.firstName} ${customer.lastName} (${customer.email})` : ""} — staff-entered, pay at pickup. Shows on the orders board once it has a pickup date.
+            {customer ? `${customer.firstName} ${customer.lastName} (${customer.email}). ` : ""}Shows on the orders board once it has a pickup date.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <fieldset disabled={locked} className="min-w-0 space-y-3" data-testid="fieldset-new-order">
           {lines.map((line, i) => {
             const p = line.retailProductId ? byId.get(line.retailProductId) : undefined;
             return (
@@ -510,33 +629,118 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
           <Button variant="outline" size="sm" onClick={() => setLines((ls) => [...ls, { retailProductId: "", selectedFlavorId: "", quantity: 1 }])} data-testid="button-add-line">
             + Add item
           </Button>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <Label htmlFor="ro-pickup">Pickup date</Label>
-              <Input id="ro-pickup" type="date" value={pickupDate} onChange={(e) => setPickupDate(e.target.value)} data-testid="input-pickup-date" />
-            </div>
-            <div className="flex items-end justify-end pb-1 text-sm text-muted-foreground">
-              Total (incl. deposits): <span className="font-semibold text-foreground ml-1">${total.toFixed(2)}</span>
-            </div>
+          <div>
+            <Label htmlFor="ro-pickup">Pickup date</Label>
+            <Input id="ro-pickup" type="date" className="w-auto" value={pickupDate} onChange={(e) => setPickupDate(e.target.value)} data-testid="input-pickup-date" />
           </div>
           <div>
             <Label htmlFor="ro-notes">Notes</Label>
             <Textarea id="ro-notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} data-testid="input-order-notes" />
           </div>
-          <div className="flex items-center justify-between rounded-lg border p-3">
-            <div className="space-y-0.5">
-              <Label htmlFor="ro-no-charge">No charge</Label>
-              <p className="text-sm text-muted-foreground">Comped, or already paid in the old system — totals record as $0.</p>
-            </div>
-            <Switch id="ro-no-charge" checked={noCharge} onCheckedChange={setNoCharge} data-testid="switch-no-charge" />
+          <div>
+            <Label>Payment</Label>
+            <RadioGroup
+              value={payment}
+              onValueChange={(v) => { setPayment(v as PaymentChoice); setFailure(null); }}
+              className="mt-1 gap-0 divide-y rounded-lg border"
+              data-testid="radio-payment"
+            >
+              <label className="flex cursor-pointer items-start gap-3 p-3">
+                <RadioGroupItem value="pickup" className="mt-0.5" data-testid="radio-payment-pickup" />
+                <span>
+                  <span className="block text-sm font-medium">Pay at pickup</span>
+                  <span className="block text-sm text-muted-foreground">Nothing is charged here. No sales tax is added to the order.</span>
+                </span>
+              </label>
+              <label className={`flex items-start gap-3 p-3 ${cards.length ? "cursor-pointer" : "opacity-60"}`}>
+                <RadioGroupItem value="card" className="mt-0.5" disabled={cards.length === 0} data-testid="radio-payment-card" />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium">
+                    Charge the card on file{cards.length === 1 ? `: ${cards[0].label}` : ""}
+                  </span>
+                  {cards.length > 1 && (
+                    <Select value={card?.id ?? ""} onValueChange={(v) => { setCardId(v); setPayment("card"); }}>
+                      <SelectTrigger className="mt-1 h-9" data-testid="select-card"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {cards.map((c) => (
+                          <SelectItem key={c.id} value={c.id}>{c.label}{c.expires ? `, expires ${c.expires}` : ""}{c.isDefault ? " (default)" : ""}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                  <span className="block text-sm text-muted-foreground" data-testid="text-card-note">
+                    {cards.length === 1 && cards[0].expires ? `Expires ${cards[0].expires}. ` : ""}{cardNote}
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-3 p-3">
+                <RadioGroupItem value="none" className="mt-0.5" data-testid="radio-payment-none" />
+                <span>
+                  <span className="block text-sm font-medium">No charge</span>
+                  <span className="block text-sm text-muted-foreground">Comped, or already paid in the old system — totals record as $0.</span>
+                </span>
+              </label>
+            </RadioGroup>
           </div>
+        </fieldset>
+
+        <div className="rounded-lg bg-muted/50 p-3 text-sm tabular-nums" data-testid="text-order-totals">
+          {payment === "card" ? (
+            <>
+              <div className="flex justify-between text-muted-foreground"><span>Subtotal</span><span>{dollars(totals.subtotalCents)}</span></div>
+              <div className="flex justify-between text-muted-foreground"><span>Sales tax ({(RETAIL_SALES_TAX_RATE * 100).toFixed(2)}%)</span><span>{dollars(totals.taxCents)}</span></div>
+              {totals.depositCents > 0 && (
+                <div className="flex justify-between text-muted-foreground"><span>Keg deposit, not taxed</span><span>{dollars(totals.depositCents)}</span></div>
+              )}
+              <div className="mt-1 flex justify-between border-t pt-1 font-semibold"><span>To charge</span><span data-testid="text-charge-total">{dollars(totals.totalCents)}</span></div>
+            </>
+          ) : payment === "none" ? (
+            <div className="flex justify-between font-semibold"><span>No charge</span><span>$0.00</span></div>
+          ) : (
+            <div className="flex justify-between font-semibold"><span>Due at pickup, deposits included</span><span>{dollars(totals.subtotalCents + totals.depositCents)}</span></div>
+          )}
         </div>
+
+        {failure && (
+          <div
+            role="alert"
+            className={`rounded-lg border p-3 text-sm ${unsettled ? "border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-600 dark:bg-amber-950 dark:text-amber-200" : "border-destructive/50 bg-destructive/10 text-destructive"}`}
+            data-testid="text-charge-failure"
+          >
+            {failure.message}
+          </div>
+        )}
+
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} data-testid="button-cancel-order">Cancel</Button>
-          <Button onClick={() => create.mutate()} disabled={!canSave || create.isPending} data-testid="button-create-order">
-            {create.isPending ? "Creating…" : "Create order"}
-          </Button>
+          <Button variant="outline" onClick={() => close(false)} disabled={charge.isPending} data-testid="button-cancel-order">{unsettled ? "Close" : "Cancel"}</Button>
+          {payment !== "card" ? (
+            <Button onClick={() => create.mutate()} disabled={!canSave || locked} data-testid="button-create-order">
+              {create.isPending ? "Creating…" : "Create order"}
+            </Button>
+          ) : unsettled ? (
+            <Button onClick={() => { setFailure(null); charge.mutate(attempt!); }} data-testid="button-check-charge">Check again</Button>
+          ) : (
+            <Button onClick={() => setConfirming(true)} disabled={!canSave || !card || totals.totalCents < 50 || locked} data-testid="button-charge-order">
+              {charge.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {charge.isPending ? "Charging…" : `Charge ${dollars(totals.totalCents)}`}
+            </Button>
+          )}
         </DialogFooter>
+
+        <AlertDialog open={confirming} onOpenChange={setConfirming}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Charge {dollars(totals.totalCents)} to {card?.label}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                For {customer ? `${customer.firstName} ${customer.lastName}` : "this customer"}. The order is created when the charge goes through, and the receipt goes to {customer?.email}.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel data-testid="button-charge-back">Back</AlertDialogCancel>
+              <AlertDialogAction onClick={startCharge} data-testid="button-charge-confirm">Charge {dollars(totals.totalCents)}</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </DialogContent>
     </Dialog>
   );

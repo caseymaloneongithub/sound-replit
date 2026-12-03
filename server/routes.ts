@@ -47,6 +47,7 @@ import { geocodeAddress, optimizeDeliveryRoute, getFacilityLocation, getRouteDir
 import { geocodeForEdit, geocodeLeadForEdit, refreshLeadPin, refreshLocationPin } from "./location-geocode";
 import { checkMaterialStockAlerts } from "./material-alerts";
 import { COUNT_CLOCK_SLACK_MS, COUNT_MAX_AGE_DAYS, breweryWhen } from "@shared/material-count";
+import { cardsOnFile, chargeStaffOrder, staffChargesReady } from "./staff-order-charge";
 import { LEAD_TYPES, LEAD_ZIP_RE, leadZipFrom, type LeadType } from "@shared/schema";
 import { weekMondayOf, DROP_IN_TOUCH_POINT_SUBJECT } from "@shared/lead-visits";
 import { getBaseUrl } from "./app-url";
@@ -5968,6 +5969,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
             break;
           }
           
+          // An order staff placed and charged to the card on file. The request that
+          // charged it makes the order itself; this is for the charge whose answer was
+          // lost, or that succeeded while the server was down. Making the order is safe
+          // to repeat, and a failure here throws, so Stripe sends the notice again.
+          if (paymentIntent.metadata?.type === 'staff_retail_order') {
+            const { finalizeStaffOrderCharge } = await import('./staff-order-charge');
+            const attemptId = paymentIntent.metadata.attemptId;
+            const order = attemptId ? await finalizeStaffOrderCharge(attemptId, paymentIntent.id) : null;
+            if (!order) {
+              await recordEvent({
+                severity: 'alert',
+                kind: 'staff-order.paid-no-order',
+                message: `Payment ${paymentIntent.id} ($${(paymentIntent.amount / 100).toFixed(2)}) for an order placed by staff succeeded, but there is no record of the attempt to make the order from.`,
+                detail: { paymentIntentId: paymentIntent.id, attemptId: attemptId ?? null, amount: paymentIntent.amount },
+              });
+            }
+            break;
+          }
+
           // Handle cart purchase payments
           if (paymentIntent.metadata?.type === 'cart_purchase') {
             const sessionId = paymentIntent.metadata.sessionId;
@@ -8548,6 +8568,59 @@ If you have any questions, please don't hesitate to reach out!`,
       res.status(201).json(order);
     } catch (e: any) {
       res.status(500).json({ message: "Error creating order: " + e.message });
+    }
+  });
+
+  // A staff-placed order charged to the customer's card on file (owner, 2026-12-03:
+  // "We want to be able to place it on their behalf and have it charge"). The first
+  // route says which cards there are; the second places the order and charges one.
+  // How a charge is kept from happening twice, and an order from existing unpaid, is
+  // in server/staff-order-charge.ts. Open to whoever can place a staff order.
+  app.get("/api/retail/customers/:id/cards", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      const user = await storage.getUser(req.params.id);
+      if (!user) return res.status(404).json({ message: "Customer not found" });
+      res.json({ ready: staffChargesReady(), cards: await cardsOnFile(user.stripeCustomerId) });
+    } catch (e: any) {
+      res.status(502).json({ message: "Stripe couldn't be reached to look up the card on file: " + e.message });
+    }
+  });
+
+  app.post("/api/retail/orders/charge-card", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+    try {
+      const schema = z.object({
+        // Made up by the page for one attempt, and sent again only to ask about that attempt.
+        attemptId: z.string().regex(/^[A-Za-z0-9-]{16,64}$/),
+        userId: z.string().min(1),
+        items: z.array(z.object({
+          retailProductId: z.string().min(1),
+          selectedFlavorId: z.string().optional().nullable(),
+          quantity: z.number().int().min(1).max(50),
+        })).min(1).max(40),
+        pickupDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
+        notes: z.string().max(1000).optional(),
+        paymentMethodId: z.string().min(3).max(100),
+        // What the page showed the person who pressed Charge.
+        expectedTotalCents: z.number().int().positive(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: "That order couldn't be read. Nothing was charged.", problem: "invalid" });
+      const staffName = `${req.user?.firstName ?? ""} ${req.user?.lastName ?? ""}`.trim() || req.user?.username || null;
+      const result = await chargeStaffOrder({
+        ...parsed.data,
+        pickupDate: parsed.data.pickupDate ?? null,
+        staff: req.user?.id ? { id: req.user.id, name: staffName ?? "staff" } : null,
+      });
+      if (result.ok) return res.status(201).json({ order: result.order, charged: result.charged });
+      res.status(result.status).json({ message: result.message, problem: result.problem, totals: result.totals });
+    } catch (e: any) {
+      // Not an answer from Stripe: the database, most likely, and possibly after
+      // Stripe was asked. So this is never reported as "nothing was charged".
+      console.error("[RETAIL] Staff card charge failed unexpectedly:", e);
+      res.status(500).json({
+        message: "Something went wrong while placing this order, and it isn't known whether the card was charged. Don't start a new charge. Press Check again.",
+        problem: "uncertain",
+      });
     }
   });
 
