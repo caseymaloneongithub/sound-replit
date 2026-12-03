@@ -13,43 +13,13 @@ import { Link } from "wouter";
 import { ArrowLeft, Loader2, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { splitTitle } from "@/lib/material-title";
+import { groupMaterials } from "@/lib/material-title";
 import type { Material } from "@shared/schema";
-
-type SheetRow = { id: string; name: string; unit: string; stock: number; isActive: boolean; newCluster: boolean };
-type SheetGroup = { category: string; rows: SheetRow[] };
 
 const num = (v: string | number | null | undefined) => {
   const x = typeof v === "number" ? v : parseFloat(v ?? "0");
   return Number.isFinite(x) ? x : 0;
 };
-
-/** "Tea - Earl Grey Rose" sits with the other teas; a name with no dash stands on its own. */
-const clusterOf = (name: string) => {
-  const i = name.indexOf(" - ");
-  return i === -1 ? name : name.slice(0, i);
-};
-
-/** The list arrives by title, which is the Materials page's order and keeps a category together. */
-function groupsOf(materials: Material[], withInactive: boolean): SheetGroup[] {
-  const groups: SheetGroup[] = [];
-  for (const m of materials) {
-    if (!m.isActive && !withInactive) continue;
-    const { category, name } = splitTitle(m.title);
-    let group = groups.find((g) => g.category === category);
-    if (!group) groups.push((group = { category, rows: [] }));
-    const prev = group.rows[group.rows.length - 1];
-    group.rows.push({
-      id: m.id,
-      name,
-      unit: m.unit,
-      stock: num(m.stock),
-      isActive: m.isActive,
-      newCluster: !!prev && clusterOf(prev.name) !== clusterOf(name),
-    });
-  }
-  return groups;
-}
 
 /** Lines for what staff find on the shelf that the list doesn't have. */
 const SPARE_ROWS = 3;
@@ -113,7 +83,7 @@ export default function MaterialCountSheet() {
     };
   }, []);
 
-  const groups = useMemo(() => groupsOf(materials, withInactive), [materials, withInactive]);
+  const groups = useMemo(() => groupMaterials(materials, withInactive), [materials, withInactive]);
   const inactiveCount = useMemo(() => materials.filter((m) => !m.isActive).length, [materials]);
   const asOf = dataUpdatedAt
     ? new Date(dataUpdatedAt).toLocaleString("en-US", {
@@ -144,7 +114,10 @@ export default function MaterialCountSheet() {
               Include inactive ({inactiveCount})
             </label>
           )}
-          <Button className="ml-auto" onClick={() => window.print()} disabled={isLoading || isError} data-testid="button-print-count-sheet">
+          <Button variant="outline" className="ml-auto" asChild data-testid="link-sheet-count-entry">
+            <Link href="/inventory/materials/count">Enter the count</Link>
+          </Button>
+          <Button onClick={() => window.print()} disabled={isLoading || isError} data-testid="button-print-count-sheet">
             <Printer className="mr-2 h-4 w-4" />Print
           </Button>
         </div>
@@ -199,13 +172,13 @@ export default function MaterialCountSheet() {
                     <th colSpan={columns} scope="colgroup">{group.category}</th>
                   </tr>
                   {group.rows.map((row) => (
-                    <tr key={row.id} className={row.newCluster ? "cluster" : undefined} data-testid={`sheet-row-${row.id}`}>
+                    <tr key={row.material.id} className={row.newCluster ? "cluster" : undefined} data-testid={`sheet-row-${row.material.id}`}>
                       <td>
                         {row.name}
-                        {!row.isActive && <span className="tag">inactive</span>}
+                        {!row.material.isActive && <span className="tag">inactive</span>}
                       </td>
-                      {showSystem && <td className="figure">{row.stock.toLocaleString()} {row.unit}</td>}
-                      <td className="counted">{row.unit}</td>
+                      {showSystem && <td className="figure">{num(row.material.stock).toLocaleString()} {row.material.unit}</td>}
+                      <td className="counted">{row.material.unit}</td>
                       <td />
                     </tr>
                   ))}

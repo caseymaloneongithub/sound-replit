@@ -1266,6 +1266,11 @@ export const materialStockAdjustments = pgTable("material_stock_adjustments", {
   note: text("note"),
   userId: varchar("user_id").references(() => users.id),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+  // When the shelves were counted, for a count typed in afterwards (the one-screen
+  // entry, shared/material-count.ts). Null means the moment it was recorded. A count
+  // can be typed again for the same moment, to fix a slip, but not laid over a count
+  // that stands for a later one.
+  countedAt: timestamp("counted_at"),
 });
 
 export const productions = pgTable("productions", {
@@ -1295,6 +1300,10 @@ export const orderMaterials = pgTable("order_materials", {
   materialId: varchar("material_id").notNull().references(() => materials.id),
   units: decimal("units", { precision: 16, scale: 6 }).notNull(),
   delivered: boolean("delivered").notNull().default(false),
+  // When the line was marked received; cleared if that is undone. A count typed in
+  // after it was taken reads this to list the deliveries marked since
+  // (shared/material-count.ts). Null on lines received before 2026-12-03.
+  deliveredAt: timestamp("delivered_at"),
 });
 
 // Insert schemas - MATERIALS INVENTORY MODULE

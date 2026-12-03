@@ -61,7 +61,12 @@ for (const registry of [neonTypes, pg.types] as TypeRegistry[]) {
 export function createPool(): NeonPool {
   const connectionString = process.env.DATABASE_URL!;
   if (DB_IS_LOCAL) {
-    return new pg.Pool({ connectionString }) as unknown as NeonPool;
+    // The session runs in UTC, as Neon's do. A column's DEFAULT now(), and any now() in
+    // SQL, then land on the clock the app reads naive timestamps by. Left to the laptop's
+    // zone they were hours apart: a created_at written at local wall time read back as
+    // UTC, so a batch logged a minute ago looked seven hours old (found 2026-12-03, when
+    // a count needed to know what was logged after it).
+    return new pg.Pool({ connectionString, options: "-c timezone=UTC" }) as unknown as NeonPool;
   }
   return new NeonPool({ connectionString });
 }

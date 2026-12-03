@@ -18,7 +18,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Loader2, Search, Plus, Printer } from "lucide-react";
+import { ClipboardList, Loader2, Search, Plus, Printer } from "lucide-react";
 import { Link } from "wouter";
 import { UNCATEGORIZED, splitTitle } from "@/lib/material-title";
 import type { Material, Supplier } from "@shared/schema";
@@ -390,10 +390,15 @@ export default function Materials() {
             </p>
           </div>
           <div className="flex flex-wrap justify-end gap-2">
-            {/* A sheet to carry round the shelves; the counts come back in with Count, below. */}
+            {/* A sheet to carry round the shelves, and the screen its numbers are typed into. */}
             <Button variant="outline" asChild data-testid="link-count-sheet">
               <Link href="/inventory/materials/count-sheet">
                 <Printer className="w-4 h-4 mr-2" /> Print count sheet
+              </Link>
+            </Button>
+            <Button variant="outline" asChild data-testid="link-count-entry">
+              <Link href="/inventory/materials/count">
+                <ClipboardList className="w-4 h-4 mr-2" /> Enter a count
               </Link>
             </Button>
             <Button onClick={() => setCreateOpen(true)} data-testid="button-create-material">

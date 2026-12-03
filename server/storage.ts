@@ -98,7 +98,8 @@ import {
   type OrderMaterial,
 } from "@shared/schema";
 import { VISIT_TOUCH_POINT_SUBJECT } from "@shared/lead-visits";
-import { eq, and, or, desc, asc, sql, inArray, isNull, isNotNull, gte, lt } from "drizzle-orm";
+import { eq, and, or, desc, asc, sql, inArray, isNull, isNotNull, gt, gte, lt } from "drizzle-orm";
+import { breweryDay, breweryWhen, keptByMaterial, type MovementsSince, type RecordedCount, type StockMovement } from "@shared/material-count";
 import {
   materialLevel,
   suggestedOrderQty,
@@ -1464,7 +1465,8 @@ export class PostgresStorage implements IStorage {
       // Atomic flip: affects 0 rows if someone else already changed it.
       const flipped = await tx
         .update(orderMaterials)
-        .set({ delivered })
+        // The time it was marked goes with the flag, and goes when the flag is undone.
+        .set({ delivered, deliveredAt: delivered ? new Date() : null })
         .where(and(eq(orderMaterials.id, lineId), eq(orderMaterials.delivered, !delivered)))
         .returning({ id: orderMaterials.id, units: orderMaterials.units, materialId: orderMaterials.materialId });
 
@@ -1527,6 +1529,191 @@ export class PostgresStorage implements IStorage {
         userId,
       }).returning();
       return adj;
+    });
+  }
+
+  /**
+   * What moved material stock after `since`, as far as the records show
+   * (shared/material-count.ts): the batches logged since, each by the snapshot of what it
+   * drew, and the purchase-order lines marked received since. Also the counts and
+   * corrections recorded since, which a count dated before them can't be laid over.
+   *
+   * A batch corrected or deleted since, and a delivery un-received since, are not
+   * listed. Those set the record straight about something earlier, and the count already
+   * is what was on the shelf.
+   */
+  async getMaterialMovementsSince(since: Date, executor: Pick<typeof db, 'select'> = db): Promise<MovementsSince> {
+    const countDay = breweryDay(since);
+    const batchRows = await executor
+      .select({
+        id: productions.id,
+        at: productions.createdAt,
+        day: productions.date,
+        units: productions.units,
+        title: processes.title,
+        unit: processes.unit,
+        materialId: productionMaterialUsage.materialId,
+        used: productionMaterialUsage.unitsConsumed,
+      })
+      .from(productions)
+      .innerJoin(processes, eq(processes.id, productions.processId))
+      .innerJoin(productionMaterialUsage, eq(productionMaterialUsage.productionId, productions.id))
+      .where(gt(productions.createdAt, since))
+      .orderBy(asc(productions.createdAt), asc(productions.id));
+    const batches = new Map<string, StockMovement>();
+    for (const r of batchRows) {
+      if (!r.at) continue;
+      let batch = batches.get(r.id);
+      if (!batch) {
+        // A batch's day is kept as midnight UTC of its calendar day at the brewery.
+        const lateLog = r.day.toISOString().slice(0, 10) < countDay;
+        batch = {
+          key: `batch:${r.id}`,
+          kind: "batch",
+          at: r.at.toISOString(),
+          title: r.title,
+          detail: `${Number(r.units).toLocaleString("en-US")} ${r.unit}`,
+          lines: [],
+          keptByDefault: !lateLog,
+          lateLog,
+        };
+        batches.set(r.id, batch);
+      }
+      batch.lines.push({ materialId: r.materialId, delta: -Number(r.used) });
+    }
+
+    const deliveryRows = await executor
+      .select({
+        id: orderMaterials.id,
+        at: orderMaterials.deliveredAt,
+        materialId: orderMaterials.materialId,
+        units: orderMaterials.units,
+        supplier: suppliers.name,
+      })
+      .from(orderMaterials)
+      .innerJoin(materialOrders, eq(materialOrders.id, orderMaterials.orderId))
+      .leftJoin(suppliers, eq(suppliers.id, materialOrders.supplierId))
+      .where(and(eq(orderMaterials.delivered, true), gt(orderMaterials.deliveredAt, since)))
+      .orderBy(asc(orderMaterials.deliveredAt), asc(orderMaterials.id));
+    const deliveries: StockMovement[] = deliveryRows.map((r) => ({
+      key: `delivery:${r.id}`,
+      kind: "delivery",
+      at: r.at!.toISOString(),
+      title: r.supplier ?? "A supplier",
+      detail: null,
+      lines: [{ materialId: r.materialId, delta: Number(r.units) }],
+      keptByDefault: false,
+      lateLog: false,
+    }));
+
+    // A count stands for the moment the shelves were counted, which for one typed in
+    // afterwards is its counted_at. Newest record first, so the first one met for a
+    // material is its latest.
+    const recountRows = await executor
+      .select({
+        materialId: materialStockAdjustments.materialId,
+        countedAt: materialStockAdjustments.countedAt,
+        createdAt: materialStockAdjustments.createdAt,
+        stockAfter: materialStockAdjustments.stockAfter,
+      })
+      .from(materialStockAdjustments)
+      .where(or(
+        gt(materialStockAdjustments.countedAt, since),
+        and(isNull(materialStockAdjustments.countedAt), gt(materialStockAdjustments.createdAt, since)),
+      ))
+      .orderBy(desc(materialStockAdjustments.createdAt));
+    const recounts = new Map<string, { materialId: string; at: string; stockAfter: number }>();
+    for (const r of recountRows) {
+      if (!recounts.has(r.materialId)) {
+        recounts.set(r.materialId, { materialId: r.materialId, at: (r.countedAt ?? r.createdAt).toISOString(), stockAfter: Number(r.stockAfter) });
+      }
+    }
+
+    const movements = [...Array.from(batches.values()), ...deliveries].sort((a, b) => a.at.localeCompare(b.at));
+    return { since: since.toISOString(), movements, recounts: Array.from(recounts.values()) };
+  }
+
+  /**
+   * Record a whole count at once (owner, 2026-12-03: "Add one-screen entry for a
+   * materials count"): every material given is set and written to the ledger in one
+   * transaction, so a failure records nothing.
+   *
+   * The count was taken at `countedAt`, which may be hours or days before it is typed.
+   * What was logged since is read inside the transaction, with the rows locked, and each
+   * movement is kept on top of the count or left to it (shared/material-count.ts; the
+   * person's choices by movement key, the defaults for anything they didn't see). Stock
+   * becomes the count plus what is kept. The ledger's delta is therefore the count
+   * against what the system had when the shelves were counted, which is the figure that
+   * matters for finding drift.
+   *
+   * Refused whole, with nothing written: a material that doesn't exist, and a material
+   * with a count or correction that stands for a later moment than `countedAt`, since an
+   * older count can't be laid over a newer one. A count for the same moment can be
+   * typed again, which is how a slip is fixed: the stock is worked out afresh from the
+   * count and what was kept.
+   */
+  async recordMaterialCounts(
+    entries: { materialId: string; counted: number; note: string | null }[],
+    opts: { countedAt: Date; choices: Record<string, boolean>; backdated: boolean },
+    userId: string | null,
+  ): Promise<
+    | { ok: true; recorded: RecordedCount[] }
+    | { ok: false; reason: 'not-found'; materialIds: string[] }
+    | { ok: false; reason: 'recounted'; recounts: { materialId: string; title: string; at: string; stockAfter: number }[] }
+  > {
+    return await db.transaction(async (tx) => {
+      // Locked in one order every time, so two counts saved at once can't wait on each other.
+      const ids = entries.map((e) => e.materialId).sort();
+      const rows = await tx
+        .select({ id: materials.id, title: materials.title, unit: materials.unit, stock: materials.stock })
+        .from(materials)
+        .where(and(inArray(materials.id, ids), isNull(materials.deletedAt)))
+        .orderBy(asc(materials.id))
+        .for('update');
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const missing = ids.filter((id) => !byId.has(id));
+      if (missing.length) return { ok: false as const, reason: 'not-found' as const, materialIds: missing };
+
+      const since = await this.getMaterialMovementsSince(opts.countedAt, tx);
+      const recounted = since.recounts.filter((r) => byId.has(r.materialId));
+      if (recounted.length) {
+        return {
+          ok: false as const,
+          reason: 'recounted' as const,
+          recounts: recounted.map((r) => ({ ...r, title: byId.get(r.materialId)!.title })),
+        };
+      }
+
+      const kept = keptByMaterial(since.movements, opts.choices);
+      const recorded: RecordedCount[] = [];
+      const ledger: (typeof materialStockAdjustments.$inferInsert)[] = [];
+      for (const e of entries) {
+        const row = byId.get(e.materialId)!;
+        const stockBefore = Number(row.stock);
+        const keptHere = kept.get(e.materialId) ?? 0;
+        const stockAfter = Number((e.counted + keptHere).toFixed(4));
+        const delta = Number((stockAfter - stockBefore).toFixed(4));
+        await tx.update(materials).set({ stock: stockAfter.toFixed(4) }).where(eq(materials.id, e.materialId));
+        // The ledger keeps what the shelf was set to. When that isn't the count itself, or
+        // the count is from earlier, the note says what was counted and when.
+        const context = keptHere !== 0
+          ? `Counted ${e.counted} ${row.unit} ${breweryWhen(opts.countedAt)}; ${keptHere > 0 ? '+' : ''}${Number(keptHere.toFixed(4))} logged since was kept`
+          : opts.backdated ? `Counted ${breweryWhen(opts.countedAt)}` : null;
+        const note = [context, e.note].filter(Boolean).join('. ').slice(0, 500) || null;
+        ledger.push({
+          materialId: e.materialId,
+          delta: delta.toFixed(4),
+          stockBefore: stockBefore.toFixed(4),
+          stockAfter: stockAfter.toFixed(4),
+          reason: 'count',
+          note,
+          userId,
+          countedAt: opts.countedAt,
+        });
+        recorded.push({ materialId: e.materialId, counted: e.counted, kept: Number(keptHere.toFixed(4)), stockBefore, stockAfter, delta });
+      }
+      await tx.insert(materialStockAdjustments).values(ledger);
+      return { ok: true as const, recorded };
     });
   }
 

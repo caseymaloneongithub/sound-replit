@@ -46,6 +46,7 @@ import { normalizeToAllowedPickupDay, isAllowedPickupDay, PICKUP_POLICY, getBill
 import { geocodeAddress, optimizeDeliveryRoute, getFacilityLocation, getRouteDirections, RouteOptimizationError } from "./mapbox-service";
 import { geocodeForEdit, geocodeLeadForEdit, refreshLeadPin, refreshLocationPin } from "./location-geocode";
 import { checkMaterialStockAlerts } from "./material-alerts";
+import { COUNT_CLOCK_SLACK_MS, COUNT_MAX_AGE_DAYS, breweryWhen } from "@shared/material-count";
 import { LEAD_TYPES, LEAD_ZIP_RE, leadZipFrom, type LeadType } from "@shared/schema";
 import { weekMondayOf, DROP_IN_TOUCH_POINT_SUBJECT } from "@shared/lead-visits";
 import { getBaseUrl } from "./app-url";
@@ -2582,6 +2583,83 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "Validation error", errors: error.errors });
       }
       res.status(500).json({ message: "Error creating material: " + error.message });
+    }
+  });
+
+  /**
+   * A whole count on one screen (owner, 2026-12-03: "Add one-screen entry for a
+   * materials count"; shared/material-count.ts). A count is typed in after it was taken,
+   * so it carries its own time. The first route lists what was logged since that time:
+   * batches, deliveries marked received, and any later count. The second records every
+   * material entered in one transaction, keeping what the person chose on top of the
+   * count; nothing is written if any part is refused.
+   */
+  const countTime = (raw: unknown): Date | string => {
+    const parsed = z.string().datetime({ offset: true }).safeParse(raw);
+    if (!parsed.success) return "The count needs a date and a time.";
+    const at = new Date(parsed.data);
+    const now = Date.now();
+    if (at.getTime() > now + COUNT_CLOCK_SLACK_MS) return "The count's time is in the future.";
+    if (at.getTime() < now - COUNT_MAX_AGE_DAYS * 24 * 60 * 60 * 1000) {
+      return `A count from more than ${COUNT_MAX_AGE_DAYS} days ago can't be entered here.`;
+    }
+    return at;
+  };
+
+  app.get("/api/materials/count-entry/movements", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      const since = countTime(req.query.since);
+      if (typeof since === "string") return res.status(400).json({ message: since });
+      res.json(await storage.getMaterialMovementsSince(since));
+    } catch (error: any) {
+      res.status(500).json({ message: "Error reading what was logged since the count: " + error.message });
+    }
+  });
+
+  app.post("/api/materials/counts", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+    try {
+      const schema = z.object({
+        countedAt: z.unknown(),
+        choices: z.record(z.string().max(120), z.boolean()).default({}),
+        counts: z.array(z.object({
+          materialId: z.string().min(1).max(64),
+          // A number as typed, never coerced: an empty box must not arrive as zero.
+          counted: z.number().finite().min(0, "A count can't be negative").max(1e9),
+          note: z.string().trim().max(300).nullish(),
+        })).min(1, "Nothing was entered").max(500),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: parsed.error.errors[0].message });
+      const countedAt = countTime(parsed.data.countedAt);
+      if (typeof countedAt === "string") return res.status(400).json({ message: countedAt });
+      const ids = parsed.data.counts.map((c) => c.materialId);
+      if (new Set(ids).size !== ids.length) return res.status(400).json({ message: "A material is on this count twice" });
+
+      const result = await storage.recordMaterialCounts(
+        parsed.data.counts.map((c) => ({ materialId: c.materialId, counted: c.counted, note: c.note || null })),
+        // The ledger note carries the count's time once it is well behind the clock.
+        { countedAt, choices: parsed.data.choices, backdated: Date.now() - countedAt.getTime() > 60 * 60 * 1000 },
+        req.user?.id ?? null,
+      );
+      if (!result.ok && result.reason === "not-found") {
+        return res.status(404).json({ message: "A material on this count is no longer there. Reload the page; nothing was recorded." });
+      }
+      if (!result.ok) {
+        const names = result.recounts.map((r) => r.title.slice(r.title.indexOf(":") + 1).trim());
+        const one = names.length === 1;
+        return res.status(409).json({
+          message: `${names.join(", ")} ${one ? "has" : "have"} a count from after ${breweryWhen(countedAt)}, so nothing was recorded. ${one ? "It is" : "They are"} left out now: save again, or set the count's time later.`,
+          recounts: result.recounts,
+        });
+      }
+      res.json({ recorded: result.recorded });
+      void checkMaterialStockAlerts();
+    } catch (error: any) {
+      // Two transactions each waiting on a row the other holds: Postgres ends one of them.
+      if (error?.code === "40P01") {
+        return res.status(409).json({ message: "Stock was moving while this saved, so nothing was recorded. Save again." });
+      }
+      res.status(500).json({ message: "Error recording the count: " + error.message });
     }
   });
 
