@@ -12,6 +12,7 @@ import { StaffLayout } from "@/components/staff/staff-layout";
 import { DeliveriesTabs, useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
 import { format, startOfWeek, endOfWeek, addDays } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
+import { apiRequest } from "@/lib/queryClient";
 
 type ReportView = "daily" | "weekly";
 
@@ -58,8 +59,10 @@ export default function WholesaleDeliveryReport() {
     queryKey: ["/api/products"],
   });
 
+  // Switched-off units too, so an order placed before a unit was retired still names it.
   const { data: unitTypes = [] } = useQuery<WholesaleUnitType[]>({
-    queryKey: ["/api/wholesale-unit-types"],
+    queryKey: ["/api/wholesale-unit-types", "includeInactive"],
+    queryFn: async () => apiRequest("GET", "/api/wholesale-unit-types?includeInactive=true"),
   });
 
   const { data: flavors = [] } = useQuery<Flavor[]>({

@@ -2006,6 +2006,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (!unitType) {
           throw new OrderValidationError(400, { message: `Unit type ${item.unitTypeId} not found` });
         }
+        // A unit switched off on Wholesale Units is off the order forms, and a stale
+        // form or a reorder can't bring it back (owner, 2026-12-04: "We want to remove
+        // bottles from wholesale").
+        if (unitType.isActive === false) {
+          throw new OrderValidationError(409, { message: `${unitType.name} is no longer available.` });
+        }
 
         // Verify flavor exists
         const allFlavors = await storage.getFlavors();
@@ -9497,7 +9503,11 @@ If you have any questions, please don't hesitate to reach out!`,
         if (!unitType) {
           return res.status(404).json({ message: `Unit type ${item.unitTypeId} not found` });
         }
-        
+        // Switched off on Wholesale Units: not on new orders, staff-entered ones included.
+        if (unitType.isActive === false) {
+          return res.status(409).json({ message: `${unitType.name} is no longer available.` });
+        }
+
         // Verify flavor exists
         const allFlavors = await storage.getFlavors();
         const flavor = allFlavors.find(f => f.id === item.flavorId);
@@ -10207,7 +10217,11 @@ If you have any questions, please don't hesitate to reach out!`,
           return res.status(400).json({ message: "Customer not found" });
         }
 
-        const unitTypes = await storage.getWholesaleUnitTypes();
+        // Every unit, switched-off ones too: an order keeps the lines it already has
+        // after a unit is switched off (bottles, 2026-12-04), but can't gain new ones.
+        const unitTypes = await storage.getWholesaleUnitTypes(true);
+        const currentLines = await db.select({ unitTypeId: wholesaleOrderItems.unitTypeId, flavorId: wholesaleOrderItems.flavorId })
+          .from(wholesaleOrderItems).where(eq(wholesaleOrderItems.orderId, order.id));
         const knownFlavorIds = new Set((await storage.getFlavors()).map(f => f.id));
 
         // Calculate new total and validate items. EVERYTHING must validate before
@@ -10230,6 +10244,9 @@ If you have any questions, please don't hesitate to reach out!`,
           const unitType = unitTypes.find(ut => ut.id === item.unitTypeId);
           if (!unitType) {
             return res.status(400).json({ message: `Invalid unit type: ${item.unitTypeId}` });
+          }
+          if (unitType.isActive === false && !currentLines.some(l => l.unitTypeId === item.unitTypeId && l.flavorId === item.flavorId)) {
+            return res.status(409).json({ message: `${unitType.name} is no longer available. Lines already on the order can stay.` });
           }
           // Location override -> customer override -> list price (the location
           // as of THIS request, if it was just changed above).

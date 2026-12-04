@@ -1127,9 +1127,11 @@ export default function WholesaleOrders() {
                                 <SelectValue placeholder="Select unit type" />
                               </SelectTrigger>
                               <SelectContent>
-                                {unitTypes.map((ut) => (
+                                {/* A unit switched off on Wholesale Units can't be added, but a line
+                                    that already has it keeps showing it (bottles, 2026-12-04). */}
+                                {unitTypes.filter((ut) => ut.isActive !== false || ut.id === item.unitTypeId).map((ut) => (
                                   <SelectItem key={ut.id} value={ut.id}>
-                                    {ut.name}
+                                    {ut.name}{ut.isActive === false ? " (no longer sold)" : ""}
                                   </SelectItem>
                                 ))}
                               </SelectContent>
