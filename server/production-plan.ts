@@ -17,6 +17,7 @@ import { db } from "./db";
 import { flavors, floorTasks, productionPlanCycles, productionPlanSettings, vesselFills, vessels } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { taskFieldsSchema, taskProblem, type TaskArea } from "@shared/floor-tasks";
+import type { VesselKind } from "@shared/tank-map";
 import {
   addDays,
   cycleDays,
@@ -249,10 +250,12 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
         if (!from) throw new HttpError(400, "A line names a tank that isn't on the map.");
         if (!flavorIds.has(l.flavorId)) throw new HttpError(400, "A line names a flavor that doesn't exist.");
         if (l.kind === "brew" && from.kind !== "fermenter") throw new HttpError(400, `${from.name} isn't a fermenter.`);
+        // A drain goes into a brite, or into kegs in the fridge (owner, 2026-12-04).
+        const to = l.kind === "drain" && l.toVesselId ? vesselById.get(l.toVesselId) ?? null : null;
+        const intoKegs = to?.kind === "fridge";
         if (l.kind === "drain") {
           if (from.kind !== "fermenter") throw new HttpError(400, `Drains come from a fermenter, not ${from.name}.`);
-          const to = l.toVesselId ? vesselById.get(l.toVesselId) : null;
-          if (!to || to.kind !== "brite") throw new HttpError(400, `The drain from ${from.name} needs a brite to go to.`);
+          if (!to || (to.kind !== "brite" && to.kind !== "fridge")) throw new HttpError(400, `The drain from ${from.name} needs a brite, or kegs in the fridge, to go to.`);
         }
         if (l.kind === "can" && from.kind !== "brite" && from.kind !== "fridge") throw new HttpError(400, `Canning comes from a brite or the fridge, not ${from.name}.`);
         const fields = taskFieldsSchema.parse({
@@ -262,25 +265,29 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
           vesselId: l.vesselId,
           toVesselId: l.kind === "drain" ? l.toVesselId : null,
           flavorId: l.flavorId,
-          gallons: l.kind === "brew" || l.kind === "drain" ? l.gallons : null,
+          gallons: l.kind === "brew" || (l.kind === "drain" && !intoKegs) ? l.gallons : null,
           cases: l.kind === "can" ? l.cases : null,
-          halfBarrels: l.kind === "keg" ? l.halfBarrels : null,
-          sixtels: l.kind === "keg" ? l.sixtels : null,
+          halfBarrels: l.kind === "keg" || intoKegs ? l.halfBarrels : null,
+          sixtels: l.kind === "keg" || intoKegs ? l.sixtels : null,
           title: null,
           notes: "From the production plan",
         });
-        const problem = taskProblem(fields);
+        const problem = taskProblem(fields, to?.kind as VesselKind | undefined);
         if (problem) throw new HttpError(400, `${from.name}, ${l.day}: ${problem}`);
         return { ...fields, order: i };
       });
 
       const result = await db.transaction(async (tx) => {
+        // A line already done is one with the same day, kind, tanks and flavor: a fermenter drained
+        // into a brite and into the fridge the same day is two tasks.
+        const key = (t: { dueDate: string; kind: string; vesselId: string | null; toVesselId: string | null; flavorId: string | null }) =>
+          `${t.dueDate}|${t.kind}|${t.vesselId}|${t.toVesselId ?? ""}|${t.flavorId}`;
         const done = await tx.select().from(floorTasks).where(and(eq(floorTasks.planBrewDate, brewDate), isNotNull(floorTasks.doneAt)));
-        const doneKeys = new Set(done.map((t) => `${t.dueDate}|${t.kind}|${t.vesselId}|${t.flavorId}`));
+        const doneKeys = new Set(done.map(key));
         const removed = await tx.delete(floorTasks)
           .where(and(eq(floorTasks.planBrewDate, brewDate), isNull(floorTasks.doneAt)))
           .returning({ id: floorTasks.id });
-        const fresh = tasks.filter((t) => !doneKeys.has(`${t.dueDate}|${t.kind}|${t.vesselId}|${t.flavorId}`));
+        const fresh = tasks.filter((t) => !doneKeys.has(key(t)));
         if (fresh.length) {
           await tx.insert(floorTasks).values(fresh.map((t) => ({
             dueDate: t.dueDate,

@@ -79,6 +79,10 @@ function recordsLine(t: FloorTask, recipes: Recipes): string | null {
     case "brew":
       return r.brew ? `Fills ${t.vesselName} and logs ${r.brew}` : `Fills ${t.vesselName}; ${t.flavorName} has no Brew recipe, so nothing is logged`;
     case "drain":
+      if (t.toVesselKind === "fridge") {
+        const out = taskGallonsOut(t);
+        return out > 0 ? `Takes ${gal(one(out))}; the kegs go to the fridge to chill and carbonate` : "The kegs go to the fridge to chill and carbonate";
+      }
       return "Moves the batch on the map";
     case "can": {
       if (t.vesselKind === "fridge") {
@@ -115,7 +119,11 @@ function doneLine(t: FloorTask): string {
   if (t.kind === "brew") {
     const onto = r.starterGallons ? ` onto ${gal(r.starterGallons)} of starter` : r.toppedUp ? ", added to the batch" : "";
     what = `${gal(r.gallons ?? 0)} brewed${onto}, ${gal(r.tankGallons ?? 0)} in the tank`;
-  } else if (t.kind === "drain") what = `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
+  } else if (t.kind === "drain") {
+    what = r.kegsTo === "fridge"
+      ? `${kegsWord(r.halfBarrels, r.sixtels)} to the fridge, ${gal(r.gallonsOut ?? 0)}`
+      : `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
+  }
   else if (t.kind === "can") {
     what = t.vesselKind === "fridge"
       ? `${casesWord(r.cases ?? 0)} from ${kegCountWord(r.halfBarrels ?? 0, "half")} in the fridge`
@@ -197,6 +205,9 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
   const choices = vesselChoices(kind, area, map.vessels);
   const vessel = map.vessels.find((v) => v.id === vesselId);
   const fromFridge = (kind === "keg" || kind === "can") && vessel?.kind === "fridge";
+  // A drain into kegs in the fridge (owner, 2026-12-04): counted in kegs, not gallons.
+  const fridges = map.vessels.filter((v) => v.kind === "fridge");
+  const drainToFridge = kind === "drain" && fridges.some((f) => f.id === toVesselId);
   const pickKind = (k: TaskKind) => {
     setKind(k);
     const v = firstVessel(k);
@@ -222,14 +233,15 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
     vesselId: kind === "other" ? null : vesselId || null,
     toVesselId: kind === "drain" && toVesselId !== "later" ? toVesselId : null,
     flavorId: kind === "clean" || kind === "other" ? null : flavorId || null,
-    gallons: kind === "brew" || kind === "drain" ? numOrNull(gallons) : null,
+    gallons: kind === "brew" || (kind === "drain" && !drainToFridge) ? numOrNull(gallons) : null,
     cases: kind === "can" ? intOrNull(cases) : null,
-    halfBarrels: kind === "keg" ? intOrNull(halves) : null,
-    sixtels: kind === "keg" ? intOrNull(sixths) : null,
+    halfBarrels: kind === "keg" || drainToFridge ? intOrNull(halves) : null,
+    sixtels: kind === "keg" || drainToFridge ? intOrNull(sixths) : null,
     title: kind === "other" ? title.trim() || null : null,
     notes: notes.trim() || null,
   };
-  const problem = taskProblem(fields) ?? (fromFridge && !flavorId ? "Pick the flavor of the kegs" : null);
+  const problem = taskProblem(fields, drainToFridge ? "fridge" : null) ?? (fromFridge && !flavorId ? "Pick the flavor of the kegs" : null);
+  const drainKegGallons = (intOrNull(halves) ?? 0) * KEG_GALLONS.half + (intOrNull(sixths) ?? 0) * KEG_GALLONS.sixth;
   return (
     <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="task-dialog">
       <DialogHeader>
@@ -294,21 +306,43 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
           </div>
         )}
         {kind === "drain" && (
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <Label>To</Label>
-              <Select value={toVesselId} onValueChange={setToVesselId}>
-                <SelectTrigger className={TOUCH} data-testid="select-task-to"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="later">Decide on the day</SelectItem>
-                  {map.vessels.filter((v) => v.kind === "brite").map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>)}
-                </SelectContent>
-              </Select>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label>To</Label>
+                <Select value={toVesselId} onValueChange={setToVesselId}>
+                  <SelectTrigger className={TOUCH} data-testid="select-task-to"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="later">Decide on the day</SelectItem>
+                    {map.vessels.filter((v) => v.kind === "brite").map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>)}
+                    {fridges.map((v) => <SelectItem key={v.id} value={v.id}>Kegs in the {v.name.toLowerCase()}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              {!drainToFridge && (
+                <div className="space-y-1">
+                  <Label htmlFor="task-drain-gallons">Gallons</Label>
+                  <Input id="task-drain-gallons" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={gallons} onChange={(e) => setGallons(e.target.value)} placeholder="All of it" />
+                </div>
+              )}
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="task-drain-gallons">Gallons</Label>
-              <Input id="task-drain-gallons" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={gallons} onChange={(e) => setGallons(e.target.value)} placeholder="All of it" />
-            </div>
+            {drainToFridge && (
+              <div className="space-y-1">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="task-drain-halves">Half-barrels</Label>
+                    <Input id="task-drain-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={halves} onChange={(e) => setHalves(e.target.value)} data-testid="input-task-drain-halves" />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="task-drain-sixths">Sixtels</Label>
+                    <Input id="task-drain-sixths" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={sixths} onChange={(e) => setSixths(e.target.value)} data-testid="input-task-drain-sixths" />
+                  </div>
+                </div>
+                <p className="text-xs text-muted-foreground" data-testid="text-task-drain-fridge">
+                  {drainKegGallons > 0 ? `That is ${gal(one(drainKegGallons))}. ` : ""}The kegs go to the fridge to chill and carbonate.
+                </p>
+              </div>
+            )}
           </div>
         )}
         {kind === "can" && (
@@ -385,10 +419,13 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   const brewInto = task.kind === "brew" && batch && batch.flavorId === task.flavorId ? batch : null;
   const onto: BrewOnto | null = !brewInto ? null
     : ontoPicked ?? (brewStartsNewBatch({ since: inputDate(brewInto.filledAt), gallons: brewInto.volumeGal ?? 0, gallonsIn: brewInto.volumeGalIn }, date || todayInput()) ? "starter" : "batch");
-  // Drain: where to, and how much.
+  // Drain: where to, and how much. Into a brite that is empty, or into kegs in the fridge.
   const emptyBrites = map.vessels.filter((v) => v.kind === "brite" && v.fills.length === 0);
+  const fridges = map.vessels.filter((v) => v.kind === "fridge");
   const [toId, setToId] = useState(() =>
-    task.toVesselId && emptyBrites.some((v) => v.id === task.toVesselId) ? task.toVesselId : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
+    task.toVesselId && (emptyBrites.some((v) => v.id === task.toVesselId) || fridges.some((v) => v.id === task.toVesselId))
+      ? task.toVesselId
+      : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
   const [movedTyped, setMovedTyped] = useState<string | null>(task.kind === "drain" && task.gallons !== null ? String(task.gallons) : null);
   // Can: the cases, and the gallons they took.
   const [cases, setCases] = useState(task.cases !== null ? String(task.cases) : "");
@@ -433,6 +470,21 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     }
     const brewRecipe = recipes(task.flavorId).brew;
     lines.push(brewRecipe ? `Logs ${brewRecipe} for ${Number.isFinite(freshN) ? gal(freshN) : "the gallons"} of fresh tea, which draws the ingredients.` : `${task.flavorName} has no Brew recipe, so nothing is logged in the inventory.`);
+  } else if (task.kind === "drain" && vessel && fridges.some((f) => f.id === toId)) {
+    // Into kegs in the fridge, to chill and carbonate there: counted in kegs.
+    const h = Number(halves) || 0;
+    const s = Number(sixths) || 0;
+    const goal = kegsWord(task.halfBarrels, task.sixtels);
+    if (goal && h + s > 0) goalLine = h === (task.halfBarrels ?? 0) && s === (task.sixtels ?? 0) ? "That is the goal." : `The goal was ${goal}.`;
+    const out = h * KEG_GALLONS.half + s * KEG_GALLONS.sixth;
+    remaining = have - out;
+    needsLeaves = true;
+    if (!batch) problem = `${vessel.name} has nothing in it.`;
+    else if (!(Number.isInteger(h) && Number.isInteger(s) && h >= 0 && s >= 0 && h + s > 0)) problem = "How many kegs were filled?";
+    else if (out > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}; those kegs take ${gal(one(out))}.`;
+    body = { toVesselId: toId, halfBarrels: h, sixtels: s };
+    if (h + s > 0) lines.push(`That is ${gal(one(out))}.`);
+    lines.push("They go to the fridge to chill and carbonate. Move sixtels to sale stock from there.");
   } else if (task.kind === "drain" && vessel) {
     const dest = map.vessels.find((v) => v.id === toId);
     const defaultMoved = dest?.capacityGal ? Math.min(have, dest.capacityGal) : have;
@@ -576,21 +628,38 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
           </div>
         )}
         {task.kind === "drain" && (
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <Label>To</Label>
-              <Select value={toId} onValueChange={(id) => { setToId(id); setMovedTyped(null); }}>
-                <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
-                <SelectContent>
-                  {emptyBrites.map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}{v.status === "needs_cleaning" ? " · needs cleaning" : ""}</SelectItem>)}
-                </SelectContent>
-              </Select>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label>To</Label>
+                <Select value={toId} onValueChange={(id) => { setToId(id); setMovedTyped(null); }}>
+                  <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
+                  <SelectContent>
+                    {emptyBrites.map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}{v.status === "needs_cleaning" ? " · needs cleaning" : ""}</SelectItem>)}
+                    {fridges.map((v) => <SelectItem key={v.id} value={v.id}>Kegs in the {v.name.toLowerCase()}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              {!fridges.some((f) => f.id === toId) && (
+                <div className="space-y-1">
+                  <Label htmlFor="done-moved">Gallons moved</Label>
+                  <Input id="done-moved" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
+                    value={movedTyped ?? String(body.gallons ?? "")} onChange={(e) => setMovedTyped(e.target.value)} data-testid="input-done-moved" />
+                </div>
+              )}
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="done-moved">Gallons moved</Label>
-              <Input id="done-moved" className={TOUCH} type="number" inputMode="decimal" step="any" min="0"
-                value={movedTyped ?? String(body.gallons ?? "")} onChange={(e) => setMovedTyped(e.target.value)} data-testid="input-done-moved" />
-            </div>
+            {fridges.some((f) => f.id === toId) && (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor="done-drain-halves">Half-barrels filled</Label>
+                  <Input id="done-drain-halves" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={halves} onChange={(e) => setHalves(e.target.value)} data-testid="input-done-drain-halves" />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="done-drain-sixths">Sixtels filled</Label>
+                  <Input id="done-drain-sixths" className={TOUCH} type="number" inputMode="numeric" step="1" min="0" value={sixths} onChange={(e) => setSixths(e.target.value)} data-testid="input-done-drain-sixths" />
+                </div>
+              </div>
+            )}
           </div>
         )}
         {task.kind === "can" && (

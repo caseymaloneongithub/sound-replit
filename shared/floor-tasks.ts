@@ -55,7 +55,11 @@ export const taskFieldsSchema = z.object({
   area: z.enum(TASK_AREAS),
   /** The tank it is about: brew fills it; drain, can and keg take from it; clean cleans it. */
   vesselId: optionalId,
-  /** Drain: the brite it goes to, when that is decided. */
+  /**
+   * Drain: the brite it goes to, when that is decided, or the fridge, for kegs filled
+   * straight from the fermenter (owner, 2026-12-04: "We should have the option to drain to
+   * kegs in the fridge"); then halfBarrels and sixtels say how many.
+   */
   toVesselId: optionalId,
   flavorId: optionalId,
   /** Brew: gallons of fresh tea. Drain: gallons to move, all of it when left out. */
@@ -70,8 +74,12 @@ export const taskFieldsSchema = z.object({
 export type TaskFields = z.infer<typeof taskFieldsSchema>;
 export const TASK_FIELD_NAMES = ["dueDate", "kind", "area", "vesselId", "toVesselId", "flavorId", "gallons", "cases", "halfBarrels", "sixtels", "title", "notes"] as const;
 
-/** What each kind of task has to say before it can be listed; null when it is complete. */
-export function taskProblem(t: TaskFields): string | null {
+/**
+ * What each kind of task has to say before it can be listed; null when it is complete.
+ * `toKind` is the kind of tank a drain goes to, when the caller knows it: into kegs in the
+ * fridge, the kegs have to be counted.
+ */
+export function taskProblem(t: TaskFields, toKind?: VesselKind | null): string | null {
   switch (t.kind) {
     case "brew":
       if (!t.vesselId) return "Pick the fermenter";
@@ -79,7 +87,9 @@ export function taskProblem(t: TaskFields): string | null {
       if (!(t.gallons !== null && t.gallons > 0)) return "How many gallons of fresh tea?";
       return null;
     case "drain":
-      return t.vesselId ? null : "Pick the fermenter to drain";
+      if (!t.vesselId) return "Pick the fermenter to drain";
+      if (toKind === "fridge" && !((t.halfBarrels ?? 0) > 0 || (t.sixtels ?? 0) > 0)) return "How many kegs?";
+      return null;
     case "can":
       if (!t.vesselId) return "Pick the brite, or the fridge";
       if (!(t.cases !== null && t.cases > 0)) return "How many cases?";
@@ -198,6 +208,8 @@ export type FloorTask = {
   vesselKind: VesselKind | null;
   toVesselId: string | null;
   toVesselName: string | null;
+  /** A drain's destination: a brite, or the fridge when it is drained into kegs. */
+  toVesselKind: VesselKind | null;
   flavorId: string | null;
   flavorName: string | null;
   gallons: number | null;
@@ -255,6 +267,7 @@ export function taskText(t: FloorTask): string {
     case "brew":
       return `Brew ${flavor}${t.gallons ? `, ${galWord(t.gallons)}` : ""} into ${t.vesselName ?? "a fermenter"}`;
     case "drain":
+      if (t.toVesselKind === "fridge") return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${kegsWord(t.halfBarrels, t.sixtels) || "kegs"} in the fridge`;
       return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${t.toVesselName ?? "a brite"}`;
     case "can":
       // Out of the fridge it is canned from half-barrels.
@@ -374,8 +387,17 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
           warn(t, `${v.name} has nothing to drain.`);
           return;
         }
-        const wanted = Math.min(t.gallons ?? s.gallons, s.gallons);
         const dest = t.toVesselId ? byId.get(t.toVesselId) : undefined;
+        if (dest?.kind === "fridge") {
+          // Into kegs in the fridge: the kegs take their gallons out of the fermenter. The fridge itself isn't followed.
+          const out = taskGallonsOut(t) || s.gallons;
+          if (out > s.gallons + REMAINDER_GALLONS) warn(t, `${v.name} has only ${galWord(s.gallons)}; those kegs take ${galWord(Number(out.toFixed(1)))}.`);
+          const rest = s.gallons - out;
+          if (rest > REMAINDER_GALLONS) s.gallons = rest;
+          else sim.set(v.id, { state: "empty", flavorName: null, gallons: 0, planned: true });
+          return;
+        }
+        const wanted = Math.min(t.gallons ?? s.gallons, s.gallons);
         const ds = dest ? sim.get(dest.id) : undefined;
         let moved = wanted;
         if (dest && ds) {

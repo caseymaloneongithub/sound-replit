@@ -25,6 +25,7 @@ import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { GALLONS_PER_CASE } from "@shared/profitability";
+import { KEG_GALLONS } from "@shared/tank-map";
 import {
   WEEKDAY_NAMES,
   cycleCapacity,
@@ -622,7 +623,7 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
   const fridgeIds = new Set(vessels.filter((v) => v.kind === "fridge").map((v) => v.id));
   const tea = lines.filter((l) => l.kind === "brew").reduce((a, l) => a + (l.gallons ?? 0), 0);
   const fermentersUsed = new Set(lines.filter((l) => l.kind === "brew").map((l) => l.vesselId)).size;
-  const britesUsed = new Set(lines.filter((l) => l.kind === "drain").map((l) => l.toVesselId)).size;
+  const britesUsed = new Set(lines.filter((l) => l.kind === "drain" && vessels.find((v) => v.id === l.toVesselId)?.kind === "brite").map((l) => l.toVesselId)).size;
   const packaged = lines.filter((l) => !fridgeIds.has(l.vesselId)).reduce((a, l) => a + lineGallonsOut(l), 0);
   const status = deployed && edited ? "Changed since it went on the tank map"
     : deployed ? `On the tank map${tasks ? `, ${tasks.done} of ${tasks.total} done` : ""}`
@@ -709,7 +710,15 @@ function LineRow({ line: l, canDays, inputs, onChange, onRemove }: {
 }) {
   const fromKinds = l.kind === "brew" || l.kind === "drain" ? ["fermenter"] : l.kind === "can" ? ["brite", "fridge"] : ["brite", "fermenter", "fridge"];
   const from = inputs.vessels.filter((v) => fromKinds.includes(v.kind));
-  const brites = inputs.vessels.filter((v) => v.kind === "brite");
+  // A drain goes into a brite, or into kegs in the fridge (owner, 2026-12-04), counted in kegs.
+  const drainTo = [...inputs.vessels.filter((v) => v.kind === "brite"), ...inputs.vessels.filter((v) => v.kind === "fridge")];
+  const intoKegs = l.kind === "drain" && inputs.vessels.find((v) => v.id === l.toVesselId)?.kind === "fridge";
+  const pickDrainTo = (id: string) => {
+    const fridge = inputs.vessels.find((v) => v.id === id)?.kind === "fridge";
+    if (fridge === intoKegs) onChange({ toVesselId: id });
+    else if (fridge) onChange({ toVesselId: id, gallons: null, halfBarrels: Math.max(1, Math.floor((l.gallons ?? 0) / KEG_GALLONS.half)), sixtels: 0 });
+    else onChange({ toVesselId: id, gallons: Math.round(lineGallonsOut(l)), halfBarrels: null, sixtels: null });
+  };
   const amount = (key: "gallons" | "cases" | "sixtels" | "halfBarrels", label: string) => (
     <label className="flex items-center gap-1.5 text-sm">
       <NumInput className="h-8 w-20 tabular-nums" step={key === "gallons" ? "any" : "1"} value={l[key]}
@@ -728,9 +737,9 @@ function LineRow({ line: l, canDays, inputs, onChange, onRemove }: {
       {l.kind === "drain" && (
         <>
           <span className="text-sm text-muted-foreground">to</span>
-          <Select value={l.toVesselId ?? ""} onValueChange={(v) => onChange({ toVesselId: v })}>
-            <SelectTrigger className="h-8 w-24" aria-label="Brite" data-testid={`select-line-to-${l.id}`}><SelectValue placeholder="Brite" /></SelectTrigger>
-            <SelectContent>{brites.map((v) => <SelectItem key={v.id} value={v.id}>{v.name}</SelectItem>)}</SelectContent>
+          <Select value={l.toVesselId ?? ""} onValueChange={pickDrainTo}>
+            <SelectTrigger className="h-8 w-36" aria-label="To" data-testid={`select-line-to-${l.id}`}><SelectValue placeholder="Brite" /></SelectTrigger>
+            <SelectContent>{drainTo.map((v) => <SelectItem key={v.id} value={v.id}>{v.kind === "fridge" ? `Kegs in the ${v.name.toLowerCase()}` : v.name}</SelectItem>)}</SelectContent>
           </Select>
         </>
       )}
@@ -739,7 +748,8 @@ function LineRow({ line: l, canDays, inputs, onChange, onRemove }: {
         <SelectContent>{inputs.flavors.map((f) => <SelectItem key={f.id} value={f.id}>{f.name}</SelectItem>)}</SelectContent>
       </Select>
       {l.kind === "brew" && amount("gallons", "gal of fresh tea")}
-      {l.kind === "drain" && amount("gallons", "gal")}
+      {l.kind === "drain" && !intoKegs && amount("gallons", "gal")}
+      {intoKegs && <>{amount("halfBarrels", "half-barrels")}{amount("sixtels", "sixtels")}</>}
       {l.kind === "can" && amount("cases", "cases")}
       {l.kind === "keg" && <>{amount("sixtels", "sixtels")}{amount("halfBarrels", "half-barrels")}</>}
       {(l.kind === "can" || l.kind === "keg") && canDays.length > 1 && (

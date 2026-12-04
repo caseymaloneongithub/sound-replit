@@ -109,9 +109,13 @@ export const planLineSchema = z.object({
 export type PlanLine = z.infer<typeof planLineSchema>;
 export const planLinesSchema = z.array(planLineSchema).max(200);
 
-/** The gallons a line packages: what reaches stock, or the fridge. */
+/**
+ * The gallons a line packages: what reaches stock, or the fridge. A drain into a brite
+ * packages nothing yet; a drain into kegs in the fridge (owner, 2026-12-04: "We should have
+ * the option to drain to kegs in the fridge") is counted by its kegs.
+ */
 export const lineGallonsOut = (l: Pick<PlanLine, "kind" | "cases" | "sixtels" | "halfBarrels">) =>
-  l.kind === "can" ? (l.cases ?? 0) * CASE : l.kind === "keg" ? (l.sixtels ?? 0) * SIXTEL + (l.halfBarrels ?? 0) * HALF : 0;
+  l.kind === "can" ? (l.cases ?? 0) * CASE : l.kind === "keg" || l.kind === "drain" ? (l.sixtels ?? 0) * SIXTEL + (l.halfBarrels ?? 0) * HALF : 0;
 
 // ---- What the server sends ---------------------------------------------------------
 
@@ -247,6 +251,22 @@ const tankOutput = (v: PlanVessel, s: PlanSettings) => fullBatch(v, s) * (1 - s.
 /** Fresh tea a batch can take on the starter there, keeping the starter's share. */
 const teaOnStarter = (starter: number, s: PlanSettings) => (s.starterShare > 0 ? (starter * (1 - s.starterShare)) / s.starterShare : Infinity);
 
+/**
+ * What a cycle's canning days can can and keg, in gallons: the most cases a day on each
+ * canning day, with sixtels alongside at the share of the forecast sold in kegs.
+ */
+function canningGallons(canDays: number, weekOf: string, inputs: PlanInputs, s: PlanSettings) {
+  const all = inputs.flavors.reduce(
+    (a, f) => {
+      const d = weekDemand(f.id, weekOf, inputs, s);
+      return { cases: a.cases + d.cases, sixtels: a.sixtels + d.sixtels };
+    },
+    { cases: 0, sixtels: 0 },
+  );
+  const kegShare = demandGallons(all) > 0 ? (all.sixtels * SIXTEL) / demandGallons(all) : 0;
+  return (s.casesPerCanDay * canDays * CASE) / (1 - Math.min(0.9, kegShare));
+}
+
 /** Half-barrels used to can this many cases, the way the checklist counts them. */
 const halvesForCases = (cases: number) => Math.ceil((cases * CASE) / HALF - 1e-9);
 /**
@@ -259,7 +279,8 @@ function plannedHalvesOn(dayAt: string, inputs: PlanInputs, lines: PlanLine[]) {
   const halves = new Map<string, number>();
   for (const l of lines.filter((x) => x.day < dayAt).sort((a, b) => a.day.localeCompare(b.day))) {
     const had = halves.get(l.flavorId) ?? 0;
-    if (l.kind === "keg" && !fridges.has(l.vesselId)) halves.set(l.flavorId, had + (l.halfBarrels ?? 0));
+    const intoFridge = (l.kind === "keg" && !fridges.has(l.vesselId)) || (l.kind === "drain" && !!l.toVesselId && fridges.has(l.toVesselId));
+    if (intoFridge) halves.set(l.flavorId, had + (l.halfBarrels ?? 0));
     else if (fridges.has(l.vesselId) && (l.kind === "can" || l.kind === "keg")) {
       const used = l.kind === "can" ? halvesForCases(l.cases ?? 0) : l.halfBarrels ?? 0;
       halves.set(l.flavorId, Math.max(0, had - used));
@@ -279,7 +300,7 @@ function simulate(inputs: PlanInputs, s: PlanSettings, lines: PlanLine[], days: 
   const supply = [
     ...pipelineSupply(inputs, s),
     ...lines
-      .filter((l) => (l.kind === "can" || l.kind === "keg") && !fridges.has(l.vesselId))
+      .filter((l) => (l.kind === "can" || l.kind === "keg" || l.kind === "drain") && !fridges.has(l.vesselId))
       .map((l) => ({ day: l.day, flavorId: l.flavorId, gallons: lineGallonsOut(l) })),
   ];
   const byFlavor = new Map<string, { day: string; end: number; made: number; sold: number }[]>();
@@ -368,7 +389,8 @@ function fermentersOn(dayAt: string, inputs: PlanInputs, s: PlanSettings, lines:
     if (l.kind === "brew") {
       state.set(l.vesselId, { flavorId: l.flavorId, batch: brewBatch(l, t, s).batch, starter: 0 });
     } else if (l.kind === "drain" || l.kind === "keg") {
-      const out = l.kind === "drain" ? l.gallons ?? t.batch : lineGallonsOut(l);
+      // A drain says its gallons, or its kegs when it goes into the fridge; saying neither, it takes the batch.
+      const out = l.kind === "drain" ? l.gallons ?? (lineGallonsOut(l) || t.batch) : lineGallonsOut(l);
       const left = Math.max(0, t.batch + t.starter - out);
       state.set(l.vesselId, { flavorId: t.flavorId, batch: 0, starter: left });
     }
@@ -415,6 +437,12 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   const picks: PlanLine[] = [];
   let tea = 0;
   const teaLeft = () => s.teaPerBrewDay - tea;
+  // What the canning days and the fridge's free half-barrels can take this cycle, after the
+  // half-barrels earlier cycles left waiting are canned: brewing more would only sit in the brites.
+  const waitingHalves = total(plannedHalvesOn(days.drain, inputs, earlier));
+  const halvesFree = Math.max(0, s.halfBarrels - total(inputs.fridgeHalfBarrels) - waitingHalves);
+  let outLeft = Math.max(0, canningGallons(days.cans.length, mondayOf(firstCan), inputs, s) - waitingHalves * HALF) + halvesFree * HALF;
+  let held = false;
   const due = (flavorId: string, v: PlanVessel) => {
     const w = want.get(flavorId);
     return !!w && w.need > 0 && w.room >= tankOutput(v, s) * 0.5;
@@ -423,14 +451,22 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
     const tank = tanks.get(v.id)!;
     const full = fullBatch(v, s);
     const same = tank.flavorId === flavorId && tank.starter > 0;
-    const fresh = Math.round(Math.min(same ? Math.max(0, full - tank.starter) : full * (1 - s.starterShare), same ? teaOnStarter(tank.starter, s) : Infinity, teaLeft()));
+    const madeBy = (fresh: number) => {
+      const batch = brewBatch({ flavorId, gallons: fresh }, tank, s).batch;
+      return batch - starterToKeep(v, batch, s);
+    };
+    let fresh = Math.round(Math.min(same ? Math.max(0, full - tank.starter) : full * (1 - s.starterShare), same ? teaOnStarter(tank.starter, s) : Infinity, teaLeft()));
+    if (madeBy(fresh) > outLeft) {
+      fresh = Math.max(0, Math.floor(fresh - (madeBy(fresh) - outLeft)));
+      held = true;
+    }
     if (fresh < SMALLEST_BREW) return false;
     const line: PlanLine = { id: newId(), day: days.brew, kind: "brew", vesselId: v.id, toVesselId: null, flavorId, gallons: fresh, cases: null, sixtels: null, halfBarrels: null };
-    const batch = brewBatch(line, tank, s).batch;
-    const made = batch - starterToKeep(v, batch, s);
+    const made = madeBy(fresh);
     const w = want.get(flavorId)!;
     w.need -= made;
     w.room -= made;
+    outLeft -= made;
     tea += fresh;
     used.add(v.id);
     picks.push(line);
@@ -454,7 +490,7 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   };
   // The smallest tank whose batch covers the need, or else the biggest.
   const fit = (v: PlanVessel, need: number) => (tankOutput(v, s) >= need ? tankOutput(v, s) : 1e6 - tankOutput(v, s));
-  while (teaLeft() >= SMALLEST_BREW) {
+  while (teaLeft() >= SMALLEST_BREW && outLeft >= SMALLEST_BREW) {
     const left = free.filter((v) => !used.has(v.id));
     const short = inputs.flavors.map((f) => f.id).filter((id) => want.get(id)!.need > 0).sort((a, b) => want.get(b)!.need - want.get(a)!.need);
     let placed = false;
@@ -480,10 +516,13 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
       notes.push(`${f.name} is due, but the smallest batch, about ${Math.round(smallest)} gal, would take about ${Math.round(smallest / w.weekly)} weeks to sell.`);
     } else if (teaLeft() < SMALLEST_BREW) {
       notes.push(`${f.name} is due, but the brew day's ${s.teaPerBrewDay} gal of tea is used up.`);
+    } else if (outLeft < SMALLEST_BREW) {
+      notes.push(`${f.name} is due, but the canning days and the fridge's half-barrels are full this cycle.`);
     } else {
       notes.push(`${f.name} is due, but no fermenter is free on ${WEEKDAY_NAMES[weekdayOf(brewDay)]}.`);
     }
   }
+  if (held) notes.push(`Brewing is held to what ${s.casesPerCanDay} cases a canning day and the free half-barrels can take.`);
   if (!picks.length && !notes.length) notes.push("Nothing is due this cycle: every flavor keeps its least stock without a batch.");
   return { lines: picks, notes };
 }
@@ -518,6 +557,10 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
   const briteUse = new Map<string, { flavorId: string; gallons: number }>();
   const waiting = plannedHalvesOn(days.drain, inputs, earlier);
   let halvesFree = Math.max(0, s.halfBarrels - total(inputs.fridgeHalfBarrels) - total(waiting));
+  // The brites take what the canning days can can this cycle, after the half-barrels left
+  // waiting from before; the rest goes into half-barrels, so the brites are empty again by
+  // the next drain.
+  let briteBudget = Math.max(0, canningGallons(days.cans.length, mondayOf(firstCan), inputs, s) - total(waiting) * HALF);
   const drains = Array.from(batches.values())
     .map((b) => ({ ...b, out: Math.floor(b.batch - starterToKeep(b.vessel, b.batch, s)) }))
     .sort((a, b) => b.out - a.out);
@@ -526,20 +569,22 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
     // A brite already taking this flavor, then an empty one.
     const order = [...brites.filter((t) => briteUse.get(t.id)?.flavorId === d.flavorId), ...brites.filter((t) => !briteUse.has(t.id))];
     for (const t of order) {
-      if (left <= 0) break;
+      if (left <= 0 || briteBudget < 10) break;
       const used = briteUse.get(t.id)?.gallons ?? 0;
       const room = (t.capacityGal ?? 0) - used;
       if (room < 10) continue;
-      const moved = Math.min(left, Math.floor(room));
+      const moved = Math.min(left, Math.floor(room), Math.floor(briteBudget));
       briteUse.set(t.id, { flavorId: d.flavorId, gallons: used + moved });
       lines.push({ id: newId(), day: days.drain, kind: "drain", vesselId: d.vessel.id, toVesselId: t.id, flavorId: d.flavorId, gallons: moved, cases: null, sixtels: null, halfBarrels: null });
       left -= moved;
+      briteBudget -= moved;
     }
     const halves = fridge ? Math.min(halvesFree, Math.floor(left / HALF)) : 0;
-    if (halves > 0) {
+    if (fridge && halves > 0) {
       halvesFree -= halves;
       waiting.set(d.flavorId, (waiting.get(d.flavorId) ?? 0) + halves);
-      lines.push({ id: newId(), day: days.drain, kind: "keg", vesselId: d.vessel.id, toVesselId: null, flavorId: d.flavorId, gallons: null, cases: null, sixtels: null, halfBarrels: halves });
+      // What the brites can't take is drained into half-barrels in the fridge.
+      lines.push({ id: newId(), day: days.drain, kind: "drain", vesselId: d.vessel.id, toVesselId: fridge.id, flavorId: d.flavorId, gallons: null, cases: null, sixtels: null, halfBarrels: halves });
     }
   }
 
@@ -554,17 +599,19 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
   for (const [briteId, use] of Array.from(briteUse.entries()).sort((a, b) => b[1].gallons - a[1].gallons)) {
     const sixtels = Math.round((use.gallons * kegShareOf(use.flavorId)) / SIXTEL);
     let cases = Math.max(0, Math.floor((use.gallons - sixtels * SIXTEL) / CASE));
-    let first: string | null = null;
-    // A brite one day can't take is split over the next; with no room left anywhere the rest goes on the roomiest day, and the checks say so.
-    while (cases > 0) {
-      const d = roomiest();
-      const n = room(d) > 0 ? Math.min(cases, room(d)) : cases;
+    // A brite one day can't take is split over the next. With no room left anywhere the rest
+    // goes on the roomiest day, and the checks say so. One line a day for each brite.
+    const onDay = new Map<string, number>();
+    const put = (d: string, n: number) => {
       perDay.set(d, perDay.get(d)! + n);
-      lines.push({ id: newId(), day: d, kind: "can", vesselId: briteId, toVesselId: null, flavorId: use.flavorId, gallons: null, cases: n, sixtels: null, halfBarrels: null });
-      first ??= d;
+      onDay.set(d, (onDay.get(d) ?? 0) + n);
       cases -= n;
-    }
-    if (sixtels > 0) lines.push({ id: newId(), day: first ?? roomiest(), kind: "keg", vesselId: briteId, toVesselId: null, flavorId: use.flavorId, gallons: null, cases: null, sixtels, halfBarrels: null });
+    };
+    while (cases > 0 && room(roomiest()) > 0) put(roomiest(), Math.min(cases, room(roomiest())));
+    if (cases > 0) put(roomiest(), cases);
+    const used = days.cans.filter((d) => onDay.get(d));
+    for (const d of used) lines.push({ id: newId(), day: d, kind: "can", vesselId: briteId, toVesselId: null, flavorId: use.flavorId, gallons: null, cases: onDay.get(d)!, sixtels: null, halfBarrels: null });
+    if (sixtels > 0) lines.push({ id: newId(), day: used[0] ?? roomiest(), kind: "keg", vesselId: briteId, toVesselId: null, flavorId: use.flavorId, gallons: null, cases: null, sixtels, halfBarrels: null });
   }
   // The half-barrels the plan filled, oldest cycles' with this one's: sixtels for a flavor sold mostly in kegs,
   // otherwise cans where a canning day has room for whole half-barrels. The rest wait in the fridge.
@@ -666,14 +713,14 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
     const out = b.batch - starterToKeep(tank, b.batch, s);
     const taken = lines
       .filter((l) => l.vesselId === id && (l.kind === "drain" || l.kind === "keg"))
-      .reduce((a, l) => a + (l.kind === "drain" ? l.gallons ?? 0 : lineGallonsOut(l)), 0);
+      .reduce((a, l) => a + (l.kind === "drain" ? l.gallons ?? lineGallonsOut(l) : lineGallonsOut(l)), 0);
     if (taken > b.batch + 1) problems.push(`The drains from ${tank.name} take ${gal(taken)} gal, more than its batch of ${gal(b.batch)}.`);
     else if (out - taken >= HALF) notes.push(`About ${gal(out - taken)} gal of ${flavor.get(b.flavorId) ?? "the batch"} in ${tank.name} has no brite or half-barrel to go to on ${dayName(days.drain)}, so it stays with the starter.`);
   }
 
   // What goes into each brite, against what is canned and kegged out of it.
   const into = new Map<string, number>();
-  for (const l of lines.filter((x) => x.kind === "drain" && x.toVesselId)) into.set(l.toVesselId!, (into.get(l.toVesselId!) ?? 0) + (l.gallons ?? 0));
+  for (const l of lines.filter((x) => x.kind === "drain" && x.toVesselId && v.get(x.toVesselId)?.kind === "brite")) into.set(l.toVesselId!, (into.get(l.toVesselId!) ?? 0) + (l.gallons ?? 0));
   for (const [id, gallons] of Array.from(into.entries())) {
     const brite = v.get(id);
     if (!brite) continue;
@@ -681,10 +728,15 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
     if (packed > gallons + REMAINDER_GALLONS) problems.push(`${brite.name} is canned and kegged for ${gal(packed)} gal, more than the ${gal(gallons)} drained into it.`);
     else if (gallons - packed >= 10) notes.push(`About ${gal(gallons - packed)} gal in ${brite.name} isn't canned or kegged this cycle.`);
   }
+  // Canning or kegging from a brite this cycle drains nothing into: it has to be there already.
+  const unfed = new Set(lines.filter((l) => (l.kind === "can" || l.kind === "keg") && v.get(l.vesselId)?.kind === "brite" && !into.has(l.vesselId)).map((l) => l.vesselId));
+  for (const id of Array.from(unfed)) notes.push(`Nothing is drained into ${v.get(id)!.name} this cycle, so what it cans or kegs has to be in it already.`);
 
   // The fridge on the drain day: the kegs in it now, the plan's half-barrels not yet packaged, and this drain's.
   const before = total(plannedHalvesOn(days.drain, inputs, earlier));
-  const filling = lines.filter((l) => l.kind === "keg" && l.day === days.drain && v.get(l.vesselId)?.kind !== "fridge").reduce((a, l) => a + (l.halfBarrels ?? 0), 0);
+  const filling = lines
+    .filter((l) => l.day === days.drain && ((l.kind === "keg" && v.get(l.vesselId)?.kind !== "fridge") || (l.kind === "drain" && v.get(l.toVesselId ?? "")?.kind === "fridge")))
+    .reduce((a, l) => a + (l.halfBarrels ?? 0), 0);
   const inFridge = total(inputs.fridgeHalfBarrels) + before + filling;
   if (filling > 0 && inFridge > s.halfBarrels) problems.push(`${inFridge} half-barrels in the fridge on ${dayName(days.drain)}, counting the ones there now, more than its ${s.halfBarrels}.`);
   // Half-barrels the plan has filled that are still in the fridge after this cycle.
@@ -708,7 +760,9 @@ function cycleProblems(brewDay: string, lines: PlanLine[], inputs: PlanInputs, s
     if (l.kind === "brew" && from?.kind !== "fermenter") out.push(`A brew into ${name(l.vesselId)}, which isn't a fermenter.`);
     if (l.kind === "drain") {
       const to = l.toVesselId ? v.get(l.toVesselId) : null;
-      if (!to || to.kind !== "brite") out.push(`The drain from ${name(l.vesselId)} has no brite to go to.`);
+      if (to?.kind === "fridge") {
+        if (!((l.halfBarrels ?? 0) > 0 || (l.sixtels ?? 0) > 0)) out.push(`The drain from ${name(l.vesselId)} into the fridge has no kegs counted.`);
+      } else if (!to || to.kind !== "brite") out.push(`The drain from ${name(l.vesselId)} has no brite to go to.`);
       else {
         const u = intoBrite.get(to.id) ?? { gallons: 0, flavors: new Set<string>() };
         u.gallons += l.gallons ?? 0;
@@ -745,17 +799,8 @@ export function cycleCapacity(inputs: PlanInputs, s: PlanSettings) {
   const fermenters = inputs.vessels.filter((v) => v.kind === "fermenter").reduce((a, v) => a + tankOutput(v, s), 0);
   const brites = inputs.vessels.filter((v) => v.kind === "brite").reduce((a, v) => a + (v.capacityGal ?? 0), 0) + s.halfBarrels * HALF;
   // Kegs go alongside the cans, at the share of the forecast that is sixtels.
-  const week = mondayOf(inputs.today);
-  const all = inputs.flavors.reduce(
-    (a, f) => {
-      const d = weekDemand(f.id, week, inputs, s);
-      return { cases: a.cases + d.cases, sixtels: a.sixtels + d.sixtels };
-    },
-    { cases: 0, sixtels: 0 },
-  );
-  const kegShare = demandGallons(all) > 0 ? (all.sixtels * SIXTEL) / demandGallons(all) : 0;
   const canDays = cycleDays(upcomingBrewDays(inputs.today, s, 1)[0], s).cans.length;
-  const canning = (s.casesPerCanDay * canDays * CASE) / (1 - Math.min(0.9, kegShare));
+  const canning = canningGallons(canDays, mondayOf(inputs.today), inputs, s);
   const limits: CapacityLimit[] = [
     { by: "fermenters", gallons: fermenters },
     { by: "tea", gallons: s.teaPerBrewDay },

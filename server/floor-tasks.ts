@@ -49,6 +49,7 @@ import {
   type FloorTasksData,
   type RecipeTitles,
   type TaskArea,
+  type TaskFields,
   type TaskKind,
   type TaskResult,
 } from "@shared/floor-tasks";
@@ -190,6 +191,25 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
       const toId = body.toVesselId ?? task.toVesselId;
       if (!toId) throw new HttpError(400, "Pick the brite it went to.");
       const [dest] = await tx.select().from(vessels).where(eq(vessels.id, toId));
+      if (!dest || !dest.isActive) throw new HttpError(400, "That tank isn't on the map.");
+      if (dest.kind === "fridge") {
+        // Into kegs in the fridge, straight from the fermenter, to chill and carbonate there
+        // (owner, 2026-12-04: "We should have the option to drain to kegs in the fridge").
+        // The same as kegging from a fermenter: every keg goes to the fridge, nothing to stock.
+        const halves = body.halfBarrels ?? task.halfBarrels ?? 0;
+        const sixths = body.sixtels ?? task.sixtels ?? 0;
+        if (!(halves > 0 || sixths > 0)) throw new HttpError(400, "How many kegs were filled?");
+        const have = num(batch.volumeGal) ?? 0;
+        const out = halves * KEG_GALLONS.half + sixths * KEG_GALLONS.sixth;
+        if (out > have + REMAINDER_GALLONS) throw new HttpError(400, `${vessel.name} only has ${fmtGal(have)} gal in it; those kegs take ${fmtGal(round1(out))}.`);
+        await moveFill(tx, batch.id, { toVesselId: dest.id, movedAt: at, kegs: halves, sixtels: sixths, leaves: body.leaves, notes }, by);
+        return {
+          result: { halfBarrels: halves, sixtels: sixths, gallonsOut: round1(out), kegsTo: "fridge", toVesselName: dest.name, flavorName: await flavorNameOf(batch.flavorId), leaves: body.leaves },
+          fillId: batch.id,
+          productionId: null,
+        };
+      }
+      if (dest.kind !== "brite") throw new HttpError(400, "Drain into a brite, or into kegs in the fridge.");
       const have = num(batch.volumeGal) ?? 0;
       const destCap = dest ? num(dest.capacityGal) : null;
       // Nothing said: all of it, or as much as the brite takes.
@@ -336,6 +356,7 @@ export function registerFloorTaskRoutes(
       vesselKind: r.vesselId ? (vessel.get(r.vesselId)?.kind as VesselKind | undefined) ?? null : null,
       toVesselId: r.toVesselId,
       toVesselName: r.toVesselId ? vessel.get(r.toVesselId)?.name ?? null : null,
+      toVesselKind: r.toVesselId ? (vessel.get(r.toVesselId)?.kind as VesselKind | undefined) ?? null : null,
       flavorId: r.flavorId,
       flavorName: r.flavorId ? flavor.get(r.flavorId) ?? null : null,
       gallons: num(r.gallons),
@@ -353,14 +374,19 @@ export function registerFloorTaskRoutes(
     }));
   }
 
-  /** The tanks and the flavor a task names have to exist. */
-  async function checkReferences(t: { kind: string; vesselId: string | null; toVesselId: string | null; flavorId: string | null }) {
+  /** The tanks and the flavor a task names have to exist, and a drain goes to a brite or into kegs in the fridge. */
+  async function checkReferences(t: TaskFields) {
     for (const id of [t.vesselId, t.toVesselId]) {
       if (!id) continue;
       const [v] = await db.select({ id: vessels.id, kind: vessels.kind }).from(vessels).where(and(eq(vessels.id, id), eq(vessels.isActive, true)));
       if (!v) throw new HttpError(400, "That tank isn't on the map.");
       // Out of the fridge, the flavor is what says which kegs.
       if (id === t.vesselId && v.kind === "fridge" && (t.kind === "can" || t.kind === "keg") && !t.flavorId) throw new HttpError(400, "Pick the flavor of the kegs");
+      if (id === t.toVesselId && t.kind === "drain") {
+        if (v.kind !== "brite" && v.kind !== "fridge") throw new HttpError(400, "Drain into a brite, or into kegs in the fridge.");
+        const problem = taskProblem(t, v.kind as VesselKind);
+        if (problem) throw new HttpError(400, problem);
+      }
     }
     if (t.flavorId) {
       const [f] = await db.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, t.flavorId));
