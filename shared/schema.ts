@@ -1500,5 +1500,28 @@ export const floorTasks = pgTable("floor_tasks", {
   productionId: varchar("production_id").references(() => productions.id, { onDelete: "set null" }),
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  // The production plan's cycle that put it on the checklist, by that cycle's brew day.
+  // Deploying the cycle again replaces its tasks that aren't done; null for tasks added by hand.
+  planBrewDate: date("plan_brew_date"),
 });
 export type FloorTaskRow = typeof floorTasks.$inferSelect;
+
+// The production plan (owner, 2026-12-03: "I want the planning page to be a separate admin
+// only page with the option to tweak it and deploy to the tank map"). The settings are one
+// row; each weekly cycle keeps its lines as last saved, and deploying a cycle turns them into
+// floor tasks that carry its brew day. The planning itself is shared/production-plan.ts, the
+// routes server/production-plan.ts; tables from scripts/migrate-production-plan.sql.
+export const productionPlanSettings = pgTable("production_plan_settings", {
+  id: text("id").primaryKey(), // 'default'
+  settings: jsonb("settings").notNull(), // PlanSettings
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedByUserId: varchar("updated_by_user_id").references(() => users.id),
+});
+export const productionPlanCycles = pgTable("production_plan_cycles", {
+  brewDate: date("brew_date").primaryKey(),
+  lines: jsonb("lines").notNull(), // PlanLine[]
+  deployedAt: timestamp("deployed_at", { withTimezone: true }),
+  deployedByUserId: varchar("deployed_by_user_id").references(() => users.id),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedByUserId: varchar("updated_by_user_id").references(() => users.id),
+});

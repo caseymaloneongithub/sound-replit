@@ -126,6 +126,7 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
       title: "Brewing & Inventory",
       items: [
         { title: "Tank Map", href: "/staff-portal/tanks", icon: Cylinder },
+        { title: "Production Plan", href: "/admin/production-plan", icon: CalendarDays, adminOnly: true },
         { title: "Dashboard", href: "/inventory/dashboard", icon: LayoutDashboard },
         { title: "Productions", href: "/inventory/productions", icon: Factory },
         { title: "Recipes", href: "/inventory/recipes", icon: FlaskConical },

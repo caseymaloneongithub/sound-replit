@@ -31,6 +31,7 @@ import { registerClaimRoutes, getPendingClaim, holdPendingOrder, createLinkReque
 import { registerProfitabilityRoutes } from "./profitability";
 import { registerTankMapRoutes } from "./tank-map";
 import { registerFloorTaskRoutes } from "./floor-tasks";
+import { registerProductionPlanRoutes } from "./production-plan";
 import { registerDriveExportRoutes } from "./drive-export";
 import {
   frequencyToDays,
@@ -14024,6 +14025,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerProfitabilityRoutes(app, { isAuthenticated, isAdmin });
   registerTankMapRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerFloorTaskRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
+  registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);
