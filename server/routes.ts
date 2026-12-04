@@ -47,7 +47,7 @@ import { geocodeAddress, optimizeDeliveryRoute, getFacilityLocation, getRouteDir
 import { geocodeForEdit, geocodeLeadForEdit, refreshLeadPin, refreshLocationPin } from "./location-geocode";
 import { checkMaterialStockAlerts } from "./material-alerts";
 import { COUNT_CLOCK_SLACK_MS, COUNT_MAX_AGE_DAYS, breweryWhen } from "@shared/material-count";
-import { cardsOnFile, chargeStaffOrder, staffChargesReady } from "./staff-order-charge";
+import { cardsOnFile, chargeStaffOrder, checkStaffCharge, staffChargesReady, unsettledChargeFor } from "./staff-order-charge";
 import { LEAD_TYPES, LEAD_ZIP_RE, leadZipFrom, type LeadType } from "@shared/schema";
 import { weekMondayOf, DROP_IN_TOUCH_POINT_SUBJECT } from "@shared/lead-visits";
 import { getBaseUrl } from "./app-url";
@@ -8573,14 +8573,21 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // A staff-placed order charged to the customer's card on file (owner, 2026-12-03:
   // "We want to be able to place it on their behalf and have it charge"). The first
-  // route says which cards there are; the second places the order and charges one.
-  // How a charge is kept from happening twice, and an order from existing unpaid, is
-  // in server/staff-order-charge.ts. Open to whoever can place a staff order.
+  // route says which cards there are, and whether a charge for this customer is still
+  // unconfirmed; the second places the order and charges a card; the third checks an
+  // unconfirmed charge, which only reads what Stripe has. How a charge is kept from
+  // happening twice, and an order from existing unpaid, is in
+  // server/staff-order-charge.ts. Open to whoever can place a staff order.
   app.get("/api/retail/customers/:id/cards", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const user = await storage.getUser(req.params.id);
       if (!user) return res.status(404).json({ message: "Customer not found" });
-      res.json({ ready: staffChargesReady(), cards: await cardsOnFile(user.stripeCustomerId) });
+      res.json({
+        ready: staffChargesReady(),
+        cards: await cardsOnFile(user.stripeCustomerId),
+        // Kept on the server, so a reload or another device still sees it.
+        unsettled: await unsettledChargeFor(user.id),
+      });
     } catch (e: any) {
       res.status(502).json({ message: "Stripe couldn't be reached to look up the card on file: " + e.message });
     }
@@ -8612,7 +8619,7 @@ If you have any questions, please don't hesitate to reach out!`,
         staff: req.user?.id ? { id: req.user.id, name: staffName ?? "staff" } : null,
       });
       if (result.ok) return res.status(201).json({ order: result.order, charged: result.charged });
-      res.status(result.status).json({ message: result.message, problem: result.problem, totals: result.totals });
+      res.status(result.status).json({ message: result.message, problem: result.problem, totals: result.totals, earlier: result.earlier });
     } catch (e: any) {
       // Not an answer from Stripe: the database, most likely, and possibly after
       // Stripe was asked. So this is never reported as "nothing was charged".
@@ -8621,6 +8628,18 @@ If you have any questions, please don't hesitate to reach out!`,
         message: "Something went wrong while placing this order, and it isn't known whether the card was charged. Don't start a new charge. Press Check again.",
         problem: "uncertain",
       });
+    }
+  });
+
+  app.post("/api/retail/orders/charge-card/:attemptId/check", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      if (!/^[A-Za-z0-9-]{16,64}$/.test(req.params.attemptId)) return res.status(400).json({ message: "That charge isn't on record.", problem: "invalid" });
+      const result = await checkStaffCharge(req.params.attemptId);
+      if (result.ok) return res.status(201).json({ order: result.order, charged: result.charged });
+      res.status(result.status).json({ message: result.message, problem: result.problem });
+    } catch (e: any) {
+      console.error("[RETAIL] Checking a staff card charge failed unexpectedly:", e);
+      res.status(500).json({ message: "The check itself failed, so nothing has changed and it still isn't known whether the card was charged. Check again in a moment.", problem: "uncertain" });
     }
   });
 

@@ -5,32 +5,49 @@
  * The order of events is the whole point, because a card is being charged:
  *
  *   1. Everything is checked and priced before anything is written: the customer, the
- *      products, the total the staff page showed (it must match the catalogue's), and
- *      that the card belongs to the customer.
+ *      products and flavors, the total the staff page showed (it must match the
+ *      catalogue's), and that the card belongs to the customer.
  *   2. The attempt is written to retail_staff_charges, with the order exactly as it
- *      will be created, BEFORE Stripe is asked. Its id comes from the staff page and
- *      is the stem of the Stripe idempotency key.
- *   3. Stripe is asked once. A decline is certain (nothing was charged) and the
- *      attempt is closed as failed, with no order. No answer at all (a dropped
- *      connection, a Stripe 5xx) is NOT a decline: the attempt is left uncertain and
- *      the same attempt is asked about again, which Stripe answers from its record of
- *      the first request rather than charging a second time.
- *   4. Only a succeeded charge makes an order (finalizeStaffOrderCharge), in one
+ *      will be created, BEFORE Stripe is asked. A customer can have only one attempt
+ *      open (asked, outcome not known) at a time; the database enforces it.
+ *   3. Stripe is asked ONCE: one request, no automatic retries, never sent again.
+ *      Its answer settles the attempt when it is an answer: the payment, a decline, or
+ *      a refusal of that one request. No answer (a dropped connection, a timeout, a
+ *      Stripe 5xx) settles nothing, and the attempt stays open.
+ *   4. An open attempt is settled only by READING what Stripe has (checkStaffCharge):
+ *      the payment carrying this attempt's id, if there is one. A failure to read
+ *      changes nothing. Earlier this asked the same question again with the same
+ *      idempotency key, and took a rate-limit or bad-key rejection of that second
+ *      request for "nothing was charged" when the first had gone through (review,
+ *      2026-12-03: a second charge followed). A rejected retry says nothing about the
+ *      original, so there are no retries: Stripe's own guidance for an outcome that
+ *      isn't known is to retrieve the object and reconcile, with a local id in its
+ *      metadata to match it by.
+ *   5. Only a succeeded payment makes an order (finalizeStaffOrderCharge), in one
  *      transaction with the attempt row locked. The Stripe webhook calls the same
- *      function, so a charge that succeeded while this process was down, or whose
- *      answer was lost, still gets its order. Whoever gets there second finds the
- *      order already made.
+ *      function, so a charge whose answer was lost still gets its order. Whoever gets
+ *      there second finds the order already made.
  *
  * The order is a paid pickup order like one from the website: sales tax on the
  * prices, keg deposits untaxed, the payment's id on the order (which is what refunds
  * and cancel-with-refund work from), and the usual receipt to the customer.
  */
 import Stripe from "stripe";
-import { eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { formatInTimeZone } from "date-fns-tz";
 import { db } from "./db";
 import { pool, storage } from "./storage";
 import { retailStaffCharges, type RetailStaffCharge } from "@shared/schema";
-import { dollars, staffOrderTotals, type CardOnFile, type StaffChargeProblem, type StaffOrderTotals } from "@shared/staff-order";
+import { PICKUP_POLICY } from "@shared/pickup-policy";
+import {
+  dollars,
+  staffOrderTotals,
+  type CardOnFile,
+  type StaffChargeProblem,
+  type StaffOrderTotals,
+  type UnsettledCharge,
+  unsettledMessage,
+} from "@shared/staff-order";
 import { recordEvent } from "./ops-events";
 
 const stripe = process.env.STRIPE_SECRET_KEY
@@ -52,7 +69,7 @@ export type StaffOrderSnapshot = {
 type PlacedOrder = { id: string; orderNumber: string; totalAmount: string };
 export type StaffChargeResult =
   | { ok: true; order: PlacedOrder; charged: { cents: number; card: string } }
-  | { ok: false; status: number; problem: StaffChargeProblem; message: string; totals?: StaffOrderTotals };
+  | { ok: false; status: number; problem: StaffChargeProblem; message: string; totals?: StaffOrderTotals; earlier?: UnsettledCharge };
 
 export type StaffChargeInput = {
   attemptId: string;
@@ -65,13 +82,21 @@ export type StaffChargeInput = {
   expectedTotalCents: number;
 };
 
-const refuse = (status: number, problem: StaffChargeProblem, message: string, totals?: StaffOrderTotals): StaffChargeResult =>
-  ({ ok: false, status, problem, message, ...(totals ? { totals } : {}) });
+const refuse = (status: number, problem: StaffChargeProblem, message: string, extra: { totals?: StaffOrderTotals; earlier?: UnsettledCharge } = {}): StaffChargeResult =>
+  ({ ok: false, status, problem, message, ...extra });
 
-/** An attempt that hasn't been touched for this long isn't being worked on by anyone. */
-const IN_PROGRESS_MS = 20_000;
-/** Stripe keeps an idempotency key for 24 hours; past that, asking again would be a new charge. */
-const REPLAY_LIMIT_MS = 23 * 60 * 60 * 1000;
+/** How long the one request to Stripe may take. Past this it is given up on, and the attempt is left open. */
+const ASK_TIMEOUT_MS = 25_000;
+/** An attempt asked less than this long ago may still have its request in the air. Longer than the timeout above. */
+const IN_PROGRESS_MS = 35_000;
+/**
+ * How long after an attempt was last touched Stripe is given to show a payment for it.
+ * The attempt is touched just before its request goes and when that request is given
+ * up on, so by this time the request has either been carried out, and the payment can
+ * be read, or it never will be.
+ */
+const SETTLE_AFTER_MS = 2 * 60 * 1000;
+const OPEN: RetailStaffCharge["status"][] = ["pending", "uncertain"];
 
 const cardLabel = (pm: Stripe.PaymentMethod) =>
   pm.card
@@ -110,12 +135,46 @@ export async function cardsOnFile(stripeCustomerId: string | null | undefined): 
 
 export const staffChargesReady = () => !!stripe;
 
+const asUnsettled = (attempt: RetailStaffCharge): UnsettledCharge => {
+  const snapshot = attempt.snapshot as StaffOrderSnapshot;
+  return {
+    attemptId: attempt.id,
+    cents: attempt.amountCents,
+    card: attempt.cardLabel,
+    startedAt: attempt.createdAt.toISOString(),
+    staffName: snapshot.staffName,
+    summary: snapshot.lines.map((l) => `${l.quantity} × ${l.name}`).join(", "),
+  };
+};
+const clock = (at: Date) => formatInTimeZone(at, PICKUP_POLICY.timezone, "h:mm a");
+const earlierMessage = (u: UnsettledCharge) => `${unsettledMessage(u)} Nothing new was charged.`;
+
+/**
+ * The customer's charge whose outcome isn't known, if there is one. The staff page
+ * asks for it whenever the dialog opens, so it survives a reload, a closed tab and a
+ * change of device, and nobody places the same order again on top of it (review,
+ * 2026-12-03: the attempt's id lived only in the page).
+ */
+export async function unsettledChargeFor(userId: string): Promise<UnsettledCharge | null> {
+  const [open] = await db
+    .select()
+    .from(retailStaffCharges)
+    .where(and(eq(retailStaffCharges.userId, userId), inArray(retailStaffCharges.status, OPEN)))
+    .orderBy(asc(retailStaffCharges.createdAt))
+    .limit(1);
+  return open ? asUnsettled(open) : null;
+}
+
 /** Place the order and charge the card, or say exactly why not. Never throws for a Stripe answer. */
 export async function chargeStaffOrder(input: StaffChargeInput): Promise<StaffChargeResult> {
   if (!stripe) return refuse(503, "invalid", "Card payments aren't set up on this server. Nothing was charged.");
 
-  const [existing] = await db.select().from(retailStaffCharges).where(eq(retailStaffCharges.id, input.attemptId));
-  if (existing) return resumeAttempt(existing, input.userId);
+  // The same attempt arriving again is a question about it, never a second go at it.
+  const [existing] = await db.select({ id: retailStaffCharges.id }).from(retailStaffCharges).where(eq(retailStaffCharges.id, input.attemptId));
+  if (existing) return checkStaffCharge(input.attemptId, input.userId);
+  // An earlier charge still open for this customer has to be settled first.
+  const earlier = await unsettledChargeFor(input.userId);
+  if (earlier) return refuse(409, "unsettled-earlier", earlierMessage(earlier), { earlier });
 
   // 1. Check and price. Nothing is written until all of this holds.
   const user = await storage.getUser(input.userId);
@@ -127,10 +186,19 @@ export async function chargeStaffOrder(input: StaffChargeInput): Promise<StaffCh
   for (const item of input.items) {
     const product = await storage.getRetailProduct(item.retailProductId);
     if (!product || !product.isActive) return refuse(400, "invalid", "One of those products isn't for sale any more. Nothing was charged.");
-    const flavors = product.flavors ?? [];
-    const chosen = item.selectedFlavorId ? flavors.find((f) => f.id === item.selectedFlavorId) : undefined;
+    // A flavor switched off on the Flavors page is off sale everywhere (owner,
+    // 2026-09-23). The shop's list drops it; this goes by ids from a dialog that may
+    // have been opened before it was switched off, and storage hands back a product's
+    // flavors whether they are on or off (review, 2026-12-03). So: not a product that
+    // IS a retired flavor, and not a retired flavor picked for one.
+    if (product.flavor && product.flavor.isActive === false) {
+      return refuse(400, "invalid", `${product.flavor.name} isn't being sold at the moment. Nothing was charged.`);
+    }
+    const offered = product.flavors ?? [];
+    const chosen = item.selectedFlavorId ? offered.find((f) => f.id === item.selectedFlavorId) : undefined;
     if (item.selectedFlavorId && !chosen) return refuse(400, "invalid", `That flavor isn't offered for ${product.productName ?? product.unitDescription}. Nothing was charged.`);
-    if (product.productType === "multi-flavor" && flavors.length > 0 && !chosen) {
+    if (chosen && chosen.isActive === false) return refuse(400, "invalid", `${chosen.name} isn't being sold at the moment. Nothing was charged.`);
+    if (product.productType === "multi-flavor" && offered.some((f) => f.isActive !== false) && !chosen) {
       return refuse(400, "invalid", `Choose a flavor for ${product.productName ?? product.unitDescription}. Nothing was charged.`);
     }
     // Named the way the website's receipt names a line.
@@ -147,7 +215,7 @@ export async function chargeStaffOrder(input: StaffChargeInput): Promise<StaffCh
   }
   const totals = staffOrderTotals(priced);
   if (totals.totalCents !== input.expectedTotalCents) {
-    return refuse(409, "total-changed", `The total is ${dollars(totals.totalCents)} now, not ${dollars(input.expectedTotalCents)}: a price changed. Nothing was charged. Check it and charge again.`, totals);
+    return refuse(409, "total-changed", `The total is ${dollars(totals.totalCents)} now, not ${dollars(input.expectedTotalCents)}: a price changed. Nothing was charged. Check it and charge again.`, { totals });
   }
   if (totals.totalCents < 50) return refuse(400, "invalid", "A card can't be charged less than $0.50. Nothing was charged.");
 
@@ -186,45 +254,29 @@ export async function chargeStaffOrder(input: StaffChargeInput): Promise<StaffCh
       amountCents: totals.totalCents,
       snapshot,
     })
+    // Two rules can turn this away, and neither is an error: the same attempt written
+    // a moment ago by a twin of this request, or another attempt open for this
+    // customer (the one-open-per-customer index), started while this one was being
+    // checked.
     .onConflictDoNothing()
     .returning();
   if (written.length === 0) {
-    // The same attempt arrived twice at once, and the other one wrote it first.
-    const [theirs] = await db.select().from(retailStaffCharges).where(eq(retailStaffCharges.id, input.attemptId));
-    return resumeAttempt(theirs, input.userId);
+    const [twin] = await db.select({ id: retailStaffCharges.id }).from(retailStaffCharges).where(eq(retailStaffCharges.id, input.attemptId));
+    if (twin) return checkStaffCharge(input.attemptId, input.userId);
+    const other = await unsettledChargeFor(user.id);
+    if (other) return refuse(409, "unsettled-earlier", earlierMessage(other), { earlier: other });
+    return refuse(409, "in-progress", "Another charge for this customer was being made at the same moment. Nothing was charged by this one. Close this and open it again.");
   }
 
   // 3. Ask Stripe, once.
   return askStripe(written[0]);
 }
 
-/** The same attempt, asked about again: answer from what is known, or ask Stripe the same question. */
-async function resumeAttempt(attempt: RetailStaffCharge, userId: string): Promise<StaffChargeResult> {
-  if (attempt.userId !== userId) return refuse(409, "invalid", "That attempt belongs to another order. Nothing was charged. Close this and start again.");
-  if (attempt.status === "succeeded" && attempt.orderId) {
-    const order = await finalizeStaffOrderCharge(attempt.id, attempt.stripePaymentIntentId!);
-    if (order) return { ok: true, order, charged: { cents: attempt.amountCents, card: attempt.cardLabel } };
-  }
-  if (attempt.status === "failed") return refuse(409, "declined", attempt.failure ?? "That charge didn't go through. Nothing was charged.");
-  if (attempt.status === "pending" && Date.now() - attempt.updatedAt.getTime() < IN_PROGRESS_MS) {
-    return refuse(409, "in-progress", "This charge is still being worked on. Give it a few seconds, then check again.");
-  }
-  if (Date.now() - attempt.createdAt.getTime() > REPLAY_LIMIT_MS) {
-    return refuse(409, "uncertain", `This attempt is too old to ask about again safely. Look for a ${dollars(attempt.amountCents)} payment on the customer in Stripe before doing anything else.`);
-  }
-  await db.update(retailStaffCharges).set({ status: "pending", updatedAt: new Date() }).where(eq(retailStaffCharges.id, attempt.id));
-  if (attempt.stripePaymentIntentId) {
-    // The payment is known: read how it stands now. (Asking the first question again
-    // would only return the first answer.)
-    try {
-      return await settle(attempt, await stripe!.paymentIntents.retrieve(attempt.stripePaymentIntentId));
-    } catch (e: any) {
-      return markUncertain(attempt, e);
-    }
-  }
-  return askStripe(attempt);
-}
-
+/**
+ * The one request. No automatic retries: left at its default the library sends a
+ * request up to three times, and the error it finally throws is the last try's, which
+ * says nothing about whether an earlier try went through.
+ */
 async function askStripe(attempt: RetailStaffCharge): Promise<StaffChargeResult> {
   const snapshot = attempt.snapshot as StaffOrderSnapshot;
   let intent: Stripe.PaymentIntent;
@@ -238,6 +290,8 @@ async function askStripe(attempt: RetailStaffCharge): Promise<StaffChargeResult>
         off_session: true,
         confirm: true,
         description: `Order placed by staff for ${snapshot.customerName}`,
+        // The attempt's id travels with the payment: it is how an open attempt finds
+        // its payment again, and how the webhook finds the attempt.
         metadata: {
           type: "staff_retail_order",
           attemptId: attempt.id,
@@ -249,15 +303,16 @@ async function askStripe(attempt: RetailStaffCharge): Promise<StaffChargeResult>
           totalAmount: (snapshot.totals.totalCents / 100).toFixed(2),
         },
       },
-      { idempotencyKey: `staff-order-${attempt.id}` },
+      // The key is a second guard: should this ever be sent twice, Stripe carries it out once.
+      { idempotencyKey: `staff-order-${attempt.id}`, maxNetworkRetries: 0, timeout: ASK_TIMEOUT_MS },
     );
   } catch (e: any) {
-    return settleError(attempt, e);
+    return settleRefusal(attempt, e);
   }
   return settle(attempt, intent);
 }
 
-/** Act on a payment's state. */
+/** Act on a payment's state, however it was learned: the answer to the request, or a later look. */
 async function settle(attempt: RetailStaffCharge, intent: Stripe.PaymentIntent): Promise<StaffChargeResult> {
   if (intent.status === "succeeded") {
     try {
@@ -300,14 +355,28 @@ async function settle(attempt: RetailStaffCharge, intent: Stripe.PaymentIntent):
 }
 
 /**
- * Stripe threw. A request Stripe refused charged nothing, and that is certain: a
- * declined card, a card that has gone, a bad request. Anything else (no connection, a
- * 5xx, the key still in use) says nothing about whether the card was charged.
+ * The one request threw. Because it is the only request ever sent for this attempt,
+ * an error Stripe ANSWERED with settles it: a declined card, or a request refused
+ * before anything was carried out (a bad parameter, a bad key, a rate limit). Nothing
+ * was charged. Anything else is no answer (no connection, a timeout, a 5xx, a clash
+ * of keys), says nothing about whether the card was charged, and leaves the attempt
+ * open to be checked.
  */
-async function settleError(attempt: RetailStaffCharge, error: any): Promise<StaffChargeResult> {
+async function settleRefusal(attempt: RetailStaffCharge, error: any): Promise<StaffChargeResult> {
   const intentId: string | null = error?.payment_intent?.id ?? error?.raw?.payment_intent?.id ?? null;
-  const certain = ["StripeCardError", "StripeInvalidRequestError", "StripeAuthenticationError", "StripePermissionError", "StripeRateLimitError"].includes(error?.type);
-  if (!certain) return markUncertain(attempt, error);
+  const answered = ["StripeCardError", "StripeInvalidRequestError", "StripeAuthenticationError", "StripePermissionError", "StripeRateLimitError"].includes(error?.type);
+  if (!answered) {
+    await db.update(retailStaffCharges)
+      .set({ status: "uncertain", failure: `No answer from Stripe: ${error?.message ?? error}`, updatedAt: new Date() })
+      .where(eq(retailStaffCharges.id, attempt.id));
+    await recordEvent({
+      severity: "warn",
+      kind: "staff-order.charge-uncertain",
+      message: `Stripe gave no answer when ${attempt.cardLabel} was charged ${dollars(attempt.amountCents)} for an order placed by staff. It is settled by checking what Stripe has; if it went through, the order is also created when Stripe's notice arrives.`,
+      detail: { attemptId: attempt.id, userId: attempt.userId, error: String(error?.message ?? error) },
+    });
+    return refuse(502, "uncertain", `Stripe didn't answer, so it isn't known whether the card was charged ${dollars(attempt.amountCents)}. Don't start a new charge. Press Check again.`);
+  }
 
   // A declined off-session payment is left open by Stripe; closing it means it can
   // never be completed later by accident.
@@ -329,17 +398,63 @@ async function settleError(attempt: RetailStaffCharge, error: any): Promise<Staf
   return refuse(needsCustomer || error?.type === "StripeCardError" ? 402 : 409, needsCustomer ? "needs-customer" : cardGone ? "no-card" : "declined", message);
 }
 
-async function markUncertain(attempt: RetailStaffCharge, error: any): Promise<StaffChargeResult> {
-  await db.update(retailStaffCharges)
-    .set({ status: "uncertain", failure: `No answer from Stripe: ${error?.message ?? error}`, updatedAt: new Date() })
-    .where(eq(retailStaffCharges.id, attempt.id));
-  await recordEvent({
-    severity: "warn",
-    kind: "staff-order.charge-uncertain",
-    message: `Stripe gave no answer when ${attempt.cardLabel} was charged ${dollars(attempt.amountCents)} for an order placed by staff. If it went through, the order is created when Stripe's notice arrives.`,
-    detail: { attemptId: attempt.id, userId: attempt.userId, error: String(error?.message ?? error) },
-  });
-  return refuse(502, "uncertain", `Stripe didn't answer, so it isn't known whether the card was charged ${dollars(attempt.amountCents)}. Don't start a new charge. Press Check again.`);
+/** The payment Stripe holds for an attempt, found by the attempt's id in its metadata; null when there is none. */
+async function findPayment(attempt: RetailStaffCharge): Promise<Stripe.PaymentIntent | null> {
+  if (attempt.stripePaymentIntentId) return stripe!.paymentIntents.retrieve(attempt.stripePaymentIntentId);
+  const since = Math.floor(attempt.createdAt.getTime() / 1000) - 600;
+  let seen = 0;
+  for await (const intent of stripe!.paymentIntents.list({ customer: attempt.stripeCustomerId, created: { gte: since }, limit: 100 })) {
+    if (intent.metadata?.attemptId === attempt.id) return intent;
+    if (++seen >= 1000) break;
+  }
+  return null;
+}
+
+/**
+ * Settle an attempt by looking, never by asking again. It reads the payment Stripe
+ * has for the attempt and acts on that: an order for a payment that succeeded, a
+ * closed attempt for one that didn't. When the look itself fails, nothing is learned
+ * and nothing changes. When Stripe has no payment for it, the attempt stays open
+ * until its request can no longer be in the air, and is then closed as never having
+ * reached Stripe.
+ */
+export async function checkStaffCharge(attemptId: string, userId?: string): Promise<StaffChargeResult> {
+  if (!stripe) return refuse(503, "invalid", "Card payments aren't set up on this server.");
+  const [attempt] = await db.select().from(retailStaffCharges).where(eq(retailStaffCharges.id, attemptId));
+  if (!attempt) return refuse(404, "invalid", "That charge isn't on record. Nothing was charged by it.");
+  if (userId && attempt.userId !== userId) return refuse(409, "invalid", "That attempt belongs to another order. Nothing was charged. Close this and start again.");
+
+  if (attempt.status === "succeeded" && attempt.stripePaymentIntentId) {
+    const order = await finalizeStaffOrderCharge(attempt.id, attempt.stripePaymentIntentId);
+    if (order) return { ok: true, order, charged: { cents: attempt.amountCents, card: attempt.cardLabel } };
+  }
+  if (attempt.status === "failed") return refuse(409, "declined", attempt.failure ?? "That charge didn't go through. Nothing was charged.");
+  if (attempt.status === "pending" && Date.now() - attempt.updatedAt.getTime() < IN_PROGRESS_MS) {
+    return refuse(409, "in-progress", "This charge is still being worked on. Give it a few seconds, then check again.");
+  }
+
+  let intent: Stripe.PaymentIntent | null;
+  try {
+    intent = await findPayment(attempt);
+  } catch (e: any) {
+    // Couldn't look. That is not an answer about the charge, whatever the reason
+    // (a rate limit and a bad key included), so the attempt is left exactly as it is.
+    return refuse(502, "uncertain", `Stripe couldn't be reached to check this charge, so it still isn't known whether the card was charged ${dollars(attempt.amountCents)}. Nothing has changed. Check again in a moment.`);
+  }
+  if (intent) return settle(attempt, intent);
+
+  const settleAt = attempt.updatedAt.getTime() + SETTLE_AFTER_MS;
+  if (Date.now() < settleAt) {
+    return refuse(409, "uncertain", `Stripe has no payment for this charge so far. If there is still none after ${clock(new Date(settleAt))}, it never got there and nothing was charged. Check again then.`);
+  }
+  const message = "This charge never reached Stripe. Nothing was charged.";
+  const closed = await db.update(retailStaffCharges)
+    .set({ status: "failed", failure: message, updatedAt: new Date() })
+    .where(and(eq(retailStaffCharges.id, attempt.id), inArray(retailStaffCharges.status, OPEN)))
+    .returning({ id: retailStaffCharges.id });
+  // Settled by something else in the meantime (the webhook): report how it stands now.
+  if (closed.length === 0) return checkStaffCharge(attemptId, userId);
+  return refuse(409, "not-charged", message);
 }
 
 /**

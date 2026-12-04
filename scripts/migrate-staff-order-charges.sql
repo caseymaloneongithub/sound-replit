@@ -22,3 +22,10 @@ CREATE TABLE IF NOT EXISTS retail_staff_charges (
   CONSTRAINT retail_staff_charges_status CHECK (status IN ('pending', 'succeeded', 'failed', 'uncertain'))
 );
 CREATE INDEX IF NOT EXISTS retail_staff_charges_user_idx ON retail_staff_charges (user_id, created_at DESC);
+
+-- One charge open per customer (review, 2026-12-03). While a charge's outcome isn't
+-- known, a second one for the same customer could charge the card twice for one order,
+-- so the database refuses to hold two: asked-and-waiting ('pending') or no answer
+-- ('uncertain'). A charge that succeeded or failed doesn't count.
+CREATE UNIQUE INDEX IF NOT EXISTS retail_staff_charges_one_open_per_user
+  ON retail_staff_charges (user_id) WHERE status IN ('pending', 'uncertain');

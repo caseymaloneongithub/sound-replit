@@ -362,6 +362,9 @@ export const retailStaffCharges = pgTable("retail_staff_charges", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   byUser: index("retail_staff_charges_user_idx").on(table.userId, table.createdAt),
+  // One charge open per customer: a second, while the first's outcome isn't known,
+  // could charge the card twice for one order (review, 2026-12-03).
+  oneOpenPerUser: uniqueIndex("retail_staff_charges_one_open_per_user").on(table.userId).where(sql`${table.status} IN ('pending', 'uncertain')`),
 }));
 export type RetailStaffCharge = typeof retailStaffCharges.$inferSelect;
 

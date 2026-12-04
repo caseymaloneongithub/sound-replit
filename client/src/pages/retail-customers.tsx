@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Badge } from "@/components/ui/badge";
@@ -21,7 +21,10 @@ import { Loader2, MoreHorizontal } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { RETAIL_SALES_TAX_RATE, dollars, staffOrderTotals, type CardOnFile, type StaffChargeFailure } from "@shared/staff-order";
+import {
+  RETAIL_SALES_TAX_RATE, dollars, leavesChargeOpen, staffOrderTotals, unsettledMessage,
+  type CardOnFile, type StaffChargeFailure, type UnsettledCharge,
+} from "@shared/staff-order";
 
 interface RetailCustomer {
   id: string;
@@ -416,8 +419,9 @@ type OrderLine = { retailProductId: string; selectedFlavorId: string; quantity: 
 // not at all. Pay at pickup stays the one chosen to begin with, so a card is only ever
 // charged by someone who picked that and then confirmed the amount.
 type PaymentChoice = "pickup" | "card" | "none";
-/** One charge: its id, and exactly what was sent, so asking again asks about the same thing. */
-type ChargeAttempt = { id: string; cents: number; card: string; body: Record<string, unknown> };
+/** One charge. Its id is all it takes to ask the server how it stands. */
+type ChargeAttempt = { id: string; cents: number; card: string };
+type ChargeDone = { order: { orderNumber: string }; charged: { cents: number; card: string } };
 
 /**
  * What a failed charge request says. No readable answer at all is treated as "not
@@ -453,8 +457,9 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
   const active = products.filter((p) => p.isActive);
   const byId = useMemo(() => new Map(active.map((p) => [p.id, p])), [active]);
 
-  // The cards a charge can go to, read from Stripe each time the dialog opens.
-  const cardsQuery = useQuery<{ ready: boolean; cards: CardOnFile[] }>({
+  // The cards a charge can go to, read from Stripe each time the dialog opens, and with
+  // them any charge for this customer whose outcome still isn't known.
+  const cardsQuery = useQuery<{ ready: boolean; cards: CardOnFile[]; unsettled: UnsettledCharge | null }>({
     queryKey: ["/api/retail/customers", customer?.id, "cards"],
     enabled: !!customer,
     staleTime: 0,
@@ -504,34 +509,63 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
     onError: (e: any) => toast({ title: "Couldn't create order", description: e.message, variant: "destructive" }),
   });
 
-  const charge = useMutation({
-    mutationFn: async (a: ChargeAttempt): Promise<{ order: { orderNumber: string }; charged: { cents: number; card: string } }> =>
-      apiRequest("POST", "/api/retail/orders/charge-card", { ...a.body, attemptId: a.id }),
-    onSuccess: (res) => {
-      refreshOrders();
-      toast({
-        title: `Order ${res.order.orderNumber} created`,
-        description: `${dollars(res.charged.cents)} charged to ${res.charged.card}. ${customer?.email} gets the receipt.`,
-      });
-      reset();
-      onOpenChange(false);
-    },
-    onError: (e) => {
-      const failed = chargeFailure(e);
-      setFailure(failed);
+  // Attempts this dialog has seen settled, so a list fetched before then can't bring one back.
+  const settled = useRef(new Set<string>());
+  const chargeDone = (res: ChargeDone, attemptId: string) => {
+    settled.current.add(attemptId);
+    refreshOrders();
+    toast({
+      title: `Order ${res.order.orderNumber} created`,
+      description: `${dollars(res.charged.cents)} charged to ${res.charged.card}. ${customer?.email} gets the receipt.`,
+    });
+    reset();
+    onOpenChange(false);
+  };
+  const chargeNotDone = (e: unknown, attemptId: string) => {
+    const failed = chargeFailure(e);
+    setFailure(failed);
+    if (failed.problem === "unsettled-earlier" && failed.earlier) {
+      // Another charge for this customer is still open: that is the one to check.
+      setAttempt({ id: failed.earlier.attemptId, cents: failed.earlier.cents, card: failed.earlier.card });
+    } else if (!leavesChargeOpen(failed.problem)) {
       // Certain that nothing was charged: that attempt is over, and another try is a new one.
-      if (failed.problem !== "uncertain" && failed.problem !== "in-progress") setAttempt(null);
-      if (failed.problem === "no-card") void cardsQuery.refetch();
-      if (failed.problem === "total-changed") void queryClient.invalidateQueries({ queryKey: ["/api/retail-products"] });
-    },
+      settled.current.add(attemptId);
+      setAttempt(null);
+    }
+    if (failed.problem === "no-card") void cardsQuery.refetch();
+    if (failed.problem === "total-changed") void queryClient.invalidateQueries({ queryKey: ["/api/retail-products"] });
+  };
+  const charge = useMutation({
+    mutationFn: async (send: { attempt: ChargeAttempt; body: Record<string, unknown> }): Promise<ChargeDone> =>
+      apiRequest("POST", "/api/retail/orders/charge-card", { ...send.body, attemptId: send.attempt.id }),
+    onSuccess: (res, send) => chargeDone(res, send.attempt.id),
+    onError: (e, send) => chargeNotDone(e, send.attempt.id),
   });
+  // Asking how an open charge stands. It only reads what Stripe has; it never charges.
+  const check = useMutation({
+    mutationFn: async (a: ChargeAttempt): Promise<ChargeDone> => apiRequest("POST", `/api/retail/orders/charge-card/${a.id}/check`),
+    onSuccess: (res, a) => chargeDone(res, a.id),
+    onError: (e, a) => chargeNotDone(e, a.id),
+  });
+
+  // A charge left open for this customer is the server's to remember, not this page's
+  // (review, 2026-12-03): after a reload, or on another device, the dialog picks it up
+  // here and offers Check again, where it used to offer a blank form to charge again.
+  const openOnServer = cardsQuery.data?.unsettled ?? null;
+  useEffect(() => {
+    if (!openOnServer || attempt || charge.isPending || check.isPending || settled.current.has(openOnServer.attemptId)) return;
+    setAttempt({ id: openOnServer.attemptId, cents: openOnServer.cents, card: openOnServer.card });
+    setFailure({ problem: "unsettled-earlier", message: unsettledMessage(openOnServer) });
+  }, [openOnServer, attempt, charge.isPending, check.isPending]);
 
   const startCharge = () => {
     if (!customer || !card) return;
-    const next: ChargeAttempt = {
-      id: crypto.randomUUID(),
-      cents: totals.totalCents,
-      card: card.label,
+    const next: ChargeAttempt = { id: crypto.randomUUID(), cents: totals.totalCents, card: card.label };
+    setConfirming(false);
+    setFailure(null);
+    setAttempt(next);
+    charge.mutate({
+      attempt: next,
       body: {
         userId: customer.id,
         items: items(),
@@ -540,11 +574,7 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
         paymentMethodId: card.id,
         expectedTotalCents: totals.totalCents,
       },
-    };
-    setConfirming(false);
-    setFailure(null);
-    setAttempt(next);
-    charge.mutate(next);
+    });
   };
 
   const setLine = (i: number, patch: Partial<OrderLine>) =>
@@ -557,8 +587,9 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
   });
   // Nothing in the form can change while a card is being charged, or while it isn't
   // known whether one was: the attempt is for the order exactly as it stood.
-  const locked = create.isPending || charge.isPending || !!attempt;
-  const unsettled = !!attempt && !charge.isPending;
+  const busy = charge.isPending || check.isPending;
+  const locked = create.isPending || busy || !!attempt;
+  const unsettled = !!attempt && !busy;
   const cardNote = cardsQuery.isLoading
     ? "Looking for a card…"
     : cardsQuery.isError
@@ -570,8 +601,8 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
           : "Sales tax is added, as on the website. They get the usual receipt by email.";
 
   const close = (open: boolean) => {
-    if (open || charge.isPending) return;
-    if (attempt && !window.confirm("It isn't known yet whether the card was charged. Close anyway? If it went through, the order is still created.")) return;
+    if (open || busy) return;
+    if (attempt && !window.confirm("It isn't known yet whether the card was charged. Close anyway? The charge stays on record: this customer can't be charged again until it has been checked, and if it went through, the order is still created.")) return;
     reset();
     onOpenChange(false);
   };
@@ -704,7 +735,9 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
         {failure && (
           <div
             role="alert"
-            className={`rounded-lg border p-3 text-sm ${unsettled ? "border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-600 dark:bg-amber-950 dark:text-amber-200" : "border-destructive/50 bg-destructive/10 text-destructive"}`}
+            // Amber while it isn't known, plain once it is known that an open charge came
+            // to nothing, red for a card that was refused.
+            className={`rounded-lg border p-3 text-sm ${unsettled ? "border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-600 dark:bg-amber-950 dark:text-amber-200" : failure.problem === "not-charged" ? "bg-muted text-foreground" : "border-destructive/50 bg-destructive/10 text-destructive"}`}
             data-testid="text-charge-failure"
           >
             {failure.message}
@@ -712,13 +745,18 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => close(false)} disabled={charge.isPending} data-testid="button-cancel-order">{unsettled ? "Close" : "Cancel"}</Button>
-          {payment !== "card" ? (
+          <Button variant="outline" onClick={() => close(false)} disabled={busy} data-testid="button-cancel-order">{unsettled ? "Close" : "Cancel"}</Button>
+          {attempt && !charge.isPending ? (
+            // An open charge comes before anything else for this customer, whichever
+            // way of paying is picked: check it. Checking never charges.
+            <Button onClick={() => check.mutate(attempt)} disabled={check.isPending} data-testid="button-check-charge">
+              {check.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {check.isPending ? "Checking…" : "Check again"}
+            </Button>
+          ) : payment !== "card" ? (
             <Button onClick={() => create.mutate()} disabled={!canSave || locked} data-testid="button-create-order">
               {create.isPending ? "Creating…" : "Create order"}
             </Button>
-          ) : unsettled ? (
-            <Button onClick={() => { setFailure(null); charge.mutate(attempt!); }} data-testid="button-check-charge">Check again</Button>
           ) : (
             <Button onClick={() => setConfirming(true)} disabled={!canSave || !card || totals.totalCents < 50 || locked} data-testid="button-charge-order">
               {charge.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
