@@ -298,6 +298,15 @@ type Sim = {
 };
 
 /**
+ * Within a day, the floor empties a tank before cleaning it and cleans it before filling
+ * it, whatever order the tasks were listed in (owner, 2026-12-04, of a Monday listing
+ * "Drain FV3 to BT1" before "Clean BT1": "BT1 never held Bonfire"). So a day's tasks are
+ * walked canning and kegging first, then drains, cleaning and brews, and a task that
+ * can't go yet waits for one that makes room for it.
+ */
+const DAY_ORDER: Record<TaskKind, number> = { can: 0, keg: 0, drain: 1, clean: 2, brew: 3, other: 4 };
+
+/**
  * Walk the open tasks from today to the end of the week shown and say what each tank
  * would be at the end of each day, and where a task runs into a tank that isn't ready:
  * a drain into a brite that still holds a batch or hasn't been cleaned, more gallons than
@@ -307,7 +316,8 @@ type Sim = {
 export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: string[], today: string): WeekPlan {
   const tanks = vessels.filter((v) => v.kind !== "fridge");
   const byId = new Map(vessels.map((v) => [v.id, v]));
-  const sim = new Map<string, Sim>(tanks.map((v) => {
+  // `let`: a task is tried on a copy first to see whether it can go yet (runDay below).
+  let sim = new Map<string, Sim>(tanks.map((v) => {
     const f = v.fills[0];
     const s: Sim = f
       ? { state: "batch", flavorName: f.flavorName, gallons: f.volumeGal ?? 0, planned: false, since: breweryDay(f.filledAt), gallonsIn: f.volumeGalIn }
@@ -318,15 +328,15 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
     return [v.id, s];
   }));
   const warnings: Record<string, string[]> = {};
+  let sink = warnings;
   const warn = (t: FloorTask, w: string) => {
-    warnings[t.id] = [...(warnings[t.id] ?? []), w];
+    sink[t.id] = [...(sink[t.id] ?? []), w];
   };
   const last = days[days.length - 1] ?? today;
   const open = tasks
     .filter((t) => !t.doneAt)
     .map((t) => ({ t, on: t.dueDate < today ? today : t.dueDate }))
-    .filter((x) => x.on <= last)
-    .sort((a, b) => a.on.localeCompare(b.on) || a.t.createdAt.localeCompare(b.t.createdAt));
+    .filter((x) => x.on <= last);
 
   const apply = (t: FloorTask, on: string) => {
     const v = t.vesselId ? byId.get(t.vesselId) : undefined;
@@ -417,22 +427,39 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
       : s.state === "clean" ? "clean"
       : s.state === "starter" ? "starter"
       : "free";
+  /** Whether a task goes through on the tanks as they stand, tried on a copy of them. */
+  const goesCleanly = (t: FloorTask, on: string) => {
+    const [kept, keptSink] = [sim, sink];
+    sim = new Map(Array.from(kept.entries()).map(([id, s]) => [id, { ...s }]));
+    sink = {};
+    apply(t, on);
+    const clean = !sink[t.id]?.length;
+    [sim, sink] = [kept, keptSink];
+    return clean;
+  };
+  // A day's tasks in the order the floor does them (DAY_ORDER); one that can't go yet waits for one that can.
+  const byDay = new Map<string, FloorTask[]>();
+  for (const x of open) byDay.set(x.on, [...(byDay.get(x.on) ?? []), x.t]);
+  const dayKeys = Array.from(byDay.keys()).sort();
+  const runDay = (on: string) => {
+    const pending = byDay.get(on)!.slice().sort((a, b) => DAY_ORDER[a.kind] - DAY_ORDER[b.kind] || a.createdAt.localeCompare(b.createdAt));
+    while (pending.length) {
+      const [t] = pending.splice(Math.max(0, pending.findIndex((x) => goesCleanly(x, on))), 1);
+      apply(t, on);
+    }
+  };
+
   const lanes: Lane[] = tanks.map((v) => ({ vesselId: v.id, vesselName: v.name, kind: v.kind, days: [] }));
   let next = 0;
   // Days between today and the week shown are walked too, so next week starts from where this one ends.
   const walk = days.filter((d) => d >= today);
-  const lead = open.filter((x) => walk.length > 0 && x.on < walk[0]);
-  for (const x of lead) apply(x.t, x.on);
-  next = lead.length;
+  while (next < dayKeys.length && walk.length > 0 && dayKeys[next] < walk[0]) runDay(dayKeys[next++]);
   for (const d of days) {
     if (d < today) {
       for (const lane of lanes) lane.days.push({ date: d, state: "past", flavorName: null, gallons: null });
       continue;
     }
-    while (next < open.length && open[next].on <= d) {
-      const x = open[next++];
-      apply(x.t, x.on);
-    }
+    while (next < dayKeys.length && dayKeys[next] <= d) runDay(dayKeys[next++]);
     for (const lane of lanes) {
       const s = sim.get(lane.vesselId)!;
       lane.days.push({ date: d, state: laneState(s), flavorName: s.flavorName, gallons: s.state === "batch" || s.state === "starter" ? s.gallons : null });
