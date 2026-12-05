@@ -27,6 +27,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
 import { recordEvent } from "./ops-events";
+import { emailRetailRefund } from "./refund-notices";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
  *  checkout and billing paths; an edited order is re-taxed at the same rate. */
@@ -468,6 +469,9 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
       detail: { operationId: op.row.id, stripeRefundId: refundId },
       ref: { type: "retail_order", id: orderId },
     });
+    // The customer hears about it (owner, 2026-12-04). Only the call that settled the
+    // operation sends, so a refund is emailed once.
+    void emailRetailRefund({ orderId, amount, reason: op.row.kind === "deposit" ? "deposit" : "overpayment", refundId });
   }
 
   return { refundId, amount, kind: op.row.kind as RefundKind, reconciled: op.reconciled };

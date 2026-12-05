@@ -798,6 +798,73 @@ Puget Sound Kombucha Co.
   console.log(`[EMAIL] ✅ Sent shipped notice to ${params.customerEmail} for order ${params.orderNumber}`);
 }
 
+// Retail refund (owner, 2026-12-04: "Add a refund email to the customer"). Sent when
+// a refund goes through: the app's own (a cancellation, the difference after an edit,
+// a keg deposit) and one made in the Stripe dashboard. See server/refund-notices.ts.
+export type RetailRefundReason = 'cancelled' | 'overpayment' | 'deposit' | 'other';
+export interface RetailRefundEmailParams {
+  customerEmail: string;
+  customerName: string;
+  orderNumber: string;
+  amount: number;
+  reason: RetailRefundReason;
+  /** Stripe's refund id: the same refund is never emailed twice. */
+  refundId: string;
+}
+
+export function buildRetailRefundEmail(params: RetailRefundEmailParams): { subject: string; text: string; html: string } {
+  const amount = `$${params.amount.toFixed(2)}`;
+  const order = `#${params.orderNumber}`;
+  const lead: Record<RetailRefundReason, string> = {
+    cancelled: `We've cancelled your order ${order} and refunded ${amount} to the card you paid with.`,
+    overpayment: `We've updated your order ${order} and refunded the ${amount} difference to the card you paid with.`,
+    deposit: `Thanks for bringing the keg back. We've refunded your ${amount} keg deposit for order ${order} to the card you paid with.`,
+    other: `We've refunded ${amount} for your order ${order} to the card you paid with.`,
+  };
+  const timing = 'Refunds usually show on your statement within 5 to 10 business days, depending on your bank.';
+  const help = 'If you have any questions, just reply to this email.';
+  const p = `color: ${BRAND_COLORS.darkGrey}; line-height: 1.6; margin: 0 0 16px 0;`;
+  return {
+    subject: `Your refund for order ${order}`,
+    text: `Hi ${params.customerName},\n\n${lead[params.reason]}\n\n${timing}\n\n${help}\n\nThank you,\nPuget Sound Kombucha Co.`,
+    html: `
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: ${BRAND_COLORS.white};">
+  ${getEmailHeader('Your Refund')}
+  <div style="padding: 32px 24px;">
+    <p style="${p}">Hi ${escapeHtml(params.customerName)},</p>
+    <p style="${p}">${escapeHtml(lead[params.reason])}</p>
+    <div style="background-color: ${BRAND_COLORS.backgroundGrey}; padding: 16px; border-radius: 4px; margin: 0 0 24px 0; border: 2px solid ${BRAND_COLORS.black};">
+      <p style="margin: 0; color: ${BRAND_COLORS.darkGrey};">Refunded: <strong>${amount}</strong></p>
+      <p style="margin: 4px 0 0 0; color: ${BRAND_COLORS.mediumGrey};">Order ${escapeHtml(order)}</p>
+    </div>
+    <p style="${p}">${timing}</p>
+    <p style="${p}">${help}</p>
+    ${getEmailFooter()}
+  </div>
+</div>`.trim(),
+  };
+}
+
+export async function sendRetailRefundEmail(params: RetailRefundEmailParams): Promise<void> {
+  const transporter = createTransporter();
+  const email = buildRetailRefundEmail(params);
+  if (!transporter) {
+    console.log(`[EMAIL] Would send refund email to ${params.customerEmail}: ${email.subject}`);
+    console.log(`[EMAIL] ${email.text.split('\n\n')[1]}`);
+    return;
+  }
+  await transporter.sendMail({
+    from: process.env.GMAIL_USER,
+    to: params.customerEmail,
+    subject: email.subject,
+    text: email.text,
+    html: email.html,
+    attachments: getLogoAttachment(),
+    idempotencyKey: `retail-refund-email:${params.refundId}`,
+  });
+  console.log(`[EMAIL] ✅ Sent refund email to ${params.customerEmail} for order ${params.orderNumber}`);
+}
+
 // Retail Order Admin Notification - sent to admins when retail order is placed
 interface RetailOrderAdminNotificationParams {
   adminEmails: string[];

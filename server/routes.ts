@@ -6557,6 +6557,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
           break;
         }
 
+        case 'refund.created': {
+          // A refund made outside the app (the Stripe dashboard, or anything else with
+          // the account's key) is recorded on its order and emailed to the customer.
+          // The app's own refunds carry metadata and are skipped (server/refund-notices.ts).
+          const { recordOutsideRefund } = await import('./refund-notices');
+          await recordOutsideRefund(event.data.object as Stripe.Refund);
+          break;
+        }
+
         case 'customer.subscription.deleted': {
           const stripeSub = event.data.object as any;
           console.log(`[WEBHOOK] Stripe subscription ${stripeSub.id} was cancelled at the source — syncing local state`);
@@ -11130,11 +11139,16 @@ If you have any questions, please don't hesitate to reach out!`,
       // Process refund via Stripe AFTER database transaction succeeds
       // If this fails, the order is cancelled but we can retry the refund manually
       try {
-        const refund = await stripe.refunds.create({
-          payment_intent: order.stripePaymentIntentId,
-        });
+        // Marked as the app's own, so the refund.created webhook doesn't record it a second time.
+        const { CANCEL_REFUND_METADATA_KEY, emailRetailRefund } = await import('./refund-notices');
+        const refund = await stripe.refunds.create(
+          { payment_intent: order.stripePaymentIntentId, metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
+          { idempotencyKey: `retail-cancel-refund:${order.id}` },
+        );
 
         console.log('[CANCEL ORDER] Refund created:', refund.id, 'for order:', order.orderNumber);
+        // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").
+        void emailRetailRefund({ orderId: order.id, amount: refund.amount / 100, reason: 'cancelled', refundId: refund.id });
 
         res.json({ 
           success: true, 
