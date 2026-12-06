@@ -3,7 +3,7 @@ import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { useStripe, Elements, PaymentElement, useElements } from '@stripe/react-stripe-js';
 import { loadStripe, Stripe } from '@stripe/stripe-js';
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -842,11 +842,12 @@ export default function CartCheckout() {
       .catch((error) => {
         intentRequested.current = false;
         toast({
-          title: "Error",
-          description: error.message || "Failed to initialize checkout",
+          title: "Can't check out yet",
+          description: apiErrorMessage(error, "Failed to initialize checkout"),
           variant: "destructive",
         });
-        setLocation('/shop');
+        // A cart the server refused (409: too many bottle cases, an item gone) is fixed in the cart.
+        setLocation(String(error?.message ?? '').startsWith('409') ? '/cart' : '/shop');
       });
   }, [totalCount, isLoading, setLocation, toast, hasSubscriptions, unifiedCart, paymentInfo]);
 

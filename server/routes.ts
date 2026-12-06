@@ -3089,6 +3089,97 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  /**
+   * Bottle cases each flavor still has to sell (owner, 2026-12-06: "Count open orders
+   * and quantity in the bottle check"; "With cans, we can produce more to catch up to
+   * orders over inventory. No more bottles will be produced."). Finished-goods stock
+   * drops only when an order is fulfilled, so what is left is the shelf count less
+   * what open orders already hold: retail orders not yet fulfilled or cancelled,
+   * wholesale ones not yet delivered or cancelled. Bottles only. A flavor with no
+   * finished-goods row is not in the map (unknown is not sold out), and neither is
+   * Mixed: a Mixed or split line names no single flavor, and a Mixed case is judged
+   * by its components.
+   */
+  async function bottleCasesAvailable(): Promise<Map<string, number>> {
+    const stock = await db
+      .select({ flavorId: products.flavorId, stock: products.stockQuantity, name: flavors.name })
+      .from(products)
+      .leftJoin(flavors, eq(flavors.id, products.flavorId))
+      .where(eq(products.container, 'bottle-case'));
+    const left = new Map<string, number>();
+    for (const r of stock) {
+      if (r.flavorId && r.name !== 'Mixed') left.set(r.flavorId, (left.get(r.flavorId) ?? 0) + Number(r.stock ?? 0));
+    }
+    if (left.size === 0) return left;
+    const held = await db.execute(sql`
+      select coalesce(i.selected_flavor_id, r.flavor_id) as flavor_id, sum(i.quantity)::int as cases
+      from retail_order_items_v2 i
+        join retail_orders o on o.id = i.order_id
+        join retail_products r on r.id = i.retail_product_id
+      where r.container = 'bottle-case' and o.deleted_at is null and o.status not in ('fulfilled', 'cancelled')
+      group by 1
+      union all
+      select i.flavor_id, sum(i.quantity)::int as cases
+      from wholesale_order_items i
+        join wholesale_orders o on o.id = i.order_id
+        join wholesale_unit_types u on u.id = i.unit_type_id
+      where u.container = 'bottle-case' and o.deleted_at is null and o.status not in ('delivered', 'fulfilled', 'cancelled')
+      group by 1`);
+    for (const r of held.rows as Array<{ flavor_id: string | null; cases: number }>) {
+      if (r.flavor_id && left.has(r.flavor_id)) left.set(r.flavor_id, left.get(r.flavor_id)! - Number(r.cases ?? 0));
+    }
+    return left;
+  }
+
+  /** Bottle cases a cart line takes of each flavor: a split case is half a case of each. */
+  function addBottleCases(into: Map<string, number>, flavorId: string | null | undefined, splitFlavorId: string | null | undefined, quantity: number) {
+    if (!flavorId) return;
+    const each = splitFlavorId ? quantity / 2 : quantity;
+    into.set(flavorId, (into.get(flavorId) ?? 0) + each);
+    if (splitFlavorId) into.set(splitFlavorId, (into.get(splitFlavorId) ?? 0) + each);
+  }
+
+  /** Bottle cases already in a session's cart, by flavor, leaving out one line when that line is being changed. */
+  async function cartBottleCases(sessionId: string, exceptLineId?: string): Promise<Map<string, number>> {
+    const rows = await db
+      .select({
+        id: retailCartItems.id,
+        quantity: retailCartItems.quantity,
+        selectedFlavorId: retailCartItems.selectedFlavorId,
+        splitFlavorId: retailCartItems.splitFlavorId,
+        productType: retailProducts.productType,
+        productFlavorId: retailProducts.flavorId,
+      })
+      .from(retailCartItems)
+      .innerJoin(retailProducts, eq(retailProducts.id, retailCartItems.retailProductId))
+      .where(and(eq(retailCartItems.sessionId, sessionId), eq(retailProducts.container, 'bottle-case')));
+    const cases = new Map<string, number>();
+    for (const r of rows) {
+      if (r.id === exceptLineId) continue;
+      addBottleCases(cases, r.productType === 'single-flavor' ? r.productFlavorId : r.selectedFlavorId, r.splitFlavorId, r.quantity);
+    }
+    return cases;
+  }
+
+  const casesWord = (n: number) => `${n} ${n === 1 ? 'case' : 'cases'}`;
+
+  /**
+   * Why the bottle cases asked for don't fit what's left, or null when they do.
+   * `wanted` is cases by flavor; `left` comes from bottleCasesAvailable.
+   */
+  async function bottleShortfall(wanted: Map<string, number>, left: Map<string, number>, inCartAlready?: Map<string, number>): Promise<{ message: string; name: string } | null> {
+    const short = Array.from(wanted.entries()).filter(([id, n]) => left.has(id) && n > 0 && n > left.get(id)!);
+    if (short.length === 0) return null;
+    const [id, n] = short[0];
+    const [flavor] = await db.select({ name: flavors.name }).from(flavors).where(eq(flavors.id, id));
+    const name = flavor?.name ?? 'That flavor';
+    const remaining = Math.max(0, Math.floor(left.get(id)!));
+    if (remaining === 0) return { name, message: `${name} is sold out in bottles.` };
+    const already = inCartAlready?.get(id) ?? 0;
+    const only = `Only ${casesWord(remaining)} of ${name} ${remaining === 1 ? 'is' : 'are'} left in bottles`;
+    return { name, message: already > 0 && already < n ? `${only}, and your cart already has ${casesWord(already)}.` : `${only}.` };
+  }
+
   // NEW SCHEMA - Retail Product management routes
   app.get("/api/retail-products", async (req: any, res) => {
     try {
@@ -3110,18 +3201,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }));
 
       // Bottle sell-through (owner, cans launch 2026-09-11): bottles stay on sale
-      // until each flavor's finished-goods stock reaches zero, then that flavor
-      // falls off the shop by itself. Scoped to the bottle-case container ONLY —
-      // kegs deliberately oversell (stock may go negative and the sale still
-      // happens), and can stock rows may not exist yet at launch. A flavor with no
-      // matching finished-goods row stays available: unknown is not sold out.
-      const bottleStock = await db
-        .select({ flavorId: products.flavorId, stock: products.stockQuantity })
-        .from(products)
-        .where(eq(products.container, 'bottle-case'));
-      const bottleStockByFlavor = new Map(
-        bottleStock.filter(r => r.flavorId).map(r => [r.flavorId as string, r.stock])
-      );
+      // until each flavor's cases are all spoken for, then that flavor falls off
+      // the shop by itself. What's left counts orders not yet fulfilled
+      // (bottleCasesAvailable, 2026-12-06). Scoped to the bottle-case container
+      // ONLY — cans and kegs deliberately oversell, since more can be made. A
+      // flavor with no matching finished-goods row stays available: unknown is
+      // not sold out.
+      const bottleStockByFlavor = await bottleCasesAvailable();
       const enriched = retailProds.map((p: any) => {
         if (p.container !== 'bottle-case') return p;
         // Multi-flavor: mark each flavor. Single-flavor (legacy per-flavor
@@ -3823,7 +3909,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // off. A legacy line is off when its finished product, or that product's
   // flavor, is. ----
   type CartLineIssue = { id: string; label: string };
-  type RetailCartLineLike = { id: string; selectedFlavorId?: string | null; splitFlavorId?: string | null; retailProduct?: any };
+  type RetailCartLineLike = { id: string; selectedFlavorId?: string | null; splitFlavorId?: string | null; quantity?: number; retailProduct?: any };
   type LegacyCartLineLike = { id: string; productId: string };
 
   async function unavailableRetailCartLines(items: RetailCartLineLike[]): Promise<CartLineIssue[]> {
@@ -3883,6 +3969,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     product: RetailProductForCart,
     selectedFlavorId: string | null | undefined,
     splitFlavorId: string | null | undefined,
+    // Bottles: how many cases this line will hold, and the cart it goes in, so the
+    // cases already there count too (`replacingLineId` = a line whose quantity is changing).
+    bottles: { quantity?: number; sessionId?: string; replacingLineId?: string } = {},
   ): Promise<CartLineCheck> {
     const p = product as any;
     const name = p.productName ?? p.flavor?.name ?? 'An item';
@@ -3953,21 +4042,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // A plain Mixed case is judged even with NO components to check: zero
       // active flavors means zero in stock, which is "fewer than two".
       if (flavorIdsToCheck.length > 0 || plainMixed) {
-        const stockRows = flavorIdsToCheck.length > 0 ? await db
-          .select({ flavorId: products.flavorId, stock: products.stockQuantity, name: flavors.name })
-          .from(products)
-          .leftJoin(flavors, eq(flavors.id, products.flavorId))
-          .where(and(eq(products.container, 'bottle-case'), inArray(products.flavorId, flavorIdsToCheck))) : [];
+        // What's left counts orders not yet fulfilled; the cases asked for count this
+        // line's quantity and what the cart already holds (owner, 2026-12-06).
+        const left = await bottleCasesAvailable();
         if (plainMixed) {
-          const inStock = flavorIdsToCheck.filter((id) => { const row = stockRows.find((r) => r.flavorId === id); return !row || row.stock > 0; }).length;
+          const inStock = flavorIdsToCheck.filter((id) => !left.has(id) || left.get(id)! > 0).length;
           if (inStock < 2) {
             return { ok: false, status: 409, message: "Mixed cases are sold out in bottles.", kind: 'sold-out', label: 'Mixed' };
           }
         } else {
-          const soldOut = stockRows.find(r => r.stock <= 0);
-          if (soldOut) {
-            return { ok: false, status: 409, message: `${soldOut.name ?? 'That flavor'} is sold out in bottles.`, kind: 'sold-out', label: soldOut.name ?? label };
-          }
+          const inCart = bottles.sessionId ? await cartBottleCases(bottles.sessionId, bottles.replacingLineId) : new Map<string, number>();
+          const wanted = new Map(inCart);
+          addBottleCases(wanted, product.productType === 'single-flavor' ? p.flavorId : selectedFlavorId, product.productType === 'single-flavor' ? null : splitFlavorId, bottles.quantity ?? 1);
+          const short = await bottleShortfall(wanted, left, inCart);
+          if (short) return { ok: false, status: 409, message: short.message, kind: 'sold-out', label: short.name };
         }
       }
     }
@@ -4003,12 +4091,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const legacyOffIds = new Set(legacyOff.map((l) => l.id));
     const retailOffIds = new Set(retailOff.map((l) => l.id));
     const one = retailOff.length === 1;
+    const keptRetail = retailItems.filter((it) => !retailOffIds.has(it.id));
+
+    // Bottle cases in the cart against what's left once open orders are counted
+    // (owner, 2026-12-06). Refused, not removed: the customer lowers the quantity.
+    let bottleRefusal: string | null = null;
+    const wanted = new Map<string, number>();
+    for (const it of keptRetail) {
+      const rp = it.retailProduct;
+      if (rp?.container !== 'bottle-case') continue;
+      const single = rp.productType === 'single-flavor';
+      addBottleCases(wanted, single ? rp.flavorId : it.selectedFlavorId, single ? null : it.splitFlavorId, Number(it.quantity ?? 1));
+    }
+    if (wanted.size > 0) {
+      const short = await bottleShortfall(wanted, await bottleCasesAvailable());
+      if (short) bottleRefusal = `${short.message} Please change your cart and check out again.`;
+    }
+
     return {
       legacyItems: legacyItems.filter((it) => !legacyOffIds.has(it.id)),
-      retailItems: retailItems.filter((it) => !retailOffIds.has(it.id)),
+      retailItems: keptRetail,
       refusal: retailOff.length > 0
         ? `${retailOff.map((l) => l.label).join(', ')} ${one ? 'is' : 'are'} no longer available and ${one ? 'was' : 'were'} removed from your cart. Please review your cart and check out again.`
-        : null,
+        : bottleRefusal,
     };
   }
 
@@ -6727,7 +6832,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const tryAdd = async (retailProductId: string, selectedFlavorId: string | null, splitFlavorId: string | null, quantity: number): Promise<Refusal | null> => {
         const product = await getProduct(retailProductId);
         if (!product) return { kind: 'missing', label: 'An item' };
-        const check = await checkRetailCartLine(product, selectedFlavorId, splitFlavorId);
+        const check = await checkRetailCartLine(product, selectedFlavorId, splitFlavorId, { quantity, sessionId });
         if (!check.ok) return { kind: check.kind, label: check.label };
         await storage.addRetailProductToCart({
           sessionId,
@@ -10503,7 +10608,7 @@ If you have any questions, please don't hesitate to reach out!`,
       // A variety pack's flavor, only what's on offer, split rules, flavors that
       // belong to the product, bottle sell-through: checkRetailCartLine, shared
       // with reorders.
-      const check = await checkRetailCartLine(product, selectedFlavorId, splitFlavorId);
+      const check = await checkRetailCartLine(product, selectedFlavorId, splitFlavorId, { quantity: Number(quantity) || 1, sessionId });
       if (!check.ok) {
         return res.status(check.status).json({ message: check.message });
       }
@@ -10553,7 +10658,15 @@ If you have any questions, please don't hesitate to reach out!`,
       if (!Number.isFinite(parsedQuantity) || parsedQuantity < 1) {
         return res.status(400).json({ message: "Invalid quantity" });
       }
-      
+
+      // More bottle cases than are left can't go in (owner, 2026-12-06).
+      const sessionId = req.sessionID || "guest";
+      const line = (await storage.getRetailCart(sessionId)).find((it: any) => it.id === req.params.id) as any;
+      if (line?.retailProduct?.container === 'bottle-case' && parsedQuantity > line.quantity) {
+        const check = await checkRetailCartLine(line.retailProduct, line.selectedFlavorId, line.splitFlavorId, { quantity: parsedQuantity, sessionId, replacingLineId: line.id });
+        if (!check.ok) return res.status(check.status).json({ message: check.message });
+      }
+
       const updated = await storage.updateRetailCartItemQuantity(req.params.id, parsedQuantity);
       res.json(updated);
     } catch (error: any) {

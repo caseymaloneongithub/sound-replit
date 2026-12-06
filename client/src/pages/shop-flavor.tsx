@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ShoppingCart, Check, ArrowLeft } from "lucide-react";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { flavorOptionLabel, FLAVOR_ACCENTS } from "@/lib/flavor-display";
 import { FLAVOR_PHOTOS } from "@/lib/site-photos";
@@ -111,7 +111,8 @@ export default function ShopFlavor() {
       toast({ title: "Added to cart", description: "Item successfully added to your cart" });
     },
     onError: (error: any) => {
-      toast({ title: "Error", description: error.message || "Failed to add item to cart", variant: "destructive" });
+      // The server's own words, such as how many bottle cases are left.
+      toast({ title: "Not added", description: apiErrorMessage(error, "Failed to add item to cart"), variant: "destructive" });
     },
   });
 

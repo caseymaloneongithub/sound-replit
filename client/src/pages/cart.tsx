@@ -3,7 +3,7 @@ import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/componen
 import { Button } from "@/components/ui/button";
 import { ArrowRight, Trash2, Plus, Minus } from "lucide-react";
 import { useUnifiedCart } from "@/hooks/use-unified-cart";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { frequencyLabel as getFrequencyLabel } from "@shared/subscription-frequency";
 
@@ -68,9 +68,10 @@ export default function Cart() {
         await queryClient.invalidateQueries({ queryKey: ['/api/cart'] });
       }
     } catch (error: any) {
+      // The server's own words, such as how many bottle cases are left.
       toast({
-        title: "Error",
-        description: error.message || "Failed to update quantity",
+        title: "Quantity not changed",
+        description: apiErrorMessage(error, "Failed to update quantity"),
         variant: "destructive",
       });
     }
