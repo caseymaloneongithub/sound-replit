@@ -54,6 +54,14 @@ const shortMaterial = (t: string) => {
   const i = t.indexOf(":");
   return i === -1 ? t : t.slice(i + 1).trim();
 };
+// A material's unit for an amount of it: "lb" stays "lb"; a counted unit is plural unless
+// it's one ("1 label", "500 labels", "2 boxes").
+const ABBREVIATED_UNITS = new Set(["lb", "lbs", "kg", "g", "oz", "gal", "l", "ml", "qt", "pt"]);
+const unitWord = (unit: string, amount: number) => {
+  const u = unit.trim();
+  if (amount === 1 || ABBREVIATED_UNITS.has(u.toLowerCase()) || /s$/i.test(u)) return u;
+  return /(x|ch|sh)$/i.test(u) ? `${u}es` : `${u}s`;
+};
 
 function orderStatus(o: PurchaseOrder): { label: string; cls: string } {
   if (o.lines.length === 0) return { label: "No items", cls: "bg-muted text-muted-foreground" };
@@ -138,9 +146,22 @@ function CreateOrderForm({ suppliers, materials, onClose }: {
                   </SelectContent>
                 </Select>
               </div>
-              <Input className="w-28" type="number" step="0.01" min="0" placeholder="Units"
-                value={l.units} onChange={(e) => setLine(i, { units: e.target.value })}
-                data-testid={`input-po-units-${i}`} />
+              {(() => {
+                // The amount is in the material's own unit (owner, 2026-12-07: "This should say
+                // what the unit is."): shown beside the box once a material is chosen.
+                const unit = materials.find((m) => m.id === l.materialId)?.unit ?? "";
+                return (
+                  <div className="flex items-center gap-2">
+                    <Input className="w-24" type="number" step="0.01" min="0" placeholder="Amount"
+                      value={l.units} onChange={(e) => setLine(i, { units: e.target.value })}
+                      aria-label={unit ? `Amount in ${unitWord(unit, 2)}` : "Amount"}
+                      data-testid={`input-po-units-${i}`} />
+                    <span className="w-16 text-sm text-muted-foreground" data-testid={`text-po-unit-${i}`}>
+                      {unit ? unitWord(unit, n(l.units) || 2) : ""}
+                    </span>
+                  </div>
+                );
+              })()}
               <Button variant="ghost" size="icon" onClick={() => removeLine(i)}
                 disabled={lines.length === 1} data-testid={`button-po-removeline-${i}`}>
                 <Trash2 className="w-4 h-4" />
