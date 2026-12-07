@@ -11,7 +11,7 @@
  * never touched.
  */
 import type { Express } from "express";
-import { and, asc, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
+import { asc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { formatInTimeZone } from "date-fns-tz";
 import { db } from "./db";
 import { flavors, floorTasks, productionPlanCycles, productionPlanSettings, vesselFills, vessels } from "@shared/schema";
@@ -297,11 +297,18 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
         // into a brite and into the fridge the same day is two tasks.
         const key = (t: { dueDate: string; kind: string; vesselId: string | null; toVesselId: string | null; flavorId: string | null }) =>
           `${t.dueDate}|${t.kind}|${t.vesselId}|${t.toVesselId ?? ""}|${t.flavorId}`;
-        const done = await tx.select().from(floorTasks).where(and(eq(floorTasks.planBrewDate, brewDate), isNotNull(floorTasks.doneAt)));
+        // The cycle's tasks are held before they're sorted into done and not (review, 2026-12-07):
+        // one checked off between the two was read as not done, survived the delete as done, and
+        // went back on as an open copy. Checking a task off and reopening one take the same row
+        // lock, so one in progress finishes first and counts as done, and one that starts now
+        // waits, then finds its task replaced ("No such task") having recorded nothing.
+        const current = await tx.select().from(floorTasks).where(eq(floorTasks.planBrewDate, brewDate)).for("update");
+        const done = current.filter((t) => t.doneAt);
         const doneKeys = new Set(done.map(key));
-        const removed = await tx.delete(floorTasks)
-          .where(and(eq(floorTasks.planBrewDate, brewDate), isNull(floorTasks.doneAt)))
-          .returning({ id: floorTasks.id });
+        const openIds = current.filter((t) => !t.doneAt).map((t) => t.id);
+        const removed = openIds.length
+          ? await tx.delete(floorTasks).where(inArray(floorTasks.id, openIds)).returning({ id: floorTasks.id })
+          : [];
         const fresh = tasks.filter((t) => !doneKeys.has(key(t)));
         if (fresh.length) {
           await tx.insert(floorTasks).values(fresh.map((t) => ({
@@ -340,10 +347,13 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
     try {
       const result = await db.transaction(async (tx) => {
         await lockCycle(tx, brewDate);
-        const removed = await tx.delete(floorTasks)
-          .where(and(eq(floorTasks.planBrewDate, brewDate), isNull(floorTasks.doneAt)))
-          .returning({ id: floorTasks.id });
-        const done = await tx.select({ id: floorTasks.id }).from(floorTasks).where(and(eq(floorTasks.planBrewDate, brewDate), isNotNull(floorTasks.doneAt)));
+        // Held as on deploy, so a task being checked off now is either done first or finds itself gone.
+        const current = await tx.select({ id: floorTasks.id, doneAt: floorTasks.doneAt }).from(floorTasks).where(eq(floorTasks.planBrewDate, brewDate)).for("update");
+        const done = current.filter((t) => t.doneAt);
+        const openIds = current.filter((t) => !t.doneAt).map((t) => t.id);
+        const removed = openIds.length
+          ? await tx.delete(floorTasks).where(inArray(floorTasks.id, openIds)).returning({ id: floorTasks.id })
+          : [];
         await tx.update(productionPlanCycles).set({ deployedAt: null, deployedByUserId: null, updatedAt: new Date(), updatedByUserId: actingUserId(req) })
           .where(eq(productionPlanCycles.brewDate, brewDate));
         return { removed: removed.length, kept: done.length };

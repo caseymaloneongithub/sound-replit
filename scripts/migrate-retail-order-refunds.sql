@@ -24,5 +24,8 @@ CREATE TABLE IF NOT EXISTS retail_order_refunds (
   created_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz
 );
--- At most one refund in flight per order.
-CREATE UNIQUE INDEX IF NOT EXISTS retail_order_refunds_one_pending_idx ON retail_order_refunds(order_id) WHERE status = 'pending';
+-- At most one of the app's own refunds in flight per order. Refunds made in Stripe outside
+-- the app (kind 'stripe') aren't held to it: see migrate-refund-pending-guard.sql, which
+-- replaced the first version of this index (review, 2026-12-07).
+CREATE UNIQUE INDEX IF NOT EXISTS retail_order_refunds_one_app_pending_idx
+  ON retail_order_refunds(order_id) WHERE status = 'pending' AND kind <> 'stripe';
