@@ -16,7 +16,7 @@
  * and shows in Site Events.
  */
 import type Stripe from "stripe";
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "./db";
 import { retailOrderRefunds, retailOrders, wholesaleOrders } from "@shared/schema";
 import { recordEvent } from "./ops-events";
@@ -128,14 +128,21 @@ export async function recordOutsideRefund(refund: Stripe.Refund): Promise<void> 
       orderId: order.id,
       kind: "stripe",
       amount: amount.toFixed(2),
-      idempotencyKey: `stripe-refund:${refund.id}`,
+      idempotencyKey: refundKey(refund.id),
       stripeRefundId: refund.id,
       status: done ? "done" : failed ? "failed" : "pending",
       completedAt: done || failed ? new Date() : null,
     })
     .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
     .returning({ id: retailOrderRefunds.id });
-  if (!recorded) return;
+  if (!recorded) {
+    // Recorded already: a repeat of this event, or another event about the refund got here
+    // first. Stripe can send them at the same moment (review, 2026-12-07: a refund.updated that
+    // found no row lost its insert to the pending refund.created, and the refund stayed
+    // pending), so a final status this event carries still applies to the recorded one.
+    if (done || failed) await settleOutsideRefund(refund);
+    return;
+  }
 
   if (done) {
     await refundWentThrough(order, amount, refund.id);
@@ -191,36 +198,62 @@ export async function updateOutsideRefund(refund: Stripe.Refund): Promise<void> 
   const metadata = refund.metadata ?? {};
   if (APP_REFUND_METADATA_KEYS.some((key) => metadata[key])) return;
 
-  const [row] = await db.select().from(retailOrderRefunds).where(eq(retailOrderRefunds.idempotencyKey, `stripe-refund:${refund.id}`));
+  const [row] = await db.select({ id: retailOrderRefunds.id }).from(retailOrderRefunds).where(eq(retailOrderRefunds.idempotencyKey, refundKey(refund.id)));
   if (!row) {
     // Its refund.created was missed or hasn't arrived yet (Stripe doesn't order events): record
     // it as it stands now, a failure included, so the late creation event changes nothing.
     await recordOutsideRefund(refund);
     return;
   }
+  await settleOutsideRefund(refund);
+}
+
+const refundKey = (refundId: string) => `stripe-refund:${refundId}`;
+
+async function orderNoteFor(orderId: string): Promise<OrderNote | null> {
   const [order] = await db
     .select({ id: retailOrders.id, notes: retailOrders.notes, orderNumber: retailOrders.orderNumber })
     .from(retailOrders)
-    .where(eq(retailOrders.id, row.orderId));
-  if (!order) return;
-  const amount = Number(row.amount);
+    .where(eq(retailOrders.id, orderId));
+  return order ?? null;
+}
 
+/**
+ * Bring a recorded refund made outside the app to the final status Stripe reports, whichever
+ * event brings it. Pending and gone through: marked done, the customer emailed. Failed or
+ * canceled: marked failed, staff told, as an alert if the customer had been told it went
+ * through. Each change happens once, and a failed refund stays failed.
+ */
+async function settleOutsideRefund(refund: Stripe.Refund): Promise<void> {
+  const key = refundKey(refund.id);
   if (refund.status === "succeeded") {
     // Only the change from pending to done counts, so a repeated event emails once.
-    const moved = await db.update(retailOrderRefunds)
+    const [moved] = await db.update(retailOrderRefunds)
       .set({ status: "done", completedAt: new Date() })
-      .where(and(eq(retailOrderRefunds.id, row.id), eq(retailOrderRefunds.status, "pending")))
-      .returning({ id: retailOrderRefunds.id });
-    if (moved.length > 0) await refundWentThrough(order, amount, refund.id);
+      .where(and(eq(retailOrderRefunds.idempotencyKey, key), eq(retailOrderRefunds.status, "pending")))
+      .returning({ orderId: retailOrderRefunds.orderId, amount: retailOrderRefunds.amount });
+    if (!moved) return;
+    const order = await orderNoteFor(moved.orderId);
+    if (order) await refundWentThrough(order, Number(moved.amount), refund.id);
     return;
   }
 
   if (refund.status === "failed" || refund.status === "canceled") {
-    const moved = await db.update(retailOrderRefunds)
-      .set({ status: "failed", completedAt: new Date() })
-      .where(and(eq(retailOrderRefunds.id, row.id), ne(retailOrderRefunds.status, "failed")))
-      .returning({ id: retailOrderRefunds.id });
-    if (moved.length > 0) await refundFailed(order, amount, refund, row.status === "done");
+    // What it was is read under the row's lock: a success landing at the same moment has
+    // either been applied (the customer was told) or waits, then finds the refund failed.
+    const was = await db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ status: retailOrderRefunds.status, orderId: retailOrderRefunds.orderId, amount: retailOrderRefunds.amount })
+        .from(retailOrderRefunds)
+        .where(eq(retailOrderRefunds.idempotencyKey, key))
+        .for("update");
+      if (!current || current.status === "failed") return null;
+      await tx.update(retailOrderRefunds).set({ status: "failed", completedAt: new Date() }).where(eq(retailOrderRefunds.idempotencyKey, key));
+      return current;
+    });
+    if (!was) return;
+    const order = await orderNoteFor(was.orderId);
+    if (order) await refundFailed(order, Number(was.amount), refund, was.status === "done");
   }
 }
 

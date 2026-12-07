@@ -3107,8 +3107,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
    * An open split case, or a Mixed case whose packing note gives its bottles ("Split: 6
    * Bonfire / 6 Mist", "6 Bonfire, 6 Mist"), holds its share of each of those flavors
    * (review, 2026-12-07: they were filed under Mixed and held nothing). A plain Mixed case
-   * names no flavors, so it holds a case of the bottles left across the flavors a Mixed
-   * case is made from (`mixedHeld`, taken off bottlePool).
+   * names no flavors, so it holds a case of the bottles left across the flavors it is made
+   * from: `mixedHeld`, by the product it was ordered on ('*' for a wholesale one).
    *
    * A Mixed case is made only from switched-on flavors, and on the shop only from those its
    * product offers (review, 2026-12-07: 100 retired Evergreen cases let 50 Mixed cases
@@ -3116,7 +3116,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
    * in `left`; `mixable` gives, for each bottle product that offers Mixed, the switched-on
    * flavors it offers besides Mixed.
    */
-  type BottleStock = { left: Map<string, number>; mixedHeld: number; active: Set<string>; mixable: Map<string, Set<string>> };
+  type BottleStock = { left: Map<string, number>; mixedHeld: Map<string, number>; active: Set<string>; mixable: Map<string, Set<string>> };
 
   /** The ids of the Mixed flavor row (there is one; never renamed). */
   async function mixedFlavorIds(): Promise<Set<string>> {
@@ -3140,7 +3140,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (r.isActive) active.add(r.flavorId);
       }
     }
-    if (left.size === 0) return { left, mixedHeld: 0, active, mixable: new Map() };
+    if (left.size === 0) return { left, mixedHeld: new Map(), active, mixable: new Map() };
     const mixedIds = await mixedFlavorIds();
     // Each bottle product that offers Mixed, and the switched-on flavors it offers besides it.
     const offered = await db
@@ -3155,19 +3155,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!mixedIds.has(r.flavorId) && r.isActive) mixable.get(r.productId)?.add(r.flavorId);
     }
     const held = await db.execute(sql`
-      select coalesce(i.selected_flavor_id, r.flavor_id) as flavor_id, i.quantity::int as cases, i.notes
+      select coalesce(i.selected_flavor_id, r.flavor_id) as flavor_id, i.quantity::int as cases, i.notes, r.id as product_id
       from retail_order_items_v2 i
         join retail_orders o on o.id = i.order_id
         join retail_products r on r.id = i.retail_product_id
       where r.container = 'bottle-case' and o.deleted_at is null and o.status not in ('fulfilled', 'cancelled')
       union all
-      select i.flavor_id, i.quantity::int as cases, null as notes
+      select i.flavor_id, i.quantity::int as cases, null as notes, null as product_id
       from wholesale_order_items i
         join wholesale_orders o on o.id = i.order_id
         join wholesale_unit_types u on u.id = i.unit_type_id
       where u.container = 'bottle-case' and o.deleted_at is null and o.status not in ('delivered', 'fulfilled', 'cancelled')`);
-    let mixedHeld = 0;
-    for (const r of held.rows as Array<{ flavor_id: string | null; cases: number; notes: string | null }>) {
+    const mixedHeld = new Map<string, number>();
+    for (const r of held.rows as Array<{ flavor_id: string | null; cases: number; notes: string | null; product_id: string | null }>) {
       const cases = Number(r.cases ?? 0);
       if (!r.flavor_id || cases <= 0) continue;
       if (mixedIds.has(r.flavor_id)) {
@@ -3178,7 +3178,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (shares && total > 0 && shares.every((s) => s.id)) {
           for (const s of shares) left.set(s.id!, left.get(s.id!)! - (cases * s.count) / total);
         } else {
-          mixedHeld += cases;
+          const on = r.product_id ?? '*';
+          mixedHeld.set(on, (mixedHeld.get(on) ?? 0) + cases);
         }
       } else if (left.has(r.flavor_id)) {
         left.set(r.flavor_id, left.get(r.flavor_id)! - cases);
@@ -3188,36 +3189,75 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }
 
   /**
-   * Bottle cases a plain Mixed case can still be made from: what's left of the switched-on
-   * flavors (only those in `from` when given: the flavors a product offers with its Mixed),
-   * less the plain Mixed cases open orders hold. A retired flavor's bottles don't count.
-   * Null when none of those flavors has a finished-goods row: unknown is not sold out.
+   * The flavors a plain Mixed case is made from: the switched-on ones its product offers, or
+   * any switched-on flavor for a wholesale case ('*') or a product that doesn't list its
+   * flavors. A retired flavor's bottles never go into one. Only flavors with a finished-goods
+   * row count.
    */
-  function bottlePool(s: BottleStock, from?: Set<string>): number | null {
-    let tracked = false;
-    let total = 0;
-    for (const [id, n] of Array.from(s.left.entries())) {
-      if (!s.active.has(id) || (from && !from.has(id))) continue;
-      tracked = true;
-      total += Math.max(0, n);
-    }
-    return tracked ? total - s.mixedHeld : null;
+  function mixedFlavorsOf(s: BottleStock, productId: string): string[] {
+    return Array.from(s.mixable.get(productId) ?? s.active).filter((id) => s.active.has(id));
   }
 
+  /** A set of flavors that can't cover what a cart asks of them; see mixedShortfall. */
+  type MixedShort = { flavors: Set<string>; products: Set<string>; left: number; asked: number };
+
   /**
-   * The flavors a cart's plain Mixed cases are made from: those their products offer, or
-   * every switched-on flavor when the cart has none (open orders' Mixed cases still draw on
-   * them) or one comes from a product that doesn't list its flavors.
+   * Whether the plain Mixed cases asked for can be made up from what's left, alongside the
+   * cart's cases of single flavors (each already checked against its own flavor). Each
+   * product's Mixed cases come only from the flavors it offers (review, 2026-12-07: two
+   * Mixed products borrowed each other's flavors while their cases shared one count). Open
+   * orders' Mixed cases come first, made up as far as what's left allows; a cart gets the rest.
+   *
+   * The test is the max-flow / min-cut one: for every set of Mixed demands, open and asked
+   * for, what the cart asks of the set's flavors (its Mixed cases in the set and its cases of
+   * those flavors) must not pass what those flavors hold beyond the open orders' share. Mixed
+   * demands with the same flavors count as one, so there are only a handful of sets. Null when
+   * everything fits; otherwise the set that runs shortest: its flavors, the products whose
+   * Mixed cases it holds, the cases of its flavors left for a cart, and what this cart asks.
    */
-  function mixedPoolFlavors(want: BottleWant, s: BottleStock): Set<string> | undefined {
-    if (want.mixedFrom.size === 0) return undefined;
-    const from = new Set<string>();
-    for (const productId of Array.from(want.mixedFrom)) {
-      const offered = s.mixable.get(productId);
-      if (!offered) return undefined;
-      offered.forEach((id) => from.add(id));
+  function mixedShortfall(wanted: BottleWant, s: BottleStock): MixedShort | null {
+    type Demand = { cases: number; flavors: string[]; products: string[]; open: boolean };
+    const byKey = new Map<string, Demand>();
+    const add = (cases: number, productId: string, open: boolean) => {
+      const flavorIds = mixedFlavorsOf(s, productId).sort();
+      // None of its flavors has a finished-goods row to count: unknown is not sold out.
+      if (cases <= 0 || flavorIds.length === 0) return;
+      const key = `${open ? 'open' : 'cart'}:${flavorIds.join(',')}`;
+      const d = byKey.get(key) ?? { cases: 0, flavors: flavorIds, products: [], open };
+      d.cases += cases;
+      d.products.push(productId);
+      byKey.set(key, d);
+    };
+    s.mixedHeld.forEach((cases, productId) => add(cases, productId, true));
+    wanted.mixed.forEach((cases, productId) => add(cases, productId, false));
+    const demands = Array.from(byKey.values());
+
+    const room = (ids: Set<string>) => Array.from(ids).reduce((t, id) => t + Math.max(0, s.left.get(id) ?? 0), 0);
+    const flavorsIn = (set: Demand[]) => new Set(set.flatMap((d) => d.flavors));
+    const cases = (set: Demand[]) => set.reduce((t, d) => t + d.cases, 0);
+    const setsOf = (all: Demand[]) => Array.from({ length: 2 ** all.length }, (_, bits) => all.filter((_, i) => Math.floor(bits / 2 ** i) % 2 === 1));
+
+    // How far the open orders' Mixed cases can be made up: over every set of them, the
+    // others in full plus what the set's flavors hold; the least of those.
+    const open = demands.filter((d) => d.open);
+    const openCases = cases(open);
+    const openMadeUp = Math.min(...setsOf(open).map((set) => openCases - cases(set) + room(flavorsIn(set))));
+
+    let shortest: MixedShort | null = null;
+    for (const set of setsOf(demands)) {
+      const flavorIds = flavorsIn(set);
+      const askedHere = set.filter((d) => !d.open);
+      const asked = cases(askedHere) + Array.from(flavorIds).reduce((t, id) => t + (wanted.cases.get(id) ?? 0), 0);
+      if (asked <= 0) continue;
+      const left = room(flavorIds) + (openCases - cases(set.filter((d) => d.open))) - openMadeUp;
+      if (asked <= left + 1e-9) continue;
+      // The set furthest short; of two as short, the one with fewer flavors says more.
+      const by = shortest ? asked - left - (shortest.asked - shortest.left) : 1;
+      if (by > 1e-9 || (Math.abs(by) <= 1e-9 && flavorIds.size < shortest!.flavors.size)) {
+        shortest = { flavors: flavorIds, products: new Set(askedHere.flatMap((d) => d.products)), left, asked };
+      }
     }
-    return from;
+    return shortest;
   }
 
   /** Bottle cases a cart line takes of each flavor: a split case is half a case of each. */
@@ -3229,18 +3269,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }
 
   /**
-   * Bottle cases a cart asks for: by flavor, and plain Mixed cases, which come out of the
-   * flavors their product offers (`mixedFrom`: the products they're on).
+   * Bottle cases a cart asks for: by flavor, and plain Mixed cases by the product they're on,
+   * since each product's come out of the flavors it offers.
    */
-  type BottleWant = { cases: Map<string, number>; mixed: number; mixedFrom: Set<string> };
-  const noBottles = (): BottleWant => ({ cases: new Map(), mixed: 0, mixedFrom: new Set() });
+  type BottleWant = { cases: Map<string, number>; mixed: Map<string, number> };
+  const noBottles = (): BottleWant => ({ cases: new Map(), mixed: new Map() });
 
   /** Add a bottle line to what a cart asks for. A plain Mixed case (no split) names no flavor. */
   function addBottleLine(into: BottleWant, mixedIds: Set<string>, productId: string, flavorId: string | null | undefined, splitFlavorId: string | null | undefined, quantity: number) {
-    if (flavorId && mixedIds.has(flavorId) && !splitFlavorId) {
-      into.mixed += quantity;
-      into.mixedFrom.add(productId);
-    } else addBottleCases(into.cases, flavorId, splitFlavorId, quantity);
+    if (flavorId && mixedIds.has(flavorId) && !splitFlavorId) into.mixed.set(productId, (into.mixed.get(productId) ?? 0) + quantity);
+    else addBottleCases(into.cases, flavorId, splitFlavorId, quantity);
   }
 
   /** Bottle cases already in a session's cart, leaving out one line when that line is being changed. */
@@ -3272,7 +3310,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   /**
    * Why the bottle cases asked for don't fit what's left, or null when they do: each
    * flavor against what's left of it, then the plain Mixed cases with every case of the
-   * flavors they're made from, against the bottles left of those flavors (bottlePool).
+   * flavors they're made from, against the bottles left of those flavors (mixedShortfall).
    */
   async function bottleShortfall(wanted: BottleWant, stock: BottleStock, inCartAlready?: BottleWant): Promise<{ message: string; name: string } | null> {
     const { left } = stock;
@@ -3287,20 +3325,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const only = `Only ${casesWord(remaining)} of ${name} ${remaining === 1 ? 'is' : 'are'} left in bottles`;
       return { name, message: already > 0 && already < n ? `${only}, and your cart already has ${casesWord(already)}.` : `${only}.` };
     }
-    // The cart's Mixed cases are made from the flavors their product offers; a cart with
-    // none is still held to what open orders' Mixed cases need of every switched-on flavor.
-    const from = mixedPoolFlavors(wanted, stock);
-    const poolLeft = bottlePool(stock, from);
-    if (poolLeft === null) return null;
-    const inPool = (id: string) => stock.active.has(id) && (!from || from.has(id));
-    const count = (w: BottleWant) => Array.from(w.cases.entries()).reduce((t, [id, n]) => t + (inPool(id) ? n : 0), 0) + w.mixed;
-    const asked = count(wanted);
-    const pool = Math.max(0, Math.floor(poolLeft));
-    if (asked <= pool) return null;
-    if (pool === 0) return { name: 'Mixed', message: wanted.mixed > 0 ? 'Mixed cases are sold out in bottles.' : 'Bottles are sold out.' };
+    // Each product's Mixed cases are made from the flavors it offers; a cart with none is
+    // still held to what open orders' Mixed cases need of the flavors they're made from.
+    const mixedShort = mixedShortfall(wanted, stock);
+    if (!mixedShort) return null;
+    const pool = Math.max(0, Math.floor(mixedShort.left + 1e-9));
+    if (pool === 0) return { name: 'Mixed', message: mixedShort.products.size > 0 ? 'Mixed cases are sold out in bottles.' : 'Bottles are sold out.' };
+    const count = (w: BottleWant) =>
+      Array.from(mixedShort.products).reduce((t, id) => t + (w.mixed.get(id) ?? 0), 0) +
+      Array.from(mixedShort.flavors).reduce((t, id) => t + (w.cases.get(id) ?? 0), 0);
     const already = inCartAlready ? count(inCartAlready) : 0;
-    const only = `Only ${casesWord(pool)} of bottles ${pool === 1 ? 'is' : 'are'} left across all flavors`;
-    return { name: 'Mixed', message: already > 0 && already < asked ? `${only}, and your cart already has ${casesWord(already)}.` : `${only}.` };
+    // Name the flavors when they're not all of them, leaving out those with none left.
+    const withSome = Array.from(mixedShort.flavors).filter((id) => (left.get(id) ?? 0) > 0);
+    const everyFlavor = Array.from(stock.active).every((id) => mixedShort.flavors.has(id));
+    const names = everyFlavor || withSome.length === 0
+      ? []
+      : (await db.select({ name: flavors.name }).from(flavors).where(inArray(flavors.id, withSome))).map((f) => f.name).sort();
+    const which = names.length === 0 ? 'bottles' : names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+    const only = `Only ${casesWord(pool)} of ${which} ${pool === 1 ? 'is' : 'are'} left ${names.length === 0 ? 'across all flavors' : 'in bottles'}`;
+    return { name: 'Mixed', message: already > 0 && already < mixedShort.asked ? `${only}, and your cart already has ${casesWord(already)}.` : `${only}.` };
   }
 
   // NEW SCHEMA - Retail Product management routes
@@ -3344,13 +3387,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // Only ACTIVE flavors can go into a mixed case; a retired one with a few
         // bottles left doesn't count (reviewer, 2026-09-15).
         const componentsInStock = Array.isArray(p.flavors) ? p.flavors.filter((f: any) => f.name !== 'Mixed' && f.isActive !== false && inStock(f)).length : 0;
-        // Bottle cases left of the switched-on flavors this product offers, once open Mixed
-        // cases are counted (review, 2026-12-07: retired flavors' bottles counted too).
-        const mixedPool = bottlePool(bottlesNow, bottlesNow.mixable.get(p.id));
+        // And one more Mixed case has to be possible from the switched-on flavors this product
+        // offers, after open orders (review, 2026-12-07: retired flavors' bottles counted, and
+        // other Mixed products' flavors).
+        const noMoreMixed = () => mixedShortfall({ cases: new Map(), mixed: new Map([[p.id, 1]]) }, bottlesNow) !== null;
         const flavorsMarked = Array.isArray(p.flavors)
           ? p.flavors.map((f: any) =>
               f.name === 'Mixed'
-                ? { ...f, soldOut: componentsInStock < 2 || (mixedPool !== null && mixedPool < 1) }
+                ? { ...f, soldOut: componentsInStock < 2 || noMoreMixed() }
                 : bottleStockByFlavor.has(f.id)
                   ? { ...f, soldOut: (bottleStockByFlavor.get(f.id) ?? 0) <= 0 }
                   : f
@@ -4184,7 +4228,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const inCart: BottleWant = bottles.sessionId
           ? await cartBottleCases(bottles.sessionId, mixedIds, bottles.replacingLineId)
           : noBottles();
-        const wanted: BottleWant = { cases: new Map(inCart.cases), mixed: inCart.mixed, mixedFrom: new Set(inCart.mixedFrom) };
+        const wanted: BottleWant = { cases: new Map(inCart.cases), mixed: new Map(inCart.mixed) };
         const single = product.productType === 'single-flavor';
         addBottleLine(wanted, mixedIds, product.id, single ? p.flavorId : selectedFlavorId, single ? null : splitFlavorId, bottles.quantity ?? 1);
         const short = await bottleShortfall(wanted, stock, inCart);
