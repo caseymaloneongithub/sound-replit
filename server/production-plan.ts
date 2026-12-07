@@ -43,6 +43,14 @@ const SETTINGS_ID = "default";
 const HISTORY_WEEKS = 8;
 const isDay = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d);
 
+/**
+ * Hold a cycle's tasks for the rest of the transaction: deploying a cycle, or taking it
+ * off, waits for any other doing either to commit (review, 2026-12-07).
+ */
+async function lockCycle(tx: { execute: (q: ReturnType<typeof sql>) => Promise<unknown> }, brewDate: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`production-plan:${brewDate}`}))`);
+}
+
 /** Everything the plan stands on, as of now. */
 async function loadInputs(): Promise<PlanInputs> {
   const today = breweryToday();
@@ -240,7 +248,9 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
       const lastDay = days.cans[days.cans.length - 1];
       const vesselRows = await db.select().from(vessels).where(eq(vessels.isActive, true));
       const vesselById = new Map(vesselRows.map((v) => [v.id, v]));
-      const flavorIds = new Set((await db.select({ id: flavors.id }).from(flavors)).map((f) => f.id));
+      // A saved line can name a flavor retired since it was saved (review, 2026-12-07): that
+      // would put a retired flavor back on the floor, so it's refused.
+      const flavorById = new Map((await db.select({ id: flavors.id, name: flavors.name, isActive: flavors.isActive }).from(flavors)).map((f) => [f.id, f]));
 
       // Every line has to make a task the checklists can take.
       const tasks = lines.map((l, i) => {
@@ -248,7 +258,9 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
         if (l.day < today) throw new HttpError(400, `A line falls on ${l.day}, which has passed.`);
         const from = vesselById.get(l.vesselId);
         if (!from) throw new HttpError(400, "A line names a tank that isn't on the map.");
-        if (!flavorIds.has(l.flavorId)) throw new HttpError(400, "A line names a flavor that doesn't exist.");
+        const flavor = flavorById.get(l.flavorId);
+        if (!flavor) throw new HttpError(400, "A line names a flavor that doesn't exist.");
+        if (!flavor.isActive) throw new HttpError(400, `${flavor.name} is retired. Change or take out its lines before putting the cycle on the tank map.`);
         if (l.kind === "brew" && from.kind !== "fermenter") throw new HttpError(400, `${from.name} isn't a fermenter.`);
         // A drain goes into a brite, or into kegs in the fridge (owner, 2026-12-04).
         const to = l.kind === "drain" && l.toVesselId ? vesselById.get(l.toVesselId) ?? null : null;
@@ -278,6 +290,9 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
       });
 
       const result = await db.transaction(async (tx) => {
+        // One deploy of a cycle at a time (review, 2026-12-07): two at once each read and
+        // replaced the same tasks, and both inserted a full set. Held until this commits.
+        await lockCycle(tx, brewDate);
         // A line already done is one with the same day, kind, tanks and flavor: a fermenter drained
         // into a brite and into the fridge the same day is two tasks.
         const key = (t: { dueDate: string; kind: string; vesselId: string | null; toVesselId: string | null; flavorId: string | null }) =>
@@ -324,6 +339,7 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
     if (!isDay(brewDate)) return res.status(400).json({ message: "That isn't a day." });
     try {
       const result = await db.transaction(async (tx) => {
+        await lockCycle(tx, brewDate);
         const removed = await tx.delete(floorTasks)
           .where(and(eq(floorTasks.planBrewDate, brewDate), isNull(floorTasks.doneAt)))
           .returning({ id: floorTasks.id });

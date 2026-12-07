@@ -440,6 +440,12 @@ function chargeFailure(error: unknown): StaffChargeFailure {
 
 function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer | null; onOpenChange: (o: boolean) => void }) {
   const { toast } = useToast();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
+  // An admin's "close it as not charged", asked to confirm first (review, 2026-12-07). The
+  // charge it was opened for stays set after it closes, so its wording holds while it fades.
+  const [closingCharge, setClosingCharge] = useState<ChargeAttempt | null>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [lines, setLines] = useState<OrderLine[]>([{ retailProductId: "", selectedFlavorId: "", quantity: 1 }]);
   const [pickupDate, setPickupDate] = useState("");
   const [notes, setNotes] = useState("");
@@ -547,6 +553,17 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
     onSuccess: (res, a) => chargeDone(res, a.id),
     onError: (e, a) => chargeNotDone(e, a.id),
   });
+  // An admin who has looked in Stripe and found no payment closes the charge. The server
+  // looks once more first, and a payment that turned up makes the order instead.
+  const closeCharge = useMutation({
+    mutationFn: async (a: ChargeAttempt): Promise<ChargeDone> => apiRequest("POST", `/api/retail/orders/charge-card/${a.id}/close`),
+    onSuccess: (res, a) => { setConfirmClose(false); chargeDone(res, a.id); },
+    onError: (e, a) => {
+      setConfirmClose(false);
+      chargeNotDone(e, a.id);
+      if (chargeFailure(e).problem === "not-charged") void cardsQuery.refetch();
+    },
+  });
 
   // A charge left open for this customer is the server's to remember, not this page's
   // (review, 2026-12-03): after a reload, or on another device, the dialog picks it up
@@ -587,7 +604,7 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
   });
   // Nothing in the form can change while a card is being charged, or while it isn't
   // known whether one was: the attempt is for the order exactly as it stood.
-  const busy = charge.isPending || check.isPending;
+  const busy = charge.isPending || check.isPending || closeCharge.isPending;
   const locked = create.isPending || busy || !!attempt;
   const unsettled = !!attempt && !busy;
   const cardNote = cardsQuery.isLoading
@@ -746,6 +763,11 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
 
         <DialogFooter>
           <Button variant="outline" onClick={() => close(false)} disabled={busy} data-testid="button-cancel-order">{unsettled ? "Close" : "Cancel"}</Button>
+          {attempt && failure?.problem === "needs-review" && isAdmin && !busy && (
+            <Button variant="outline" onClick={() => { setClosingCharge(attempt); setConfirmClose(true); }} data-testid="button-close-charge">
+              Close as not charged
+            </Button>
+          )}
           {attempt && !charge.isPending ? (
             // An open charge comes before anything else for this customer, whichever
             // way of paying is picked: check it. Checking never charges.
@@ -764,6 +786,27 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
             </Button>
           )}
         </DialogFooter>
+
+        <AlertDialog open={confirmClose} onOpenChange={(o) => { if (!closeCharge.isPending) setConfirmClose(o); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Close this charge as not charged?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Only after looking in the Stripe dashboard: no payment of {closingCharge ? dollars(closingCharge.cents) : "this amount"} to {closingCharge?.card ?? "the card"} from this customer since the charge was started. Closing it lets this customer be charged again. Stripe is checked once more before it closes.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={closeCharge.isPending}>Keep it open</AlertDialogCancel>
+              <AlertDialogAction
+                disabled={closeCharge.isPending}
+                onClick={(e) => { e.preventDefault(); if (closingCharge) closeCharge.mutate(closingCharge); }}
+                data-testid="button-confirm-close-charge"
+              >
+                {closeCharge.isPending ? "Closing…" : "Close as not charged"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
 
         <AlertDialog open={confirming} onOpenChange={setConfirming}>
           <AlertDialogContent>

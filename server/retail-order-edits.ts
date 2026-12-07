@@ -23,7 +23,7 @@ import { shippingBoxes } from "@shared/schema";
 import { packCans, type ShippingQuote } from "@shared/shipping-policy";
 import { getShippingSettings, isLabelPurchaseInFlight } from "./shipping";
 import type Stripe from "stripe";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
 import { recordEvent } from "./ops-events";
@@ -119,11 +119,13 @@ export async function withOpenOrderLocked<T>(
     if (!["pending", "ready_for_pickup", "packed"].includes(order.status)) throw new OrderEditError(400, "Only open orders can be edited");
     // A refund recorded but not yet settled was sized from the order as it
     // was; an edit now (say, a deposit going from $30 to $60) would make the
-    // settlement credit the wrong figure. Edits wait until it lands.
+    // settlement credit the wrong figure. Edits wait until it lands. A refund
+    // made in Stripe outside the app (kind 'stripe') never changes the totals,
+    // so its pending state doesn't hold edits up.
     const [inFlight] = await tx
       .select({ id: retailOrderRefunds.id })
       .from(retailOrderRefunds)
-      .where(and(eq(retailOrderRefunds.orderId, orderId), eq(retailOrderRefunds.status, "pending")));
+      .where(and(eq(retailOrderRefunds.orderId, orderId), eq(retailOrderRefunds.status, "pending"), ne(retailOrderRefunds.kind, "stripe")));
     if (inFlight) throw new OrderEditError(409, "A refund is in progress on this order — try again in a moment");
     const result = await fn(tx, order);
     const totals = await recomputeRetailOrderTotals(tx, order);
@@ -403,10 +405,12 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
       throw new OrderEditError(400, "This order wasn't paid by card through the site — refund it where it was paid");
     }
 
+    // The app's own refund still being settled. One made in Stripe outside the app
+    // (kind 'stripe') isn't the app's to settle, so it's never picked up here.
     const [pending] = await tx
       .select()
       .from(retailOrderRefunds)
-      .where(and(eq(retailOrderRefunds.orderId, orderId), eq(retailOrderRefunds.status, "pending")));
+      .where(and(eq(retailOrderRefunds.orderId, orderId), eq(retailOrderRefunds.status, "pending"), ne(retailOrderRefunds.kind, "stripe")));
     if (pending) return { row: pending, paymentIntentId: order.stripePaymentIntentId, reconciled: true };
 
     let amount: number;

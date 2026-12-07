@@ -543,6 +543,9 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
   const vessels = inputs.vessels;
   const checks = cycleChecks(brewDay, lines, inputs, settings, earlier);
   const deployed = !!saved?.deployedAt;
+  // Saved after it went on the tank map: the tank map still has the lines as deployed
+  // (review, 2026-12-07), so it stays possible to update it.
+  const savedSinceDeploy = deployed && !!saved && saved.updatedAt > saved.deployedAt!;
   const onTheseDays = inputs.otherTasks.filter((t) => allDays.includes(t.dueDate));
 
   const save = useMutation({
@@ -626,6 +629,7 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
   const britesUsed = new Set(lines.filter((l) => l.kind === "drain" && vessels.find((v) => v.id === l.toVesselId)?.kind === "brite").map((l) => l.toVesselId)).size;
   const packaged = lines.filter((l) => !fridgeIds.has(l.vesselId)).reduce((a, l) => a + lineGallonsOut(l), 0);
   const status = deployed && edited ? "Changed since it went on the tank map"
+    : savedSinceDeploy ? "Saved since it went on the tank map, not updated there yet"
     : deployed ? `On the tank map${tasks ? `, ${tasks.done} of ${tasks.total} done` : ""}`
       : edited ? "Changed, not saved" : proposed ? "Proposed" : "Saved";
 
@@ -644,7 +648,7 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
               </p>
             )}
           </div>
-          <Badge variant={deployed && !edited ? "default" : "secondary"} data-testid={`cycle-status-${brewDay}`}>{status}</Badge>
+          <Badge variant={deployed && !edited && !savedSinceDeploy ? "default" : "secondary"} data-testid={`cycle-status-${brewDay}`}>{status}</Badge>
         </div>
 
         {lines.length === 0 ? (
@@ -695,7 +699,7 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
           <Button variant="outline" disabled={busy || settingsDirty || (!edited && !proposed)} onClick={() => save.mutate()} data-testid={`button-save-${brewDay}`}>
             {save.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save
           </Button>
-          <Button disabled={busy || settingsDirty || lines.length === 0 || (deployed && !edited)} onClick={() => deploy.mutate()} data-testid={`button-deploy-${brewDay}`}>
+          <Button disabled={busy || settingsDirty || lines.length === 0 || (deployed && !edited && !savedSinceDeploy)} onClick={() => deploy.mutate()} data-testid={`button-deploy-${brewDay}`}>
             {deploy.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{deployed ? "Update the tank map" : "Deploy to the tank map"}
           </Button>
         </div>

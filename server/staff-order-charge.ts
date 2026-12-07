@@ -22,7 +22,10 @@
  *      2026-12-03: a second charge followed). A rejected retry says nothing about the
  *      original, so there are no retries: Stripe's own guidance for an outcome that
  *      isn't known is to retrieve the object and reconcile, with a local id in its
- *      metadata to match it by.
+ *      metadata to match it by. Finding no payment doesn't close an attempt either:
+ *      Stripe can finish a request whose answer was lost, so an attempt with no payment
+ *      after the wait stays open until an admin who has looked in Stripe closes it by
+ *      hand (closeStaffChargeNotCharged; review, 2026-12-07).
  *   5. Only a succeeded payment makes an order (finalizeStaffOrderCharge), in one
  *      transaction with the attempt row locked. The Stripe webhook calls the same
  *      function, so a charge whose answer was lost still gets its order. Whoever gets
@@ -90,10 +93,9 @@ const ASK_TIMEOUT_MS = 25_000;
 /** An attempt asked less than this long ago may still have its request in the air. Longer than the timeout above. */
 const IN_PROGRESS_MS = 35_000;
 /**
- * How long after an attempt was last touched Stripe is given to show a payment for it.
- * The attempt is touched just before its request goes and when that request is given
- * up on, so by this time the request has either been carried out, and the payment can
- * be read, or it never will be.
+ * How long after an attempt was last touched Stripe is given to show a payment for it
+ * before staff are asked to look in Stripe themselves. Past it, no payment still doesn't
+ * close the attempt: only an admin can, by hand (closeStaffChargeNotCharged).
  */
 const SETTLE_AFTER_MS = 2 * 60 * 1000;
 const OPEN: RetailStaffCharge["status"][] = ["pending", "uncertain"];
@@ -414,9 +416,8 @@ async function findPayment(attempt: RetailStaffCharge): Promise<Stripe.PaymentIn
  * Settle an attempt by looking, never by asking again. It reads the payment Stripe
  * has for the attempt and acts on that: an order for a payment that succeeded, a
  * closed attempt for one that didn't. When the look itself fails, nothing is learned
- * and nothing changes. When Stripe has no payment for it, the attempt stays open
- * until its request can no longer be in the air, and is then closed as never having
- * reached Stripe.
+ * and nothing changes. When Stripe has no payment for it, the attempt stays open; after
+ * the wait an admin is asked to look in Stripe and close it by hand.
  */
 export async function checkStaffCharge(attemptId: string, userId?: string): Promise<StaffChargeResult> {
   if (!stripe) return refuse(503, "invalid", "Card payments aren't set up on this server.");
@@ -445,16 +446,56 @@ export async function checkStaffCharge(attemptId: string, userId?: string): Prom
 
   const settleAt = attempt.updatedAt.getTime() + SETTLE_AFTER_MS;
   if (Date.now() < settleAt) {
-    return refuse(409, "uncertain", `Stripe has no payment for this charge so far. If there is still none after ${clock(new Date(settleAt))}, it never got there and nothing was charged. Check again then.`);
+    return refuse(409, "uncertain", `Stripe has no payment for this charge so far. Payments can take a little while to show. Check again after ${clock(new Date(settleAt))}.`);
   }
-  const message = "This charge never reached Stripe. Nothing was charged.";
+  // No payment after the wait still doesn't prove there will never be one: Stripe can
+  // finish a request whose answer was lost (review, 2026-12-07). So the attempt is never
+  // closed on its own. It stays open, and this customer can't be charged again, until an
+  // admin who has looked in Stripe closes it by hand (closeStaffChargeNotCharged).
+  return refuse(409, "needs-review", needsReviewMessage(attempt));
+}
+
+const needsReviewMessage = (attempt: RetailStaffCharge) =>
+  `Stripe still shows no payment for this charge of ${dollars(attempt.amountCents)} to ${attempt.cardLabel}, started ${clock(attempt.createdAt)}. ` +
+  "That most likely means it never got there, but it can't be proven from here, so it stays open and this customer can't be charged again yet. " +
+  "An admin can look in the Stripe dashboard for a payment from this customer since then, and if there is none, close it as not charged.";
+
+/**
+ * An admin closes an open attempt as not charged, after looking in Stripe themselves
+ * (review, 2026-12-07: an empty lookup doesn't prove the card wasn't charged). Stripe is
+ * read once more first: a payment that has turned up settles the attempt the usual way.
+ * Refused while the attempt's request could still be in the air.
+ */
+export async function closeStaffChargeNotCharged(attemptId: string, adminUserId: string): Promise<StaffChargeResult> {
+  if (!stripe) return refuse(503, "invalid", "Card payments aren't set up on this server.");
+  const [attempt] = await db.select().from(retailStaffCharges).where(eq(retailStaffCharges.id, attemptId));
+  if (!attempt) return refuse(404, "invalid", "That charge isn't on record. Nothing was charged by it.");
+  if (!OPEN.includes(attempt.status)) return checkStaffCharge(attemptId);
+  if (Date.now() < attempt.updatedAt.getTime() + SETTLE_AFTER_MS) {
+    return refuse(409, "uncertain", "This charge is too recent to close. Its request may still be on its way to Stripe. Check again in a couple of minutes.");
+  }
+  let intent: Stripe.PaymentIntent | null;
+  try {
+    intent = await findPayment(attempt);
+  } catch {
+    return refuse(502, "uncertain", "Stripe couldn't be reached for a last look, so nothing has changed. Try again in a moment.");
+  }
+  if (intent) return settle(attempt, intent);
+
+  const message = "Closed by an admin as not charged, after Stripe showed no payment for it.";
   const closed = await db.update(retailStaffCharges)
     .set({ status: "failed", failure: message, updatedAt: new Date() })
     .where(and(eq(retailStaffCharges.id, attempt.id), inArray(retailStaffCharges.status, OPEN)))
     .returning({ id: retailStaffCharges.id });
   // Settled by something else in the meantime (the webhook): report how it stands now.
-  if (closed.length === 0) return checkStaffCharge(attemptId, userId);
-  return refuse(409, "not-charged", message);
+  if (closed.length === 0) return checkStaffCharge(attemptId);
+  await recordEvent({
+    severity: "warn",
+    kind: "staff-order.charge-closed-by-hand",
+    message: `An admin closed a staff card charge of ${dollars(attempt.amountCents)} to ${attempt.cardLabel} as not charged; Stripe showed no payment for it.`,
+    detail: { attemptId: attempt.id, userId: attempt.userId, stripeCustomerId: attempt.stripeCustomerId, amountCents: attempt.amountCents, closedBy: adminUserId, startedAt: attempt.createdAt.toISOString() },
+  });
+  return refuse(409, "not-charged", "Closed as not charged. This customer can be charged again.");
 }
 
 /**

@@ -566,8 +566,10 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
     .sort((a, b) => b.out - a.out);
   for (const d of drains) {
     let left = d.out;
-    // A brite already taking this flavor, then an empty one.
-    const order = [...brites.filter((t) => briteUse.get(t.id)?.flavorId === d.flavorId), ...brites.filter((t) => !briteUse.has(t.id))];
+    // Empty brites only: the floor drains into a brite once, when it's empty, and refuses
+    // one already holding beer (review, 2026-12-07: two fermenters of a flavor were sent
+    // into one brite). A second batch takes another brite or goes into half-barrels.
+    const order = brites.filter((t) => !briteUse.has(t.id));
     for (const t of order) {
       if (left <= 0 || briteBudget < 10) break;
       const used = briteUse.get(t.id)?.gallons ?? 0;
@@ -675,6 +677,13 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
   const tanks = fermentersOn(brewDay, inputs, s, earlier);
   const gal = (n: number) => Math.round(n);
 
+  // A saved line can name a flavor retired (or without a Brew recipe) since it was saved
+  // (review, 2026-12-07). Putting the cycle on the tank map refuses a retired one.
+  const stale = lines.filter((l) => l.flavorId && !flavor.has(l.flavorId)).length;
+  if (stale > 0) {
+    problems.push(`${stale === 1 ? "A line names" : `${stale} lines name`} a flavor that's retired or has no Brew recipe. Change ${stale === 1 ? "it" : "them"} or take ${stale === 1 ? "it" : "them"} out.`);
+  }
+
   // Each brew: the tank it goes into, and the batch it makes there.
   const batches = new Map<string, { flavorId: string; batch: number }>();
   for (const l of lines.filter((x) => x.kind === "brew")) {
@@ -720,7 +729,20 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
 
   // What goes into each brite, against what is canned and kegged out of it.
   const into = new Map<string, number>();
-  for (const l of lines.filter((x) => x.kind === "drain" && x.toVesselId && v.get(x.toVesselId)?.kind === "brite")) into.set(l.toVesselId!, (into.get(l.toVesselId!) ?? 0) + (l.gallons ?? 0));
+  const fromTanks = new Map<string, Set<string>>();
+  for (const l of lines.filter((x) => x.kind === "drain" && x.toVesselId && v.get(x.toVesselId)?.kind === "brite")) {
+    into.set(l.toVesselId!, (into.get(l.toVesselId!) ?? 0) + (l.gallons ?? 0));
+    fromTanks.set(l.toVesselId!, new Set([...Array.from(fromTanks.get(l.toVesselId!) ?? []), l.vesselId]));
+  }
+  // The floor drains into a brite only when it's empty (review, 2026-12-07), so a second
+  // fermenter can't follow the first into it.
+  for (const [id, tanksIn] of Array.from(fromTanks.entries())) {
+    if (tanksIn.size > 1) {
+      const names = Array.from(tanksIn).map((t) => v.get(t)?.name ?? "a tank");
+      const list = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+      problems.push(`${v.get(id)?.name ?? "A brite"} is drained into from ${list}. A brite is drained into only when it's empty, so put the second batch in another brite or in half-barrels.`);
+    }
+  }
   for (const [id, gallons] of Array.from(into.entries())) {
     const brite = v.get(id);
     if (!brite) continue;

@@ -16,7 +16,7 @@
  * and shows in Site Events.
  */
 import type Stripe from "stripe";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { db } from "./db";
 import { retailOrderRefunds, retailOrders, wholesaleOrders } from "@shared/schema";
 import { recordEvent } from "./ops-events";
@@ -111,6 +111,11 @@ export async function recordOutsideRefund(refund: Stripe.Refund): Promise<void> 
     return;
   }
 
+  // A refund can still be on its way (Stripe: pending, or waiting on the customer) and can
+  // then fail (review, 2026-12-07). It's recorded as it stands; the customer hears about it
+  // once it has gone through, from here or from its refund.updated event (updateOutsideRefund).
+  const done = refund.status === "succeeded";
+
   // Once per refund: the idempotency key is unique, so a repeated event inserts nothing.
   const [recorded] = await db
     .insert(retailOrderRefunds)
@@ -120,27 +125,103 @@ export async function recordOutsideRefund(refund: Stripe.Refund): Promise<void> 
       amount: amount.toFixed(2),
       idempotencyKey: `stripe-refund:${refund.id}`,
       stripeRefundId: refund.id,
-      status: "done",
-      completedAt: new Date(),
+      status: done ? "done" : "pending",
+      completedAt: done ? new Date() : null,
     })
     .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
     .returning({ id: retailOrderRefunds.id });
   if (!recorded) return;
 
-  await db
-    .update(retailOrders)
-    .set({
-      notes: `${order.notes ? order.notes + " — " : ""}Refunded ${money(amount)} in Stripe (${new Date().toLocaleDateString("en-US")})`,
-      updatedAt: new Date(),
-    })
-    .where(eq(retailOrders.id, order.id));
-  console.log(`[REFUND] ${money(amount)} refunded in Stripe on ${order.orderNumber}, outside the app: ${refund.id}`);
+  if (done) {
+    await refundWentThrough(order, amount, refund.id);
+    return;
+  }
+  await noteOnOrder(order, `Refund of ${money(amount)} started in Stripe, not through yet (${new Date().toLocaleDateString("en-US")})`);
+  console.log(`[REFUND] ${money(amount)} refund started in Stripe on ${order.orderNumber}, still ${refund.status}: ${refund.id}`);
+  void recordEvent({
+    severity: "info",
+    kind: "refund.outside_app",
+    message: `${money(amount)} refund started in Stripe on ${order.orderNumber}, outside the app, and isn't through yet (${refund.status}). The customer is emailed when it goes through.`,
+    detail: { stripeRefundId: refund.id, status: refund.status },
+    ref: { type: "retail_order", id: order.id },
+  });
+}
+
+type OrderNote = { id: string; notes: string | null; orderNumber: string };
+
+async function noteOnOrder(order: OrderNote, line: string) {
+  // Read fresh: an earlier note may have been added since the order was loaded.
+  const [now] = await db.select({ notes: retailOrders.notes }).from(retailOrders).where(eq(retailOrders.id, order.id));
+  const notes = now?.notes ?? order.notes;
+  await db.update(retailOrders).set({ notes: `${notes ? notes + " — " : ""}${line}`, updatedAt: new Date() }).where(eq(retailOrders.id, order.id));
+}
+
+/** A refund made outside the app has gone through: note it, record it, email the customer. */
+async function refundWentThrough(order: OrderNote, amount: number, refundId: string) {
+  await noteOnOrder(order, `Refunded ${money(amount)} in Stripe (${new Date().toLocaleDateString("en-US")})`);
+  console.log(`[REFUND] ${money(amount)} refunded in Stripe on ${order.orderNumber}, outside the app: ${refundId}`);
   void recordEvent({
     severity: "warn",
     kind: "refund.outside_app",
     message: `${money(amount)} refunded in Stripe on ${order.orderNumber}, outside the app. The customer was emailed; the order's total and status weren't changed.`,
-    detail: { stripeRefundId: refund.id },
+    detail: { stripeRefundId: refundId },
     ref: { type: "retail_order", id: order.id },
   });
-  void emailRetailRefund({ orderId: order.id, amount, reason: "other", refundId: refund.id });
+  void emailRetailRefund({ orderId: order.id, amount, reason: "other", refundId });
+}
+
+/**
+ * Stripe's refund.updated and refund.failed events for a refund made outside the app
+ * (review, 2026-12-07). One that was pending and has gone through is marked done and the
+ * customer is emailed. One that failed or was canceled is marked failed and staff are told;
+ * if the customer had already been told it went through, that is an alert. The app's own
+ * refunds are left to the app.
+ */
+export async function updateOutsideRefund(refund: Stripe.Refund): Promise<void> {
+  const metadata = refund.metadata ?? {};
+  if (APP_REFUND_METADATA_KEYS.some((key) => metadata[key])) return;
+
+  const [row] = await db.select().from(retailOrderRefunds).where(eq(retailOrderRefunds.idempotencyKey, `stripe-refund:${refund.id}`));
+  if (!row) {
+    // Its refund.created was missed or came first as a failure: record it as it stands now.
+    if (refund.status !== "failed" && refund.status !== "canceled") await recordOutsideRefund(refund);
+    return;
+  }
+  const [order] = await db
+    .select({ id: retailOrders.id, notes: retailOrders.notes, orderNumber: retailOrders.orderNumber })
+    .from(retailOrders)
+    .where(eq(retailOrders.id, row.orderId));
+  if (!order) return;
+  const amount = Number(row.amount);
+
+  if (refund.status === "succeeded") {
+    // Only the change from pending to done counts, so a repeated event emails once.
+    const moved = await db.update(retailOrderRefunds)
+      .set({ status: "done", completedAt: new Date() })
+      .where(and(eq(retailOrderRefunds.id, row.id), eq(retailOrderRefunds.status, "pending")))
+      .returning({ id: retailOrderRefunds.id });
+    if (moved.length > 0) await refundWentThrough(order, amount, refund.id);
+    return;
+  }
+
+  if (refund.status === "failed" || refund.status === "canceled") {
+    const moved = await db.update(retailOrderRefunds)
+      .set({ status: "failed", completedAt: new Date() })
+      .where(and(eq(retailOrderRefunds.id, row.id), ne(retailOrderRefunds.status, "failed")))
+      .returning({ id: retailOrderRefunds.id });
+    if (moved.length === 0) return;
+    const told = row.status === "done";
+    const why = refund.failure_reason ? ` (${refund.failure_reason.replace(/_/g, " ")})` : "";
+    await noteOnOrder(order, `Stripe refund of ${money(amount)} ${refund.status === "canceled" ? "was canceled" : "failed"}${why}; the customer wasn't refunded`);
+    console.warn(`[REFUND] Stripe refund ${refund.id} on ${order.orderNumber} ${refund.status}${why}`);
+    void recordEvent({
+      severity: told ? "alert" : "warn",
+      kind: "refund.outside_app_failed",
+      message: told
+        ? `The ${money(amount)} refund made in Stripe on ${order.orderNumber} ${refund.status === "canceled" ? "was canceled" : "failed"}${why} after the customer was emailed that it went through. Contact the customer.`
+        : `The ${money(amount)} refund started in Stripe on ${order.orderNumber} ${refund.status === "canceled" ? "was canceled" : "failed"}${why}. The customer wasn't emailed about it.`,
+      detail: { stripeRefundId: refund.id, status: refund.status, failureReason: refund.failure_reason ?? null },
+      ref: { type: "retail_order", id: order.id },
+    });
+  }
 }

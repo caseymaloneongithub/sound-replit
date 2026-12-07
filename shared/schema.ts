@@ -326,11 +326,11 @@ export const opsEvents = pgTable("ops_events", {
 export const retailOrderRefunds = pgTable("retail_order_refunds", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => retailOrders.id),
-  kind: text("kind").notNull(), // 'overpayment' | 'deposit'
+  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app)
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
   idempotencyKey: text("idempotency_key").notNull().unique(),
   stripeRefundId: text("stripe_refund_id"),
-  status: text("status").notNull().default('pending'), // 'pending' | 'done'
+  status: text("status").notNull().default('pending'), // 'pending' | 'done' | 'failed' (a 'stripe' refund that failed)
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),

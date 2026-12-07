@@ -66,6 +66,10 @@ export type StaffChargeProblem =
   | "uncertain"
   | "in-progress"
   | "unsettled-earlier"
+  // Stripe still shows no payment after the wait. That doesn't prove the card wasn't
+  // charged (review, 2026-12-07), so the charge stays open until an admin who has looked
+  // in Stripe closes it by hand.
+  | "needs-review"
   | "total-changed"
   | "no-card"
   | "invalid";
@@ -76,7 +80,7 @@ export const unsettledMessage = (u: UnsettledCharge) =>
 
 /** The problems that leave a charge open: the page keeps it and offers Check again. */
 export const leavesChargeOpen = (problem: StaffChargeProblem) =>
-  problem === "uncertain" || problem === "in-progress" || problem === "unsettled-earlier";
+  problem === "uncertain" || problem === "in-progress" || problem === "unsettled-earlier" || problem === "needs-review";
 
 export type StaffChargeFailure = {
   message: string;
