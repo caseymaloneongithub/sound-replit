@@ -93,6 +93,13 @@ export default function FilingNumbers() {
               <dl className="space-y-3">
                 <Row label="Retailing gross (B&O retailing + retail sales)" hint={`${selected.retail.orders} retail orders`} value={fmt(selected.retail.gross)} testid="dor-retail-gross" />
                 <Row label="Wholesaling gross (B&O wholesaling)" hint={`${selected.wholesale.orders} invoices paid this month`} value={fmt(selected.wholesale.gross)} testid="dor-wholesale-gross" />
+                {/* The two gross lines added up (owner, 2026-12-07), summed in cents. */}
+                <Row
+                  label="Total gross (retailing + wholesaling)"
+                  value={fmt((Math.round(Number(selected.retail.gross) * 100) + Math.round(Number(selected.wholesale.gross) * 100)) / 100)}
+                  testid="dor-total-gross"
+                  total
+                />
                 <Row label="Retail sales tax collected" value={fmt(selected.retail.tax)} testid="dor-sales-tax" />
               </dl>
               {Number(selected.retail.deposits) > 0 && (
@@ -155,10 +162,10 @@ export default function FilingNumbers() {
   );
 }
 
-function Row({ label, hint, value, testid }: { label: string; hint?: string; value: string; testid: string }) {
+function Row({ label, hint, value, testid, total }: { label: string; hint?: string; value: string; testid: string; total?: boolean }) {
   return (
-    <div className="flex items-baseline justify-between gap-4">
-      <dt className="text-sm">
+    <div className={`flex items-baseline justify-between gap-4${total ? " border-t pt-3" : ""}`}>
+      <dt className={total ? "text-sm font-semibold" : "text-sm"}>
         {label}
         {hint && <span className="text-muted-foreground"> · {hint}</span>}
       </dt>
