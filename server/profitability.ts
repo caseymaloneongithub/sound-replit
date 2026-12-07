@@ -315,7 +315,11 @@ export async function recentActuals(since: Date, weeks: number): Promise<Project
     GROUP BY 1, 2`);
   const retail = await db.execute(sql`
     SELECT 'retail' AS channel, ${retailContainer} AS container,
-           SUM(i.quantity)::float8 AS units, SUM(i.quantity * i.unit_price)::float8 AS revenue
+           SUM(i.quantity)::float8 AS units,
+           -- A coupon code's discount (2026-12-07) is on the order, not the lines: each line
+           -- carries its share of it, so prices are what customers paid.
+           SUM(i.quantity * i.unit_price
+               * (1 - COALESCE(o.discount_amount, 0) / NULLIF(o.subtotal, 0)))::float8 AS revenue
     FROM retail_order_items_v2 i
     JOIN retail_orders o ON o.id = i.order_id
     JOIN retail_products rp ON rp.id = i.retail_product_id

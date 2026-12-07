@@ -56,6 +56,7 @@ import UserManagement from "@/pages/user-management";
 import AdminFlavors from "@/pages/admin-flavors";
 import AdminProfitability from "@/pages/admin-profitability";
 import AdminProductionPlan from "@/pages/admin-production-plan";
+import AdminCoupons from "@/pages/admin-coupons";
 import AdminRetailProducts from "@/pages/admin-retail-products";
 import AdminShipping from "@/pages/admin-shipping";
 import AdminWholesaleUnits from "@/pages/admin-wholesale-units";
@@ -174,6 +175,7 @@ function Router() {
       <AdminProtectedRoute path="/admin/email-campaign" component={AdminEmailCampaign} />
       <AdminProtectedRoute path="/admin/profitability" component={AdminProfitability} />
       <AdminProtectedRoute path="/admin/production-plan" component={AdminProductionPlan} />
+      <AdminProtectedRoute path="/admin/coupons" component={AdminCoupons} />
       <SuperAdminProtectedRoute path="/admin/users" component={UserManagement} />
       <SuperAdminProtectedRoute path="/admin/ops-events" component={AdminOpsEvents} />
       {/* The old /inventory hub duplicated the sidebar; the dashboard is the real front door. */}

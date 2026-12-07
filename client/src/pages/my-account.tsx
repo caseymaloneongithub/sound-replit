@@ -1164,12 +1164,32 @@ export default function MyAccount() {
                             ${Number(order.subtotal).toFixed(2)}
                           </span>
                         </div>
+                        {Number(order.discountAmount || 0) > 0 && (
+                          <div className="flex justify-between text-sm">
+                            <span className="text-muted-foreground">Discount{order.couponCode ? ` (${order.couponCode})` : ''}</span>
+                            <span data-testid={`text-discount-${order.id}`}>
+                              -${Number(order.discountAmount).toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                        {Number(order.shippingAmount || 0) > 0 && (
+                          <div className="flex justify-between text-sm">
+                            <span className="text-muted-foreground">Shipping &amp; handling</span>
+                            <span>${Number(order.shippingAmount).toFixed(2)}</span>
+                          </div>
+                        )}
                         {Number(order.taxAmount) > 0 && (
                           <div className="flex justify-between text-sm">
                             <span className="text-muted-foreground">Sales Tax</span>
                             <span data-testid={`text-tax-${order.id}`}>
                               ${Number(order.taxAmount).toFixed(2)}
                             </span>
+                          </div>
+                        )}
+                        {Number(order.depositAmount || 0) > 0 && (
+                          <div className="flex justify-between text-sm">
+                            <span className="text-muted-foreground">Refundable keg deposit</span>
+                            <span>${Number(order.depositAmount).toFixed(2)}</span>
                           </div>
                         )}
                         <div className="flex justify-between font-semibold text-lg border-t pt-2">

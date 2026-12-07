@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ArrowLeft, Loader2, LogIn, Store, Truck } from "lucide-react";
 import { frequencyLabel } from "@shared/subscription-frequency";
 import { formatShipDate } from "@shared/shipping-policy";
+import { normalizeCouponCode } from "@shared/retail-coupons";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -101,7 +102,12 @@ interface PaymentIntentResponse {
   // along to customer-info so the server can tie the two together.
   attemptId?: string;
   subtotal: number;
+  // The Subscribe & Save discount, subscriptions only.
   discountAmount?: number;
+  // A coupon code the server applied (owner, 2026-12-07): off the products, before tax.
+  couponCode?: string | null;
+  couponLabel?: string | null;
+  couponDiscount?: number;
   taxAmount: number;
   depositAmount: number;
   total: number;
@@ -127,6 +133,9 @@ type QuotePreview =
   | { status: 'ok'; shipping: ShippingSummary; taxAmount: number }
   | { status: 'error'; message: string };
 
+/** The server refused the coupon code (and changed nothing): its errors carry code "coupon_invalid". */
+const isCouponRefusal = (error: unknown) => /"code"\s*:\s*"coupon_invalid"/.test(String((error as any)?.message ?? ''));
+
 function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }: {
   paymentInfo: PaymentIntentResponse;
   isSubscription: boolean;
@@ -145,6 +154,19 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
   const [emailExists, setEmailExists] = useState(false);
   const [checkingEmail, setCheckingEmail] = useState(false);
   const [quote, setQuote] = useState<QuotePreview>({ status: 'idle' });
+  // A coupon code (owner, 2026-12-07): the box shows only while some code is live, and
+  // never for a subscription. `couponCode` is the code the server last priced the order with.
+  const [couponCode, setCouponCode] = useState<string | null>(null);
+  const [couponDraft, setCouponDraft] = useState("");
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [couponBusy, setCouponBusy] = useState(false);
+  const { data: couponsOn } = useQuery<{ available: boolean }>({
+    queryKey: ["/api/checkout/coupons-available"],
+    queryFn: () => apiRequest("GET", "/api/checkout/coupons-available"),
+    enabled: !isSubscription,
+    staleTime: 60_000,
+  });
+  const offerCoupon = !isSubscription && (!!couponsOn?.available || !!couponCode);
 
   const isLoggedIn = !!user;
   const canShip = !isSubscription && !!shippingOptions?.shippable;
@@ -229,6 +251,55 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
     }
   };
 
+  // Prices the one-time order on the server: the details, pickup or shipping, and the
+  // coupon code. The intent's amount and the snapshot the webhook checks both come from
+  // here, so the figures shown are the ones charged.
+  const priceCheckout = async (data: CustomerForm, code: string | null) => {
+    const paymentIntentId = paymentInfo.clientSecret.split('_secret_')[0];
+    const shipping = data.fulfillmentMethod === 'ship' && canShip;
+    const result = await apiRequest("POST", "/api/checkout/customer-info", {
+      customerName: data.customerName,
+      customerEmail: data.customerEmail,
+      customerPhone: data.customerPhone,
+      paymentIntentId,
+      attemptId: paymentInfo.attemptId,
+      flavorNotes: data.flavorNotes,
+      fulfillmentMethod: shipping ? 'ship' : 'pickup',
+      shipTo: shipping ? {
+        name: data.customerName,
+        address1: data.address,
+        address2: data.address2 || null,
+        city: data.city,
+        state: data.state,
+        zip: data.zipCode,
+        phone: data.customerPhone,
+      } : undefined,
+      couponCode: code,
+    });
+    if (result?.totals) {
+      onTotals(result.totals);
+      // The Payment Element was mounted against the old amount; wallets read it.
+      try { await elements?.fetchUpdates(); } catch { /* card fields don't need it */ }
+    }
+  };
+
+  // Apply a code, or take it off with null. A refused code changes nothing on the server.
+  const changeCoupon = async (typed: string | null) => {
+    if (!customerInfo) return;
+    const code = typed ? normalizeCouponCode(typed) : null;
+    setCouponBusy(true);
+    setCouponError(null);
+    try {
+      await priceCheckout(customerInfo, code);
+      setCouponCode(code);
+      if (code) setCouponDraft("");
+    } catch (error) {
+      setCouponError(apiErrorMessage(error, code ? "That code can't be used." : "Couldn't take the code off. Please try again."));
+    } finally {
+      setCouponBusy(false);
+    }
+  };
+
   const handleCustomerInfo = async (data: CustomerForm) => {
     try {
       // Account holders: checkout is also where the saved billing address gets edited,
@@ -252,33 +323,19 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
       }
 
       // For one-time purchases, store customer info with payment intent. Shipping
-      // is quoted and the intent re-priced server-side here; the returned totals
-      // replace the pickup figures shown so far.
-      const paymentIntentId = paymentInfo.clientSecret.split('_secret_')[0];
-      const shipping = data.fulfillmentMethod === 'ship' && canShip;
-
-      const result = await apiRequest("POST", "/api/checkout/customer-info", {
-        customerName: data.customerName,
-        customerEmail: data.customerEmail,
-        customerPhone: data.customerPhone,
-        paymentIntentId,
-        attemptId: paymentInfo.attemptId,
-        flavorNotes: data.flavorNotes,
-        fulfillmentMethod: shipping ? 'ship' : 'pickup',
-        shipTo: shipping ? {
-          name: data.customerName,
-          address1: data.address,
-          address2: data.address2 || null,
-          city: data.city,
-          state: data.state,
-          zip: data.zipCode,
-          phone: data.customerPhone,
-        } : undefined,
-      });
-      if (result?.totals) {
-        onTotals(result.totals);
-        // The Payment Element was mounted against the old amount; wallets read it.
-        try { await elements?.fetchUpdates(); } catch { /* card fields don't need it */ }
+      // is quoted, any coupon code applied and the intent re-priced server-side
+      // here; the returned totals replace the pickup figures shown so far.
+      try {
+        await priceCheckout(data, couponCode);
+      } catch (error) {
+        // A code that worked a moment ago and doesn't now (it ended or ran out, or the
+        // details changed): the order goes on without it, and the customer is told.
+        if (!couponCode || !isCouponRefusal(error)) throw error;
+        const why = apiErrorMessage(error, "That code can't be used.");
+        setCouponCode(null);
+        setCouponError(why);
+        await priceCheckout(data, null);
+        toast({ title: "Coupon code taken off", description: why });
       }
 
       setCustomerInfo(data);
@@ -668,6 +725,59 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
             Edit Information
           </Button>
         </div>
+        {offerCoupon && (
+          <div className="space-y-2" data-testid="section-coupon">
+            <Label htmlFor="couponCode">Coupon code</Label>
+            {couponCode ? (
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm">
+                <span>
+                  <span className="font-medium" data-testid="text-coupon-applied">{couponCode}</span>
+                  {paymentInfo.couponLabel ? <span className="text-muted-foreground"> · {paymentInfo.couponLabel}</span> : null}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-auto p-0"
+                  disabled={couponBusy || isProcessing}
+                  onClick={() => changeCoupon(null)}
+                  data-testid="button-remove-coupon"
+                >
+                  {couponBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Remove"}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <Input
+                  id="couponCode"
+                  value={couponDraft}
+                  onChange={(e) => { setCouponDraft(e.target.value); setCouponError(null); }}
+                  onKeyDown={(e) => {
+                    // Enter here applies the code; it must not submit the payment form.
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (couponDraft.trim() && !couponBusy) changeCoupon(couponDraft.trim());
+                    }
+                  }}
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  data-testid="input-coupon-code"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!couponDraft.trim() || couponBusy || isProcessing}
+                  onClick={() => changeCoupon(couponDraft.trim())}
+                  data-testid="button-apply-coupon"
+                >
+                  {couponBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Apply"}
+                </Button>
+              </div>
+            )}
+            {couponError && <p className="text-sm text-destructive" data-testid="text-coupon-error">{couponError}</p>}
+          </div>
+        )}
         <div className="space-y-2">
           <label className="text-sm font-medium">Payment</label>
           {/* Payment Element renders Apple Pay / Google Pay above the card fields on
@@ -702,7 +812,7 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
       <Button 
         type="submit" 
         className="w-full" 
-        disabled={!stripe || isProcessing}
+        disabled={!stripe || isProcessing || couponBusy}
         data-testid="button-complete-purchase"
       >
         {isProcessing ? 'Processing...' : `Pay $${paymentInfo.total.toFixed(2)}`}
@@ -1074,10 +1184,16 @@ export default function CartCheckout() {
                   <span className="text-muted-foreground">Subtotal</span>
                   <span data-testid="text-summary-subtotal">${paymentInfo.subtotal.toFixed(2)}</span>
                 </div>
-                {paymentInfo.discountAmount && paymentInfo.discountAmount > 0 && (
+                {(paymentInfo.discountAmount ?? 0) > 0 && (
                   <div className="flex justify-between text-sm text-green-600 dark:text-green-500">
                     <span>Subscription Discount</span>
-                    <span data-testid="text-summary-discount">-${paymentInfo.discountAmount.toFixed(2)}</span>
+                    <span data-testid="text-summary-discount">-${(paymentInfo.discountAmount ?? 0).toFixed(2)}</span>
+                  </div>
+                )}
+                {(paymentInfo.couponDiscount ?? 0) > 0 && (
+                  <div className="flex justify-between text-sm text-green-600 dark:text-green-500">
+                    <span>Discount{paymentInfo.couponCode ? ` (${paymentInfo.couponCode})` : ''}</span>
+                    <span data-testid="text-summary-coupon">-${(paymentInfo.couponDiscount ?? 0).toFixed(2)}</span>
                   </div>
                 )}
                 {paymentInfo.fulfillmentMethod === 'ship' && (

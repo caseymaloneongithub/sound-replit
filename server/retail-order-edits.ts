@@ -28,6 +28,7 @@ import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
 import { recordEvent } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
+import { couponDiscountCents } from "@shared/retail-coupons";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
  *  checkout and billing paths; an edited order is re-taxed at the same rate. */
@@ -79,6 +80,8 @@ export function overpaidAmount(order: Parameters<typeof effectiveAmountPaid>[0])
 
 export type OrderTotals = {
   subtotal: number;
+  /** A coupon code's money off the products (0 without one). */
+  discount: number;
   tax: number;
   deposit: number;
   total: number;
@@ -160,20 +163,33 @@ export async function recomputeRetailOrderTotals(tx: DbTx, order: OrderRow): Pro
   const lines = [...v2, ...legacy];
   const subtotal = lines.reduce((s, l) => s + Number(l.unitPrice) * l.quantity, 0);
   const noCharge = lines.length > 0 && lines.every((l) => Number(l.unitPrice) === 0);
-  const taxed = Number(order.taxAmount ?? 0) > 0;
-  // A shipped order was taxed at its destination's rate (Stripe Tax) on goods +
-  // shipping; reuse that effective rate so an edit doesn't re-tax it as Seattle.
-  const priorBase = Number(order.subtotal ?? 0) + Number(order.shippingAmount ?? 0);
-  const effectiveRate = order.fulfillmentMethod === 'ship' && priorBase > 0 ? Number(order.taxAmount ?? 0) / priorBase : RETAIL_TAX_RATE;
-  const tax = taxed ? (order.fulfillmentMethod === 'ship' ? (subtotal + Number(order.shippingAmount ?? 0)) * effectiveRate : subtotal * RETAIL_TAX_RATE) : 0;
-  const deposit = order.isSubscriptionOrder || order.depositRefundedAt
-    ? Number(order.depositAmount ?? 0)
-    : noCharge ? 0 : v2.reduce((s, l) => s + Number(l.depositEach ?? l.catalogueDeposit ?? 0) * l.quantity, 0);
+  // A coupon code (owner, 2026-12-07; shared/retail-coupons.ts) is worked out again on
+  // the new subtotal from the kind and value the order was charged under: a percent
+  // follows the lines, a dollar amount never comes to more than the products. It comes
+  // off before tax; deposits and shipping are never discounted.
+  const subtotalCents = Math.round(subtotal * 100);
+  const discountCents = order.couponKind && order.couponValue != null
+    ? couponDiscountCents(order.couponKind, Number(order.couponValue), subtotalCents)
+    : 0;
+  const discount = discountCents / 100;
+  const goodsCents = subtotalCents - discountCents;
+  // A web pickup order is always taxed, even one a code took down to nothing.
+  const taxed = Number(order.taxAmount ?? 0) > 0 || (!!order.couponKind && order.fulfillmentMethod !== 'ship');
   // Shipping & handling (owner, 2026-10-05) was quoted for the boxes at checkout
   // and stays as charged; an item edit never re-rates it. Its tax (Stripe Tax,
   // by destination) is folded into the stored tax rate implied by the order.
   const shipping = Number(order.shippingAmount ?? 0);
-  const total = subtotal + tax + deposit + shipping;
+  // A shipped order was taxed at its destination's rate (Stripe Tax) on goods +
+  // shipping; reuse that effective rate so an edit doesn't re-tax it as Seattle.
+  // Tax is rounded to the cent the way checkout rounds it.
+  const priorBase = Number(order.subtotal ?? 0) - Number(order.discountAmount ?? 0) + shipping;
+  const effectiveRate = order.fulfillmentMethod === 'ship' && priorBase > 0 ? Number(order.taxAmount ?? 0) / priorBase : RETAIL_TAX_RATE;
+  const taxBaseCents = order.fulfillmentMethod === 'ship' ? goodsCents + Math.round(shipping * 100) : goodsCents;
+  const tax = taxed ? Math.round(taxBaseCents * effectiveRate) / 100 : 0;
+  const deposit = order.isSubscriptionOrder || order.depositRefundedAt
+    ? Number(order.depositAmount ?? 0)
+    : noCharge ? 0 : v2.reduce((s, l) => s + Number(l.depositEach ?? l.catalogueDeposit ?? 0) * l.quantity, 0);
+  const total = subtotal - discount + tax + deposit + shipping;
 
   // A shipped order's box plan follows its lines (reviewer, 2026-10-06): an
   // edit that adds a case repacks the quote so the Monday labels are bought for
@@ -228,6 +244,7 @@ export async function recomputeRetailOrderTotals(tx: DbTx, order: OrderRow): Pro
     .update(retailOrders)
     .set({
       subtotal: subtotal.toFixed(2),
+      discountAmount: discount.toFixed(2),
       taxAmount: tax.toFixed(2),
       depositAmount: deposit.toFixed(2),
       totalAmount: total.toFixed(2),
@@ -240,6 +257,7 @@ export async function recomputeRetailOrderTotals(tx: DbTx, order: OrderRow): Pro
   const owed = money(Math.max(0, total - (order.depositRefundedAt ? deposit : 0)));
   return {
     subtotal: money(subtotal),
+    discount: money(discount),
     tax: money(tax),
     deposit: money(deposit),
     total: money(total),

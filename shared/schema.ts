@@ -569,6 +569,27 @@ export const deliveryRouteStops = pgTable("delivery_route_stops", {
   durationFromPrevious: integer("duration_from_previous"), // seconds
 });
 
+// Coupon codes for one-time retail orders (owner, 2026-12-07; scripts/migrate-retail-coupons.sql,
+// rules in shared/retail-coupons.ts). `value` is a percent for 'percent', dollars for 'amount'.
+// Dates are calendar days in the shop's zone; a code is used by the orders that carry its id.
+export const retailCoupons = pgTable("retail_coupons", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  code: text("code").notNull().unique(),
+  kind: text("kind").notNull(), // 'percent' | 'amount'
+  value: decimal("value", { precision: 10, scale: 2 }).notNull(),
+  isActive: boolean("is_active").notNull().default(true),
+  startsOn: date("starts_on", { mode: "string" }),
+  endsOn: date("ends_on", { mode: "string" }),
+  maxUses: integer("max_uses"),
+  oncePerCustomer: boolean("once_per_customer").notNull().default(false),
+  minSubtotal: decimal("min_subtotal", { precision: 10, scale: 2 }),
+  note: text("note"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  createdByUserId: varchar("created_by_user_id").references(() => users.id),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type RetailCoupon = typeof retailCoupons.$inferSelect;
+
 export const retailCheckoutSessions = pgTable("retail_checkout_sessions", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   sessionId: text("session_id").notNull(),
@@ -602,6 +623,13 @@ export const retailCheckoutSessions = pgTable("retail_checkout_sessions", {
   // details, so a paid intent this row doesn't name can still be matched to its own
   // checkout, never to a later one in the same browser session (reviewer, 2026-10-22).
   attemptId: varchar("attempt_id"),
+  // The coupon code the customer applied, as it priced the intent (owner, 2026-12-07). The
+  // webhook works the discount out again from the kind and value against the paid cart.
+  couponId: varchar("coupon_id"),
+  couponCode: text("coupon_code"),
+  couponKind: text("coupon_kind"),
+  couponValue: decimal("coupon_value", { precision: 10, scale: 2 }),
+  discountCents: integer("discount_cents").notNull().default(0),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -645,6 +673,14 @@ export const retailOrders = pgTable("retail_orders", {
   // effectiveAmountPaid(), which infers "paid in full at the current total"
   // from the Stripe ids; the first edit pins the value before totals move.
   amountPaid: decimal("amount_paid", { precision: 10, scale: 2 }),
+  // A coupon code (owner, 2026-12-07; shared/retail-coupons.ts). `subtotal` stays at list
+  // prices and `discountAmount` comes off it before tax; deposits and shipping are never
+  // discounted. The code's kind and value are kept so an edit works the discount out again.
+  couponId: varchar("coupon_id").references(() => retailCoupons.id),
+  couponCode: text("coupon_code"),
+  couponKind: text("coupon_kind"),
+  couponValue: decimal("coupon_value", { precision: 10, scale: 2 }),
+  discountAmount: decimal("discount_amount", { precision: 10, scale: 2 }).notNull().default('0'),
   stripePaymentIntentId: text("stripe_payment_intent_id").unique(),
   stripeCheckoutSessionId: text("stripe_checkout_session_id"),
   stripeInvoiceId: text("stripe_invoice_id").unique(),

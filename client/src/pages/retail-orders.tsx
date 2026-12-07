@@ -618,6 +618,18 @@ export default function RetailOrders() {
                                         <span className="text-muted-foreground">Subtotal:</span>
                                         <span>${Number(order.subtotal).toFixed(2)}</span>
                                       </div>
+                                      {Number(order.discountAmount || 0) > 0 && (
+                                        <div className="flex justify-between" data-testid={`text-order-discount-${order.id}`}>
+                                          <span className="text-muted-foreground">Discount{order.couponCode ? ` (${order.couponCode})` : ''}:</span>
+                                          <span>-${Number(order.discountAmount).toFixed(2)}</span>
+                                        </div>
+                                      )}
+                                      {Number(order.shippingAmount || 0) > 0 && (
+                                        <div className="flex justify-between">
+                                          <span className="text-muted-foreground">Shipping:</span>
+                                          <span>${Number(order.shippingAmount).toFixed(2)}</span>
+                                        </div>
+                                      )}
                                       <div className="flex justify-between">
                                         <span className="text-muted-foreground">Tax:</span>
                                         <span>${Number(order.taxAmount).toFixed(2)}</span>

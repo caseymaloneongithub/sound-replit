@@ -32,6 +32,8 @@ import { registerProfitabilityRoutes } from "./profitability";
 import { registerTankMapRoutes } from "./tank-map";
 import { registerFloorTaskRoutes } from "./floor-tasks";
 import { registerProductionPlanRoutes } from "./production-plan";
+import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFor, type AppliedCoupon } from "./retail-coupons";
+import { couponDiscountCents, MIN_CARD_CHARGE_CENTS } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import {
   frequencyToDays,
@@ -1618,6 +1620,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         orderNumber: order.orderNumber,
         status: order.status,
         subtotal: order.subtotal,
+        couponCode: order.couponCode,
+        discountAmount: order.discountAmount,
         taxAmount: order.taxAmount,
         totalAmount: order.totalAmount,
         pickupDate: order.pickupDate,
@@ -2377,7 +2381,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const retail = await pool.query(
         `select to_char(${pacific("order_date")}, 'YYYY-MM') as month,
                 count(*)::int as orders,
-                coalesce(sum(subtotal), 0)::text as gross,
+                -- Products as sold: list price less any coupon code's discount (2026-12-07).
+                coalesce(sum(subtotal - coalesce(discount_amount, 0)), 0)::text as gross,
                 coalesce(sum(tax_amount), 0)::text as tax,
                 coalesce(sum(deposit_amount), 0)::text as deposits
            from retail_orders
@@ -4460,6 +4465,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     // and re-prices the payment intent here, so the client's figures never count.
     fulfillmentMethod: z.enum(['pickup', 'ship']).optional(),
     shipTo: shipToSchema.optional(),
+    // A coupon code the customer applied (owner, 2026-12-07). Checked and priced here,
+    // like shipping: the server's figures are the ones charged.
+    couponCode: z.string().trim().max(64).optional().nullable(),
   });
 
   /** Subtotal and deposit (cents) of the ONE-TIME lines in a session's cart — the
@@ -4628,20 +4636,37 @@ export async function registerRoutes(app: Express): Promise<Server> {
         let shipDate: Date | null = null;
         let taxCalculationId: string | null = null;
         let computed: Record<string, unknown> | null = null;
+        let coupon: AppliedCoupon | null = null;
 
         if (paymentIntent && stripe && paymentIntent.status !== 'succeeded') {
           const cart = await oneTimeCartCents(sessionId);
+          // A coupon code (owner, 2026-12-07) comes off the products, and tax is charged
+          // on what's left. Keg deposits and shipping are never discounted. A code that
+          // can't be used ends the request here, before Stripe or the snapshot is touched.
+          coupon = validated.couponCode
+            ? await applyCoupon(validated.couponCode, { productsCents: cart.subtotalCents, email: validated.customerEmail })
+            : null;
+          const discountCents = coupon?.discountCents ?? 0;
+          const productsCents = cart.subtotalCents - discountCents;
+          const couponMeta = { couponCode: coupon?.code ?? '', discountAmount: (discountCents / 100).toFixed(2) };
+          const tooSmall = (amount: number) => {
+            if (coupon && amount < MIN_CARD_CHARGE_CENTS) {
+              throw new CouponError("With that code the order comes to less than $0.50, which is too small to charge to a card.");
+            }
+          };
+          const couponTotals = { couponCode: coupon?.code ?? null, couponLabel: coupon?.label ?? null, couponDiscount: discountCents / 100 };
           if (fulfillmentMethod === 'ship') {
             shipTo = validateShipTo(validated.shipTo!);
             const settings = await getShippingSettings();
             shippingQuote = await quoteShipping({ retailLines: shippingLinesOf(cart.retailItems), legacyLineCount: cart.legacyItems.length, to: shipTo, email: validated.customerEmail, settings });
             shippingCents = shippingQuote.totalCents;
             shipDate = new Date(shippingQuote.shipDate);
-            const tax = await calculateShippedOrderTax(stripe, { subtotalCents: cart.subtotalCents, shippingCents, to: shipTo, settings });
+            const tax = await calculateShippedOrderTax(stripe, { subtotalCents: productsCents, shippingCents, to: shipTo, settings });
             taxAmountCents = tax.taxCents;
             taxRateBps = tax.rateBps;
             taxCalculationId = tax.calculationId;
-            const amount = cart.subtotalCents + cart.depositCents + shippingCents + taxAmountCents;
+            const amount = productsCents + cart.depositCents + shippingCents + taxAmountCents;
+            tooSmall(amount);
             paymentIntent = await stripe.paymentIntents.update(paymentIntent.id, {
               amount,
               metadata: {
@@ -4652,27 +4677,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 taxRate: (taxRateBps / 10000).toString(),
                 taxSource: tax.source,
                 shipTo: `${shipTo.city}, ${shipTo.state} ${shipTo.zip}`,
+                ...couponMeta,
               },
             });
             computed = {
-              subtotal: cart.subtotalCents / 100, depositAmount: cart.depositCents / 100,
+              subtotal: cart.subtotalCents / 100, ...couponTotals, depositAmount: cart.depositCents / 100,
               shippingAmount: shippingCents / 100, taxAmount: taxAmountCents / 100, taxRateBps,
               total: amount / 100, fulfillmentMethod, shipping: quoteSummary(shippingQuote),
             };
           } else {
             const TAX_RATE = 0.1035;
-            const pickupTax = Math.round(cart.subtotalCents * TAX_RATE);
-            const amount = cart.subtotalCents + cart.depositCents + pickupTax;
+            const pickupTax = Math.round(productsCents * TAX_RATE);
+            const amount = productsCents + cart.depositCents + pickupTax;
             taxAmountCents = pickupTax;
             taxRateBps = Math.round(TAX_RATE * 10000);
-            if (paymentIntent.amount !== amount || paymentIntent.metadata.fulfillment === 'ship') {
+            tooSmall(amount);
+            if (paymentIntent.amount !== amount || paymentIntent.metadata.fulfillment === 'ship'
+              || (paymentIntent.metadata.couponCode ?? '') !== couponMeta.couponCode) {
               paymentIntent = await stripe.paymentIntents.update(paymentIntent.id, {
                 amount,
-                metadata: { ...paymentIntent.metadata, fulfillment: 'pickup', shippingAmount: '0.00', taxAmount: (pickupTax / 100).toFixed(2), taxRate: TAX_RATE.toString(), taxSource: 'flat', shipTo: '' },
+                metadata: { ...paymentIntent.metadata, fulfillment: 'pickup', shippingAmount: '0.00', taxAmount: (pickupTax / 100).toFixed(2), taxRate: TAX_RATE.toString(), taxSource: 'flat', shipTo: '', ...couponMeta },
               });
             }
             computed = {
-              subtotal: cart.subtotalCents / 100, depositAmount: cart.depositCents / 100,
+              subtotal: cart.subtotalCents / 100, ...couponTotals, depositAmount: cart.depositCents / 100,
               shippingAmount: 0, taxAmount: pickupTax / 100, taxRateBps, total: amount / 100, fulfillmentMethod, shipping: null,
             };
           }
@@ -4709,6 +4737,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
           shippingQuote: shippingQuote as any,
           shipDate,
           stripeTaxCalculationId: taxCalculationId,
+          couponId: coupon?.id ?? null,
+          couponCode: coupon?.code ?? null,
+          couponKind: coupon?.kind ?? null,
+          couponValue: coupon ? coupon.value.toFixed(2) : null,
+          discountCents: coupon?.discountCents ?? 0,
         };
         // The write alone is a transaction: a row lock on the intent's snapshot,
         // held for milliseconds.
@@ -4738,6 +4771,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json({ success: true, totals });
     } catch (error: any) {
       if (error instanceof ShippingError) return res.status(error.status).json({ message: error.message, code: error.code });
+      if (error instanceof CouponError) return res.status(error.status).json({ message: error.message, code: error.code });
       if (error.name === 'ZodError') return res.status(400).json({ message: "Please check your details and try again." });
       console.error("Error storing customer info:", error);
       res.status(500).json({ message: "Error storing customer info: " + error.message });
@@ -6238,7 +6272,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   recomputedSubtotalCents += priceInCents * item.quantity;
                 }
                 
-                // Add retail v2 cart items (no discounts for one-time purchases)
+                // Add retail v2 cart items at list price (a coupon code comes off the total below)
                 for (const item of retailItems) {
                   if (!item.retailProduct) {
                     console.error(`[WEBHOOK] Cart item ${item.id} missing retail product data`);
@@ -6269,6 +6303,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 const isShipped = checkoutSession.fulfillment_method === 'ship';
                 const shippingCents: number = isShipped ? (checkoutSession.shipping_cents || 0) : 0;
 
+                // A coupon code (owner, 2026-12-07), worked out again from the code's kind
+                // and value as the snapshot holds them, against the cart being paid for. It
+                // comes off the products before tax; deposits and shipping keep their price.
+                const couponKind: string | null = checkoutSession.coupon_id ? (checkoutSession.coupon_kind ?? null) : null;
+                const couponValue = couponKind ? Number(checkoutSession.coupon_value ?? 0) : 0;
+                const discountCents = couponKind ? couponDiscountCents(couponKind, couponValue, recomputedSubtotalCents) : 0;
+
                 // Calculate expected tax from stored rate for verification (tax on subtotal ONLY, not deposits)
                 let recomputedTaxCents = 0;
                 if (isShipped) {
@@ -6279,16 +6320,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   recomputedTaxCents = storedTaxAmountCents;
                 } else if (!isTaxExempt && storedTaxRateBps > 0) {
                   const taxRate = storedTaxRateBps / 10000; // Convert basis points to decimal
-                  recomputedTaxCents = Math.round(recomputedSubtotalCents * taxRate);
+                  recomputedTaxCents = Math.round((recomputedSubtotalCents - discountCents) * taxRate);
                 }
 
-                const recomputedTotalCents = recomputedSubtotalCents + recomputedTaxCents + recomputedDepositCents + shippingCents;
-                
-                // 🔒 SECURITY: Verify Stripe amount matches recomputed total (subtotal + tax + deposit)
+                const recomputedTotalCents = recomputedSubtotalCents - discountCents + recomputedTaxCents + recomputedDepositCents + shippingCents;
+
+                // 🔒 SECURITY: Verify Stripe amount matches recomputed total (subtotal - discount + tax + deposit + shipping)
                 if (Math.abs(paymentIntent.amount - recomputedTotalCents) > 1) {
                   console.error(`[WEBHOOK] Payment amount verification FAILED!`);
                   console.error(`[WEBHOOK] Stripe charged: ${paymentIntent.amount} cents`);
-                  console.error(`[WEBHOOK] Recomputed total: ${recomputedTotalCents} cents (subtotal: ${recomputedSubtotalCents}, tax: ${recomputedTaxCents}, deposit: ${recomputedDepositCents})`);
+                  console.error(`[WEBHOOK] Recomputed total: ${recomputedTotalCents} cents (subtotal: ${recomputedSubtotalCents}, discount: ${discountCents}, tax: ${recomputedTaxCents}, deposit: ${recomputedDepositCents})`);
                   console.error(`[WEBHOOK] Stored tax from checkout: ${storedTaxAmountCents} cents at ${storedTaxRateBps} bps, exempt: ${isTaxExempt}`);
                   console.error(`[WEBHOOK] This may indicate a tampering attempt or pricing mismatch`);
                   throw new Error('Payment amount verification failed - amount mismatch');
@@ -6309,8 +6350,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
                     order_number, user_id, customer_name, customer_email, customer_phone,
                     status, subtotal, tax_amount, deposit_amount, total_amount, stripe_payment_intent_id, is_subscription_order, notes,
                     fulfillment_method, ship_name, ship_address1, ship_address2, ship_city, ship_state, ship_zip, ship_phone,
-                    shipping_amount, shipping_quote, pickup_date, stripe_tax_calculation_id
-                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) RETURNING id`,
+                    shipping_amount, shipping_quote, pickup_date, stripe_tax_calculation_id,
+                    coupon_id, coupon_code, coupon_kind, coupon_value, discount_amount
+                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) RETURNING id`,
                   [
                     orderNumber,
                     checkoutSession.user_id,
@@ -6341,6 +6383,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
                     // early, which filed the order under the PREVIOUS board week.
                     isShipped ? ((checkoutSession.shipping_quote as ShippingQuote | null)?.shipDate ?? null) : null,
                     isShipped ? (checkoutSession.stripe_tax_calculation_id ?? null) : null,
+                    couponKind ? checkoutSession.coupon_id : null,
+                    couponKind ? checkoutSession.coupon_code : null,
+                    couponKind,
+                    couponKind ? couponValue.toFixed(2) : null,
+                    (discountCents / 100).toFixed(2),
                   ]
                 );
 
@@ -6460,6 +6507,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   orderNumber,
                   orderItems,
                   subtotal: recomputedSubtotalCents / 100,
+                  discount: discountCents > 0 ? { code: checkoutSession.coupon_code, amount: discountCents / 100 } : undefined,
                   taxAmount: recomputedTaxCents > 0 ? recomputedTaxCents / 100 : undefined,
                   depositAmount: recomputedDepositCents > 0 ? recomputedDepositCents / 100 : undefined,
                   total: recomputedTotalCents / 100,
@@ -6481,6 +6529,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                       orderDate: new Date(),
                       orderItems,
                       subtotal: recomputedSubtotalCents / 100,
+                      discount: discountCents > 0 ? { code: checkoutSession.coupon_code, amount: discountCents / 100 } : undefined,
                       taxAmount: recomputedTaxCents > 0 ? recomputedTaxCents / 100 : undefined,
                       depositAmount: recomputedDepositCents > 0 ? recomputedDepositCents / 100 : undefined,
                       total: recomputedTotalCents / 100,
@@ -10744,6 +10793,7 @@ If you have any questions, please don't hesitate to reach out!`,
         orderNumber: order.orderNumber,
         orderItems,
         subtotal: parseFloat(order.subtotal),
+        discount: receiptDiscountFor(order),
         taxAmount: order.taxAmount ? parseFloat(order.taxAmount) : undefined,
         // The keg deposit is part of the total; the original receipt showed it too.
         depositAmount: Number(order.depositAmount ?? 0) > 0 ? Number(order.depositAmount) : undefined,
@@ -11073,6 +11123,7 @@ If you have any questions, please don't hesitate to reach out!`,
         orderNumber: order.orderNumber,
         orderItems,
         subtotal: Number(order.subtotal),
+        discount: receiptDiscountFor(order),
         taxAmount: Number(order.taxAmount) > 0 ? Number(order.taxAmount) : undefined,
         depositAmount: Number(order.depositAmount ?? 0) > 0 ? Number(order.depositAmount) : undefined,
         total: Number(order.totalAmount),
@@ -14170,6 +14221,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerTankMapRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerFloorTaskRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
+  registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

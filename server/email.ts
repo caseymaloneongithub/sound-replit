@@ -612,6 +612,8 @@ interface OrderReceiptEmailParams {
   orderNumber: string;
   orderItems: Array<{ productName: string; quantity: number; unitPrice: string }>;
   subtotal: number;
+  // A coupon code (owner, 2026-12-07): taken off the subtotal before tax.
+  discount?: { code: string; amount: number };
   taxAmount?: number;
   // Refundable keg deposit included in the total (not taxed; returned with the keg).
   depositAmount?: number;
@@ -641,11 +643,13 @@ export async function sendOrderReceiptEmail(params: OrderReceiptEmailParams): Pr
     console.log('[EMAIL] Would send order receipt email to:', params.customerEmail);
     console.log('[EMAIL] Order number:', params.orderNumber);
     console.log(`[EMAIL] Items:\n${itemsList}`);
+    if (params.discount) console.log(`[EMAIL] Discount (${params.discount.code}):`, params.discount.amount);
     if (params.depositAmount) console.log('[EMAIL] Keg deposit:', params.depositAmount);
     console.log('[EMAIL] Total:', params.total);
     return;
   }
 
+  const discountLine = params.discount ? `\nDiscount (${params.discount.code}): -$${params.discount.amount.toFixed(2)}` : '';
   const taxLine = params.taxAmount ? `\nSales Tax: $${params.taxAmount.toFixed(2)}` : '';
   const depositLine = params.depositAmount ? `\nRefundable keg deposit: $${params.depositAmount.toFixed(2)} (no tax — refunded when the keg comes back)` : '';
   const shippingLine = params.shipping ? `\nShipping & handling: $${params.shipping.amount.toFixed(2)}` : '';
@@ -669,7 +673,7 @@ Order Number: ${params.orderNumber}
 Items:
 ${itemsList}
 
-Subtotal: $${params.subtotal.toFixed(2)}${shippingLine}${taxLine}${depositLine}
+Subtotal: $${params.subtotal.toFixed(2)}${discountLine}${shippingLine}${taxLine}${depositLine}
 Total: $${params.total.toFixed(2)}
 
 ${nextStepText}
@@ -705,6 +709,7 @@ Puget Sound Kombucha Co.
     
     <div style="text-align: right; margin-top: 24px; padding: 16px; background-color: ${BRAND_COLORS.backgroundGrey}; border-radius: 4px;">
       <p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Subtotal: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.subtotal.toFixed(2)}</strong></p>
+      ${params.discount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Discount (${params.discount.code}): <strong style="color: ${BRAND_COLORS.darkGrey};">-$${params.discount.amount.toFixed(2)}</strong></p>` : ''}
       ${params.shipping ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Shipping &amp; handling: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.shipping.amount.toFixed(2)}</strong></p>` : ''}
       ${params.taxAmount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Sales Tax: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.taxAmount.toFixed(2)}</strong></p>` : ''}
       ${params.depositAmount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Refundable keg deposit: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.depositAmount.toFixed(2)}</strong></p>` : ''}
@@ -874,6 +879,8 @@ interface RetailOrderAdminNotificationParams {
   orderDate: Date;
   orderItems: Array<{ productName: string; quantity: number; unitPrice: string }>;
   subtotal: number;
+  // A coupon code (owner, 2026-12-07): taken off the subtotal before tax.
+  discount?: { code: string; amount: number };
   taxAmount?: number;
   // Refundable keg deposit included in the total (not taxed; returned with the
   // keg). Left out, the total didn't add up (owner, 2026-09-28: "This email
@@ -940,6 +947,7 @@ Items:
 ${itemsText}
 
 Subtotal: $${params.subtotal.toFixed(2)}
+${params.discount ? `Discount (${params.discount.code}): -$${params.discount.amount.toFixed(2)}` : ''}
 ${params.taxAmount ? `Sales Tax: $${params.taxAmount.toFixed(2)}` : ''}
 ${params.depositAmount ? `Refundable keg deposit: $${params.depositAmount.toFixed(2)} (no tax — refunded when the keg comes back)` : ''}
 Total: $${params.total.toFixed(2)}
@@ -998,6 +1006,7 @@ Puget Sound Kombucha Co.
     
     <div style="text-align: right; padding: 16px; background-color: ${BRAND_COLORS.backgroundGrey}; border-radius: 4px;">
       <p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Subtotal: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.subtotal.toFixed(2)}</strong></p>
+      ${params.discount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Discount (${params.discount.code}): <strong style="color: ${BRAND_COLORS.darkGrey};">-$${params.discount.amount.toFixed(2)}</strong></p>` : ''}
       ${params.taxAmount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Sales Tax: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.taxAmount.toFixed(2)}</strong></p>` : ''}
       ${params.depositAmount ? `<p style="margin: 4px 0; color: ${BRAND_COLORS.mediumGrey};">Refundable keg deposit: <strong style="color: ${BRAND_COLORS.darkGrey};">$${params.depositAmount.toFixed(2)}</strong></p>` : ''}
       <p style="margin: 8px 0 0 0; font-size: 18px; color: ${BRAND_COLORS.black}; padding-top: 8px; border-top: 2px solid ${BRAND_COLORS.borderGrey};">Total: <strong>$${params.total.toFixed(2)}</strong></p>

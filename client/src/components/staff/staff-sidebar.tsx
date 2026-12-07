@@ -30,7 +30,7 @@ import {
   Send,
   Activity,
   Cylinder,
-  Navigation, Truck, TrendingUp } from "lucide-react";
+  Navigation, Truck, TrendingUp, TicketPercent } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { useNewContactCount } from "@/components/staff/contact-requests-panel";
 import { useOverdueChecklist } from "@/hooks/use-overdue-checklist";
@@ -120,6 +120,8 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
         { title: "Orders", href: "/retail/orders", icon: ShoppingCart },
         { title: "Customers", href: "/retail/customers", icon: Users },
         { title: "Subscriptions", href: "/retail/subscriptions", icon: Repeat },
+        // Codes for money off one-time web orders (owner, 2026-12-07): admins and up.
+        { title: "Coupon Codes", href: "/admin/coupons", icon: TicketPercent, adminOnly: true },
       ],
     },
     {
