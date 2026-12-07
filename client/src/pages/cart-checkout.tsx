@@ -108,6 +108,9 @@ interface PaymentIntentResponse {
   couponCode?: string | null;
   couponLabel?: string | null;
   couponDiscount?: number;
+  // A subscription's charge after the first, which a code for the first order never touches.
+  recurringTotal?: number;
+  recurringTaxAmount?: number;
   taxAmount: number;
   depositAmount: number;
   total: number;
@@ -154,19 +157,19 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
   const [emailExists, setEmailExists] = useState(false);
   const [checkingEmail, setCheckingEmail] = useState(false);
   const [quote, setQuote] = useState<QuotePreview>({ status: 'idle' });
-  // A coupon code (owner, 2026-12-07): the box shows only while some code is live, and
-  // never for a subscription. `couponCode` is the code the server last priced the order with.
+  // A coupon code (owner, 2026-12-07): the box shows only while a code is live for this kind
+  // of checkout, a one-time order or a new subscription's first order. `couponCode` is the
+  // code the server last priced the order with.
   const [couponCode, setCouponCode] = useState<string | null>(null);
   const [couponDraft, setCouponDraft] = useState("");
   const [couponError, setCouponError] = useState<string | null>(null);
   const [couponBusy, setCouponBusy] = useState(false);
-  const { data: couponsOn } = useQuery<{ available: boolean }>({
+  const { data: couponsOn } = useQuery<{ available: boolean; subscription?: boolean }>({
     queryKey: ["/api/checkout/coupons-available"],
     queryFn: () => apiRequest("GET", "/api/checkout/coupons-available"),
-    enabled: !isSubscription,
     staleTime: 60_000,
   });
-  const offerCoupon = !isSubscription && (!!couponsOn?.available || !!couponCode);
+  const offerCoupon = !!couponCode || (isSubscription ? !!couponsOn?.subscription : !!couponsOn?.available);
 
   const isLoggedIn = !!user;
   const canShip = !isSubscription && !!shippingOptions?.shippable;
@@ -283,6 +286,21 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
     }
   };
 
+  // A subscription's first charge with a code, as the server works it out; nothing is saved
+  // or charged until the customer pays. Taking the code off puts the regular figures back.
+  const priceFirstOrder = async (code: string | null, email: string) => {
+    if (!code) {
+      onTotals({
+        couponCode: null, couponLabel: null, couponDiscount: 0,
+        ...(paymentInfo.recurringTotal !== undefined ? { total: paymentInfo.recurringTotal } : {}),
+        ...(paymentInfo.recurringTaxAmount !== undefined ? { taxAmount: paymentInfo.recurringTaxAmount } : {}),
+      });
+      return;
+    }
+    const r = await apiRequest("POST", "/api/checkout/subscription-coupon", { code, email });
+    onTotals({ couponCode: r.couponCode, couponLabel: r.couponLabel, couponDiscount: r.couponDiscount, taxAmount: r.taxAmount, total: r.total });
+  };
+
   // Apply a code, or take it off with null. A refused code changes nothing on the server.
   const changeCoupon = async (typed: string | null) => {
     if (!customerInfo) return;
@@ -290,7 +308,8 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
     setCouponBusy(true);
     setCouponError(null);
     try {
-      await priceCheckout(customerInfo, code);
+      if (isSubscription) await priceFirstOrder(code, customerInfo.customerEmail);
+      else await priceCheckout(customerInfo, code);
       setCouponCode(code);
       if (code) setCouponDraft("");
     } catch (error) {
@@ -394,6 +413,8 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
           paymentMethodId: paymentMethod.id,
           ...(customerInfo.password && !isLoggedIn && { password: customerInfo.password }), // Only send password for non-logged-in users
           flavorNotes: customerInfo.flavorNotes,
+          // A code for the first order; the server checks it again before anything is made or charged.
+          couponCode,
         });
 
         // Clear cart and redirect to success page
@@ -485,9 +506,20 @@ function CheckoutForm({ paymentInfo, isSubscription, shippingOptions, onTotals }
         setLocation(`/checkout/success?payment_intent=${paymentIntent.id}`);
       }
     } catch (err: any) {
+      // A subscription code that stopped working (it ended or ran out): the server refused
+      // it before making or charging anything, so the code comes off and the customer can
+      // pay again at the regular price.
+      if (isSubscription && couponCode && isCouponRefusal(err)) {
+        const why = apiErrorMessage(err, "That code can't be used.");
+        await priceFirstOrder(null, customerInfo.customerEmail);
+        setCouponCode(null);
+        setCouponError(why);
+        toast({ title: "Coupon code taken off", description: `${why} Nothing was charged. Press Pay again to subscribe without it.`, variant: "destructive" });
+        return;
+      }
       toast({
         title: "Error",
-        description: err.message || "Something went wrong",
+        description: apiErrorMessage(err, "Something went wrong"),
         variant: "destructive",
       });
     } finally {
@@ -915,6 +947,9 @@ export default function CartCheckout() {
         taxAmount,
         depositAmount: 0, // No deposits for subscriptions
         total,
+        // Every charge after the first: a code for the first order never changes these.
+        recurringTotal: total,
+        recurringTaxAmount: taxAmount,
       });
       return;
     }
@@ -1242,8 +1277,9 @@ export default function CartCheckout() {
                       )
                     ).map((freq: any) => (
                       <li key={freq}>
-                        • You'll be charged <strong className="text-foreground">${paymentInfo.total.toFixed(2)}</strong>{" "}
+                        • You'll be charged <strong className="text-foreground">${(paymentInfo.recurringTotal ?? paymentInfo.total).toFixed(2)}</strong>{" "}
                         <strong className="text-foreground">{frequencyLabel(freq).toLowerCase()}</strong> until you cancel.
+                        {(paymentInfo.couponDiscount ?? 0) > 0 ? " The code only takes money off today's order." : ""}
                       </li>
                     ))}
                     <li>• Your card is charged on the Monday of each pickup week.</li>

@@ -1,7 +1,9 @@
 /**
  * Coupon codes (owner, 2026-12-07: "Can we add a coupon code for retail sales? Only visible
- * when a code is active."). Admins make codes that take a percent or a dollar amount off the
- * products in a one-time web order. The checkout shows its code box only while a code is live.
+ * when a code is active.", then "Can we decide which products the codes apply to? Can we have an
+ * option to have it apply to the first subscription order?"). Admins make codes that take a
+ * percent or a dollar amount off products, all or some of them, on one-time web orders, a new
+ * subscription's first order, or both. The checkout shows its code box only while a code is live.
  * Rules: shared/retail-coupons.ts; routes: server/retail-coupons.ts.
  */
 import { useState } from "react";
@@ -38,6 +40,10 @@ interface CouponRow {
   oncePerCustomer: boolean;
   minSubtotal: number | null;
   note: string | null;
+  /** The products it covers; null = all of them. */
+  productIds: string[] | null;
+  forOneTime: boolean;
+  forFirstSubscription: boolean;
   uses: number;
   discountGiven: number;
   state: CouponState;
@@ -46,7 +52,19 @@ interface CouponRow {
   deletable: boolean;
 }
 
+interface ProductChoice {
+  id: string;
+  label: string;
+  isActive: boolean;
+}
+
 const KEY = ["/api/admin/coupons"];
+
+/** Where a code works, in words. */
+function worksOn(c: { forOneTime: boolean; forFirstSubscription: boolean }): string {
+  if (c.forOneTime && c.forFirstSubscription) return "One-time orders and a new subscription's first order";
+  return c.forFirstSubscription ? "A new subscription's first order only" : "One-time orders only";
+}
 
 const day = (d: string) => format(parseISO(d), "MMM d, yyyy");
 const dollars = (n: number) => `$${n.toFixed(2).replace(/\.00$/, "")}`;
@@ -60,8 +78,10 @@ const STATE_STYLES: Record<CouponState, string> = {
 };
 
 /** The limits a code has, in words. */
-function limitsOf(c: CouponRow): string[] {
+function limitsOf(c: CouponRow, productNames: Map<string, string>): string[] {
   const out: string[] = [];
+  out.push(worksOn(c));
+  if (c.productIds) out.push(`Only ${c.productIds.map((id) => productNames.get(id) ?? "a product no longer listed").join(", ")}`);
   if (c.minSubtotal) out.push(`Orders of ${dollars(c.minSubtotal)} or more`);
   if (c.startsOn && c.endsOn) out.push(`${day(c.startsOn)} to ${day(c.endsOn)}`);
   else if (c.startsOn) out.push(`From ${day(c.startsOn)}`);
@@ -83,11 +103,16 @@ interface Draft {
   oncePerCustomer: boolean;
   minSubtotal: string;
   note: string;
+  /** Empty = every product. */
+  productIds: string[];
+  forOneTime: boolean;
+  forFirstSubscription: boolean;
 }
 
 const emptyDraft = (): Draft => ({
   id: null, code: "", kind: "percent", value: "", isActive: true, startsOn: "", endsOn: "",
   maxUses: "", oncePerCustomer: false, minSubtotal: "", note: "",
+  productIds: [], forOneTime: true, forFirstSubscription: false,
 });
 
 const draftOf = (c: CouponRow): Draft => ({
@@ -102,6 +127,9 @@ const draftOf = (c: CouponRow): Draft => ({
   oncePerCustomer: c.oncePerCustomer,
   minSubtotal: c.minSubtotal ? String(c.minSubtotal) : "",
   note: c.note ?? "",
+  productIds: c.productIds ?? [],
+  forOneTime: c.forOneTime,
+  forFirstSubscription: c.forFirstSubscription,
 });
 
 export default function AdminCoupons() {
@@ -109,7 +137,7 @@ export default function AdminCoupons() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [deleting, setDeleting] = useState<CouponRow | null>(null);
 
-  const list = useQuery<{ today: string; coupons: CouponRow[] }>({
+  const list = useQuery<{ today: string; coupons: CouponRow[]; products: ProductChoice[] }>({
     queryKey: KEY,
     queryFn: () => apiRequest("GET", "/api/admin/coupons"),
   });
@@ -132,6 +160,9 @@ export default function AdminCoupons() {
         oncePerCustomer: d.oncePerCustomer,
         minSubtotal: d.minSubtotal.trim() ? d.minSubtotal : null,
         note: d.note.trim() || null,
+        productIds: d.productIds.length ? d.productIds : null,
+        forOneTime: d.forOneTime,
+        forFirstSubscription: d.forFirstSubscription,
       };
       return d.id ? apiRequest("PATCH", `/api/admin/coupons/${d.id}`, body) : apiRequest("POST", "/api/admin/coupons", body);
     },
@@ -156,6 +187,8 @@ export default function AdminCoupons() {
   });
 
   const coupons = list.data?.coupons ?? [];
+  const products = list.data?.products ?? [];
+  const productNames = new Map(products.map((p) => [p.id, p.label]));
   const liveCount = coupons.filter((c) => c.state === "live").length;
 
   return (
@@ -165,9 +198,9 @@ export default function AdminCoupons() {
           <div>
             <h1 className="mb-1 text-2xl font-bold" data-testid="text-coupons-title">Coupon codes</h1>
             <p className="max-w-2xl text-muted-foreground">
-              Codes customers type at checkout for money off the products in a one-time order. Keg deposits, shipping and
-              subscriptions are never discounted, and sales tax is charged on the price after the discount. The code box shows at
-              checkout only while a code is live.
+              Codes customers type at checkout for money off products, on one-time orders, a new subscription's first order, or
+              both. Keg deposits, shipping and subscription renewals are never discounted, and sales tax is charged on the price
+              after the discount. The code box shows at checkout only while a code is live.
             </p>
           </div>
           <Button onClick={() => setDraft(emptyDraft())} data-testid="button-new-coupon">
@@ -208,7 +241,7 @@ export default function AdminCoupons() {
                   </thead>
                   <tbody>
                     {coupons.map((c) => {
-                      const limits = limitsOf(c);
+                      const limits = limitsOf(c, productNames);
                       return (
                         <tr key={c.id} className="border-b align-top last:border-0" data-testid={`row-coupon-${c.code}`}>
                           <td className="px-4 py-3">
@@ -265,6 +298,7 @@ export default function AdminCoupons() {
         {draft ? (
           <CouponDialog
             draft={draft}
+            products={products}
             saving={save.isPending}
             onChange={setDraft}
             onSave={() => save.mutate({ ...draft, code: normalizeCouponCode(draft.code) })}
@@ -294,8 +328,9 @@ export default function AdminCoupons() {
   );
 }
 
-function CouponDialog({ draft, saving, onChange, onSave }: {
+function CouponDialog({ draft, products, saving, onChange, onSave }: {
   draft: Draft;
+  products: ProductChoice[];
   saving: boolean;
   onChange: (d: Draft) => void;
   onSave: () => void;
@@ -312,7 +347,13 @@ function CouponDialog({ draft, saving, onChange, onSave }: {
           ? "A percent can't be more than 100."
           : draft.startsOn && draft.endsOn && draft.endsOn < draft.startsOn
             ? "The end date is before the start date."
-            : null;
+            : !draft.forOneTime && !draft.forFirstSubscription
+              ? "Choose where the code works."
+              : null;
+  const toggleProduct = (id: string, on: boolean) =>
+    set("productIds", on ? Array.from(new Set([...draft.productIds, id])) : draft.productIds.filter((p) => p !== id));
+  // On sale first; a product off sale shows only when the code already names it.
+  const shown = products.filter((p) => p.isActive || draft.productIds.includes(p.id));
 
   return (
     <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
@@ -392,6 +433,33 @@ function CouponDialog({ draft, saving, onChange, onSave }: {
           <Checkbox checked={draft.oncePerCustomer} onCheckedChange={(v) => set("oncePerCustomer", v === true)} data-testid="checkbox-coupon-once" />
           Once per customer, by email address
         </label>
+
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">Works on</legend>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={draft.forOneTime} onCheckedChange={(v) => set("forOneTime", v === true)} data-testid="checkbox-coupon-one-time" />
+            One-time orders
+          </label>
+          <label className="flex items-start gap-2 text-sm">
+            <Checkbox className="mt-0.5" checked={draft.forFirstSubscription} onCheckedChange={(v) => set("forFirstSubscription", v === true)} data-testid="checkbox-coupon-first-subscription" />
+            <span>A new subscription's first order <span className="text-muted-foreground">(later orders are full price)</span></span>
+          </label>
+        </fieldset>
+
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">Products</legend>
+          <p className="text-xs text-muted-foreground">
+            {draft.productIds.length === 0 ? "Every product. Tick products to limit the code to them." : `Only the ${draft.productIds.length === 1 ? "product" : `${draft.productIds.length} products`} ticked.`}
+          </p>
+          <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-md border p-2" data-testid="list-coupon-products">
+            {shown.length === 0 ? <p className="text-sm text-muted-foreground">No products.</p> : shown.map((p) => (
+              <label key={p.id} className="flex items-center gap-2 text-sm">
+                <Checkbox checked={draft.productIds.includes(p.id)} onCheckedChange={(v) => toggleProduct(p.id, v === true)} data-testid={`checkbox-coupon-product-${p.id}`} />
+                <span>{p.label}{p.isActive ? "" : <span className="text-muted-foreground"> · off sale</span>}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
 
         <div className="space-y-2">
           <Label htmlFor="coupon-note">Note for staff</Label>

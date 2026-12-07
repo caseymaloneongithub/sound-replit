@@ -33,7 +33,7 @@ import { registerTankMapRoutes } from "./tank-map";
 import { registerFloorTaskRoutes } from "./floor-tasks";
 import { registerProductionPlanRoutes } from "./production-plan";
 import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFor, type AppliedCoupon } from "./retail-coupons";
-import { couponDiscountCents, MIN_CARD_CHARGE_CENTS } from "@shared/retail-coupons";
+import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import {
   frequencyToDays,
@@ -4472,15 +4472,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   /** Subtotal and deposit (cents) of the ONE-TIME lines in a session's cart — the
    *  same arithmetic the payment-intent route uses, so a re-price agrees with it. */
-  async function oneTimeCartCents(sessionId: string): Promise<{ subtotalCents: number; depositCents: number; legacyItems: any[]; retailItems: any[] }> {
+  async function oneTimeCartCents(sessionId: string): Promise<{ subtotalCents: number; depositCents: number; legacyItems: any[]; retailItems: any[]; lines: CouponLine[] }> {
     const legacyItems = await storage.getCartItems(sessionId);
     const retailItems = await storage.getRetailCart(sessionId);
     let subtotalCents = 0;
     let depositCents = 0;
+    // Each line's product and cost, for a coupon code that names products (2026-12-07).
+    const lines: CouponLine[] = [];
     for (const item of legacyItems) {
       const pricing = await getProductPricing(item.productId);
       if (!pricing?.retailPrice) throw new Error(`Product ${item.productId} has no retail price`);
-      subtotalCents += Math.round(parseFloat(pricing.retailPrice) * 100) * item.quantity;
+      const cents = Math.round(parseFloat(pricing.retailPrice) * 100) * item.quantity;
+      subtotalCents += cents;
+      lines.push({ productId: null, cents });
     }
     for (const item of retailItems) {
       if (!item.retailProduct?.price) throw new Error(`Retail product ${item.retailProductId} has no price`);
@@ -4489,14 +4493,82 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const d = parseFloat(item.retailProduct.subscriptionDiscount.toString());
         if (isFinite(d) && d > 0) price = price * (1 - d / 100);
       }
-      subtotalCents += Math.round(price * 100) * item.quantity;
+      const cents = Math.round(price * 100) * item.quantity;
+      subtotalCents += cents;
+      lines.push({ productId: item.retailProductId, cents });
       if (!item.isSubscription && item.retailProduct.deposit) {
         const dep = parseFloat(item.retailProduct.deposit.toString());
         if (isFinite(dep) && dep > 0) depositCents += Math.round(dep * 100) * item.quantity;
       }
     }
-    return { subtotalCents, depositCents, legacyItems, retailItems };
+    return { subtotalCents, depositCents, legacyItems, retailItems, lines };
   }
+
+  /**
+   * A subscription cart's lines at the Subscribe & Save price, as signup prices them, and its
+   * delivery schedules: what a code for a new subscription's first order is checked against.
+   */
+  function subscriptionCartLines(retailItems: any[]) {
+    const items = retailItems.filter((i: any) => i.isSubscription);
+    const priced = items.map((i: any) => {
+      const base = parseFloat(i.retailProduct?.price ?? '0');
+      const off = i.retailProduct?.subscriptionDiscount ? Number(i.retailProduct.subscriptionDiscount) : 0;
+      return { productId: i.retailProductId as string, unitPrice: base * (1 - off / 100), quantity: Number(i.quantity) };
+    });
+    return {
+      priced,
+      lines: priced.map((l): CouponLine => ({ productId: l.productId, cents: Math.round(l.unitPrice * l.quantity * 100) })),
+      frequencies: new Set(items.map((i: any) => i.subscriptionFrequency || 'weekly')),
+    };
+  }
+
+  /**
+   * Check a code for a new subscription's first order (owner, 2026-12-07) against this cart,
+   * before anything is created or charged. One subscription per checkout: a cart that starts
+   * two (two delivery schedules) is refused, so one code is one order.
+   */
+  async function firstOrderCoupon(code: string, retailItems: any[], legacyItems: any[], email: string) {
+    if (legacyItems.some((i: any) => i.isSubscription)) {
+      throw new CouponError("That code can't be used on this subscription.");
+    }
+    const sub = subscriptionCartLines(retailItems);
+    if (sub.frequencies.size > 1) {
+      throw new CouponError("A code works on one subscription at a time. Please check out each delivery schedule separately.");
+    }
+    const coupon = await applyCoupon(code, { lines: sub.lines, email, use: 'first_subscription' });
+    const charge = firstSubscriptionCharge(sub.priced, coupon, 0.1035);
+    if (charge.amountInCents < MIN_CARD_CHARGE_CENTS) {
+      throw new CouponError("With that code the first order comes to less than $0.50, which is too small to charge to a card.");
+    }
+    return { coupon, charge };
+  }
+
+  // What a code does to a new subscription's first charge, for the checkout page to show. The
+  // signup prices it again when the customer pays; this changes nothing.
+  app.post("/api/checkout/subscription-coupon", async (req: any, res) => {
+    try {
+      const body = z.object({ code: z.string().trim().min(1).max(64), email: z.string().email() }).parse(req.body ?? {});
+      const sessionId = req.sessionID || "guest";
+      const retailItems = await storage.getRetailCart(sessionId);
+      const legacyItems = await storage.getCartItems(sessionId);
+      if (!retailItems.some((i: any) => i.isSubscription)) {
+        return res.status(400).json({ message: "There's no subscription in your cart.", code: 'coupon_invalid' });
+      }
+      const { coupon, charge } = await firstOrderCoupon(body.code, retailItems, legacyItems, body.email);
+      res.json({
+        couponCode: coupon.code,
+        couponLabel: coupon.label,
+        couponDiscount: charge.discount,
+        taxAmount: Math.round(charge.taxAmount * 100) / 100,
+        total: charge.amountInCents / 100,
+      });
+    } catch (error: any) {
+      if (error instanceof CouponError) return res.status(error.status).json({ message: error.message, code: error.code });
+      if (error.name === 'ZodError') return res.status(400).json({ message: "Please enter your email address and the code." });
+      console.error("Error checking a subscription coupon:", error);
+      res.status(500).json({ message: "Couldn't check that code. Please try again." });
+    }
+  });
 
   const shippingLinesOf = (retailItems: any[]) => retailItems.map((i: any) => ({
     quantity: i.quantity,
@@ -4644,7 +4716,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           // on what's left. Keg deposits and shipping are never discounted. A code that
           // can't be used ends the request here, before Stripe or the snapshot is touched.
           coupon = validated.couponCode
-            ? await applyCoupon(validated.couponCode, { productsCents: cart.subtotalCents, email: validated.customerEmail })
+            ? await applyCoupon(validated.couponCode, { lines: cart.lines, email: validated.customerEmail, use: 'one_time' })
             : null;
           const discountCents = coupon?.discountCents ?? 0;
           const productsCents = cart.subtotalCents - discountCents;
@@ -4741,6 +4813,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           couponCode: coupon?.code ?? null,
           couponKind: coupon?.kind ?? null,
           couponValue: coupon ? coupon.value.toFixed(2) : null,
+          couponProductIds: coupon?.productIds ?? null,
           discountCents: coupon?.discountCents ?? 0,
         };
         // The write alone is a transaction: a row lock on the intent's snapshot,
@@ -4957,6 +5030,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     zipCode: z.string().optional(),
     paymentMethodId: z.string(), // Stripe payment method ID from frontend
     password: z.string().min(6).optional(), // For new account creation
+    // A code for the new subscription's first order (owner, 2026-12-07).
+    couponCode: z.string().trim().max(64).optional().nullable(),
   });
 
   app.post("/api/checkout/create-subscription", async (req: any, res) => {
@@ -4995,10 +5070,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       if (!hasLegacySubscription && !hasRetailSubscription) {
-        return res.status(400).json({ 
-          message: "Cart must contain subscription items" 
+        return res.status(400).json({
+          message: "Cart must contain subscription items"
         });
       }
+
+      // A code for the first order (owner, 2026-12-07) is checked here, before an account,
+      // a Stripe customer or a charge exists: a refused code changes nothing.
+      const firstOrder = validated.couponCode
+        ? await firstOrderCoupon(validated.couponCode, retailItems, legacyItems, validated.customerEmail)
+        : null;
+      const firstCoupon = firstOrder?.coupon ?? null;
 
       // Get or create user
       let user = req.user;
@@ -5228,15 +5310,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
             // is a Stripe idempotency error), so recompute from the parked
             // subscription's own locked items — not from today's cart.
             const parkedItems = await db
-              .select({ quantity: retailSubscriptionItems.quantity, unitPriceAtSignup: retailSubscriptionItems.unitPriceAtSignup })
+              .select({ retailProductId: retailSubscriptionItems.retailProductId, quantity: retailSubscriptionItems.quantity, unitPriceAtSignup: retailSubscriptionItems.unitPriceAtSignup })
               .from(retailSubscriptionItems)
               .where(eq(retailSubscriptionItems.subscriptionId, uncertain.id));
-            const rSubtotal = parkedItems.reduce((s, it) => s + parseFloat(it.unitPriceAtSignup ?? '0') * it.quantity, 0);
-            const rTax = rSubtotal * 0.1035;
-            const rTotal = rSubtotal + rTax;
+            // Priced as the first attempt was, its code for the first order included (2026-12-07).
+            const parkedCoupon = uncertain.firstCouponId && uncertain.firstCouponKind
+              ? { code: uncertain.firstCouponCode ?? '', kind: uncertain.firstCouponKind, value: Number(uncertain.firstCouponValue ?? 0), productIds: uncertain.firstCouponProductIds ?? null }
+              : null;
+            const parkedCharge = firstSubscriptionCharge(
+              parkedItems.map((it) => ({ productId: it.retailProductId, unitPrice: parseFloat(it.unitPriceAtSignup ?? '0'), quantity: it.quantity })),
+              parkedCoupon,
+              0.1035,
+            );
+            const rSubtotal = parkedCharge.subtotal;
+            const rTax = parkedCharge.taxAmount;
+            const rTotal = parkedCharge.totalAmount;
+            const parkedCouponMeta: Record<string, string> = parkedCoupon
+              ? { couponCode: parkedCoupon.code, discountAmount: parkedCharge.discount.toFixed(2) }
+              : {};
             try {
               const reconciled = await stripe.paymentIntents.create({
-                amount: Math.round(rTotal * 100),
+                amount: parkedCharge.amountInCents,
                 currency: 'usd',
                 customer: uncertain.stripeCustomerId!,
                 payment_method: uncertain.stripePaymentMethodId!,
@@ -5248,6 +5342,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   subtotal: rSubtotal.toFixed(2),
                   taxAmount: rTax.toFixed(2),
                   totalAmount: rTotal.toFixed(2),
+                  ...parkedCouponMeta,
                 },
               }, { idempotencyKey: `retailsub_first_${uncertain.id}` });
               if (reconciled.status === 'succeeded' || reconciled.status === 'processing') {
@@ -5304,9 +5399,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
             pricedLines.push({ item, unitPrice });
             subtotal += unitPrice * item.quantity;
           }
-          const taxAmount = subtotal * TAX_RATE;
-          const totalAmount = subtotal + taxAmount;
-          const amountInCents = Math.round(totalAmount * 100);
+          // The first charge, less a code for the first order when one was given (owner,
+          // 2026-12-07). Without a code this is the same arithmetic as before.
+          const firstCharge = firstSubscriptionCharge(
+            pricedLines.map(({ item, unitPrice }) => ({ productId: item.retailProductId, unitPrice, quantity: item.quantity })),
+            firstCoupon,
+            TAX_RATE,
+          );
+          const { taxAmount, totalAmount, amountInCents } = firstCharge;
+          const firstCouponMeta: Record<string, string> = firstCoupon
+            ? { couponCode: firstCoupon.code, discountAmount: firstCharge.discount.toFixed(2) }
+            : {};
 
           // Calculate next charge date (for 2nd order) — advance from now for initial setup
           const normalizedNextPickupDate = normalizeToAllowedPickupDay(
@@ -5333,6 +5436,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
               stripePaymentMethodId: validated.paymentMethodId,
               processingLock: false,
               retryCount: 0,
+              // The code the first order is charged with: a retried signup prices with
+              // it, and the first order records it. Renewals never read it.
+              firstCouponId: firstCoupon?.id ?? null,
+              firstCouponCode: firstCoupon?.code ?? null,
+              firstCouponKind: firstCoupon?.kind ?? null,
+              firstCouponValue: firstCoupon ? firstCoupon.value.toFixed(2) : null,
+              firstCouponProductIds: firstCoupon?.productIds ?? null,
             })
             .returning();
 
@@ -5379,6 +5489,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 subtotal: subtotal.toFixed(2),
                 taxAmount: taxAmount.toFixed(2),
                 totalAmount: totalAmount.toFixed(2),
+                ...firstCouponMeta,
               },
             }, { idempotencyKey: `retailsub_first_${subscription.id}` });
           } catch (chargeError: any) {
@@ -5576,6 +5687,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         throw transactionError;
       }
     } catch (error: any) {
+      if (error instanceof CouponError) return res.status(error.status).json({ message: error.message, code: error.code });
       console.error("Error creating subscription:", error);
       if (error.name === 'ZodError') {
         return res.status(400).json({ message: "Invalid input: " + error.message });
@@ -6256,7 +6368,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 // 🔒 SECURITY: Recompute subtotal and deposit from locked cart items (don't trust client metadata)
                 let recomputedSubtotalCents = 0;
                 let recomputedDepositCents = 0; // Deposits are charged but NOT taxed
-                
+                // Each paid line's product and cost, for a code that names products (2026-12-07).
+                const paidLines: CouponLine[] = [];
+
                 // Add legacy cart items
                 for (const item of cartItems) {
                   const pricing = await getProductPricing(item.productId);
@@ -6270,6 +6384,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   }
                   const priceInCents = Math.round(parseFloat(pricing.retailPrice) * 100);
                   recomputedSubtotalCents += priceInCents * item.quantity;
+                  paidLines.push({ productId: null, cents: priceInCents * item.quantity });
                 }
                 
                 // Add retail v2 cart items at list price (a coupon code comes off the total below)
@@ -6284,7 +6399,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   }
                   const priceInCents = Math.round(parseFloat(item.retailProduct.price) * 100);
                   recomputedSubtotalCents += priceInCents * item.quantity;
-                  
+                  paidLines.push({ productId: item.retailProductId, cents: priceInCents * item.quantity });
+
                   // Add deposits (only for ONE-TIME purchases, not subscriptions, and not taxed)
                   if (!item.isSubscription && item.retailProduct.deposit) {
                     const depositInDollars = parseFloat(item.retailProduct.deposit.toString());
@@ -6308,7 +6424,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
                 // comes off the products before tax; deposits and shipping keep their price.
                 const couponKind: string | null = checkoutSession.coupon_id ? (checkoutSession.coupon_kind ?? null) : null;
                 const couponValue = couponKind ? Number(checkoutSession.coupon_value ?? 0) : 0;
-                const discountCents = couponKind ? couponDiscountCents(couponKind, couponValue, recomputedSubtotalCents) : 0;
+                const couponProductIds: string[] | null = couponKind && Array.isArray(checkoutSession.coupon_product_ids) && checkoutSession.coupon_product_ids.length > 0
+                  ? checkoutSession.coupon_product_ids
+                  : null;
+                const discountCents = couponKind
+                  ? couponDiscountCents(couponKind, couponValue, couponEligibleCents(paidLines, couponProductIds))
+                  : 0;
 
                 // Calculate expected tax from stored rate for verification (tax on subtotal ONLY, not deposits)
                 let recomputedTaxCents = 0;
@@ -6351,8 +6472,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
                     status, subtotal, tax_amount, deposit_amount, total_amount, stripe_payment_intent_id, is_subscription_order, notes,
                     fulfillment_method, ship_name, ship_address1, ship_address2, ship_city, ship_state, ship_zip, ship_phone,
                     shipping_amount, shipping_quote, pickup_date, stripe_tax_calculation_id,
-                    coupon_id, coupon_code, coupon_kind, coupon_value, discount_amount
-                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) RETURNING id`,
+                    coupon_id, coupon_code, coupon_kind, coupon_value, discount_amount, coupon_product_ids
+                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) RETURNING id`,
                   [
                     orderNumber,
                     checkoutSession.user_id,
@@ -6388,6 +6509,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
                     couponKind,
                     couponKind ? couponValue.toFixed(2) : null,
                     (discountCents / 100).toFixed(2),
+                    couponProductIds,
                   ]
                 );
 

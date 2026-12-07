@@ -316,10 +316,16 @@ export async function recentActuals(since: Date, weeks: number): Promise<Project
   const retail = await db.execute(sql`
     SELECT 'retail' AS channel, ${retailContainer} AS container,
            SUM(i.quantity)::float8 AS units,
-           -- A coupon code's discount (2026-12-07) is on the order, not the lines: each line
-           -- carries its share of it, so prices are what customers paid.
-           SUM(i.quantity * i.unit_price
-               * (1 - COALESCE(o.discount_amount, 0) / NULLIF(o.subtotal, 0)))::float8 AS revenue
+           -- A coupon code's discount (2026-12-07) is on the order, not the lines: each line it
+           -- covered carries its share, so prices are what customers paid. A code that named
+           -- products covered only those lines.
+           SUM(i.quantity * i.unit_price - COALESCE(CASE
+             WHEN COALESCE(o.discount_amount, 0) = 0 THEN 0
+             WHEN o.coupon_product_ids IS NULL THEN i.quantity * i.unit_price * o.discount_amount / NULLIF(o.subtotal, 0)
+             WHEN i.retail_product_id = ANY(o.coupon_product_ids) THEN i.quantity * i.unit_price * o.discount_amount
+               / NULLIF((SELECT SUM(e.quantity * e.unit_price) FROM retail_order_items_v2 e
+                         WHERE e.order_id = o.id AND e.retail_product_id = ANY(o.coupon_product_ids)), 0)
+             ELSE 0 END, 0))::float8 AS revenue
     FROM retail_order_items_v2 i
     JOIN retail_orders o ON o.id = i.order_id
     JOIN retail_products rp ON rp.id = i.retail_product_id

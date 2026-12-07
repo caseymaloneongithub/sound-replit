@@ -396,6 +396,13 @@ export const retailSubscriptions = pgTable("retail_subscriptions", {
   startDate: timestamp("start_date").notNull().defaultNow(),
   nextDeliveryDate: timestamp("next_delivery_date"),
   cancelledAt: timestamp("cancelled_at"),
+  // The coupon code the FIRST order was charged with (owner, 2026-12-07), kept so a retried
+  // signup charges the same amount and the first order records it. Renewals never use it.
+  firstCouponId: varchar("first_coupon_id").references((): AnyPgColumn => retailCoupons.id),
+  firstCouponCode: text("first_coupon_code"),
+  firstCouponKind: text("first_coupon_kind"),
+  firstCouponValue: decimal("first_coupon_value", { precision: 10, scale: 2 }),
+  firstCouponProductIds: text("first_coupon_product_ids").array(),
   updatedAt: timestamp("updated_at").defaultNow().$onUpdateFn(() => new Date()),
 });
 
@@ -584,6 +591,11 @@ export const retailCoupons = pgTable("retail_coupons", {
   oncePerCustomer: boolean("once_per_customer").notNull().default(false),
   minSubtotal: decimal("min_subtotal", { precision: 10, scale: 2 }),
   note: text("note"),
+  // The retail products it takes money off; null = all of them (owner, 2026-12-07).
+  productIds: text("product_ids").array(),
+  // Where it works: one-time orders, a new subscription's first order, or both.
+  forOneTime: boolean("for_one_time").notNull().default(true),
+  forFirstSubscription: boolean("for_first_subscription").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -629,6 +641,7 @@ export const retailCheckoutSessions = pgTable("retail_checkout_sessions", {
   couponCode: text("coupon_code"),
   couponKind: text("coupon_kind"),
   couponValue: decimal("coupon_value", { precision: 10, scale: 2 }),
+  couponProductIds: text("coupon_product_ids").array(),
   discountCents: integer("discount_cents").notNull().default(0),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
@@ -680,6 +693,8 @@ export const retailOrders = pgTable("retail_orders", {
   couponCode: text("coupon_code"),
   couponKind: text("coupon_kind"),
   couponValue: decimal("coupon_value", { precision: 10, scale: 2 }),
+  // The products the code covered (null = all), so an edit takes it off the same lines.
+  couponProductIds: text("coupon_product_ids").array(),
   discountAmount: decimal("discount_amount", { precision: 10, scale: 2 }).notNull().default('0'),
   stripePaymentIntentId: text("stripe_payment_intent_id").unique(),
   stripeCheckoutSessionId: text("stripe_checkout_session_id"),

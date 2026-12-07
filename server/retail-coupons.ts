@@ -1,8 +1,9 @@
 /**
- * Coupon codes for one-time retail orders (owner, 2026-12-07: "Can we add a coupon code for
- * retail sales? Only visible when a code is active."). The rules are shared/retail-coupons.ts;
- * this is the database side: checking a code a customer typed, whether the checkout should
- * offer the code box at all, and the admin page's routes.
+ * Coupon codes for retail orders (owner, 2026-12-07: "Can we add a coupon code for retail
+ * sales? Only visible when a code is active.", then "Can we decide which products the codes
+ * apply to? Can we have an option to have it apply to the first subscription order?"). The
+ * rules are shared/retail-coupons.ts; this is the database side: checking a code a customer
+ * typed, whether the checkout should offer the code box at all, and the admin page's routes.
  *
  * A code is used by every order that carries its id and isn't cancelled or deleted; that is
  * what its use limit and "once per customer" count. Two checkouts racing for a code's last use
@@ -13,16 +14,19 @@ import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { formatInTimeZone } from "date-fns-tz";
 import { z } from "zod";
 import { db } from "./db";
-import { retailCoupons, retailOrders, type RetailCoupon } from "@shared/schema";
+import { flavors, retailCoupons, retailOrders, retailProducts, type RetailCoupon } from "@shared/schema";
 import {
   COUPON_CODE_PATTERN,
   COUPON_STATE_LABELS,
   COUPON_TIME_ZONE,
   couponDiscountCents,
+  couponEligibleCents,
   couponLabel,
   couponState,
   normalizeCouponCode,
   type CouponKind,
+  type CouponLine,
+  type CouponUse,
 } from "@shared/retail-coupons";
 
 /** A code that can't be used, with the sentence the customer sees. */
@@ -42,6 +46,8 @@ export interface AppliedCoupon {
   kind: CouponKind;
   value: number;
   label: string;
+  /** The products it covers; null = every product. */
+  productIds: string[] | null;
   discountCents: number;
 }
 
@@ -58,21 +64,22 @@ async function usesOf(ids: string[]): Promise<Map<string, number>> {
   return new Map(rows.map((r) => [r.id as string, Number(r.n)]));
 }
 
-/** Is any code live today? Only then does the checkout show the code box. */
-export async function couponsAvailable(): Promise<boolean> {
+/** Is any code live today, for a one-time order and for a new subscription? The checkout shows the box only then. */
+export async function couponsAvailable(): Promise<{ oneTime: boolean; firstSubscription: boolean }> {
   const on = await db.select().from(retailCoupons).where(eq(retailCoupons.isActive, true));
-  if (on.length === 0) return false;
+  if (on.length === 0) return { oneTime: false, firstSubscription: false };
   const uses = await usesOf(on.map((c) => c.id));
   const today = shopToday();
-  return on.some((c) => couponState(c, uses.get(c.id) ?? 0, today) === "live");
+  const live = on.filter((c) => couponState(c, uses.get(c.id) ?? 0, today) === "live");
+  return { oneTime: live.some((c) => c.forOneTime), firstSubscription: live.some((c) => c.forFirstSubscription) };
 }
 
 /**
- * The code a customer typed, checked against a cart whose products come to `productsCents`
- * (list prices, before any discount). `email` is the customer's, for a once-per-customer code.
- * Throws CouponError with the reason when the code can't be used.
+ * The code a customer typed, checked against the lines it would be used on (list prices, or
+ * the subscription price for a new subscription, before any code). `email` is the customer's,
+ * for a once-per-customer code. Throws CouponError with the reason when the code can't be used.
  */
-export async function applyCoupon(raw: string, opts: { productsCents: number; email?: string | null }): Promise<AppliedCoupon> {
+export async function applyCoupon(raw: string, opts: { lines: CouponLine[]; email?: string | null; use: CouponUse }): Promise<AppliedCoupon> {
   const code = normalizeCouponCode(raw);
   if (!COUPON_CODE_PATTERN.test(code)) throw new CouponError("That code isn't valid.");
   const [coupon] = await db.select().from(retailCoupons).where(eq(retailCoupons.code, code));
@@ -84,9 +91,16 @@ export async function applyCoupon(raw: string, opts: { productsCents: number; em
   if (state === "scheduled") throw new CouponError("That code isn't active yet.");
   if (state === "ended") throw new CouponError("That code has expired.");
   if (state === "used-up") throw new CouponError("That code has been used up.");
+  if (opts.use === "one_time" && !coupon.forOneTime) {
+    throw new CouponError("That code is for the first order of a new subscription.");
+  }
+  if (opts.use === "first_subscription" && !coupon.forFirstSubscription) {
+    throw new CouponError("That code doesn't work on subscriptions.");
+  }
 
+  const productsCents = opts.lines.reduce((s, l) => s + l.cents, 0);
   const minCents = coupon.minSubtotal === null ? 0 : Math.round(Number(coupon.minSubtotal) * 100);
-  if (opts.productsCents < minCents) {
+  if (productsCents < minCents) {
     throw new CouponError(`That code needs at least ${money(minCents)} of products in the order.`);
   }
   if (coupon.oncePerCustomer && opts.email) {
@@ -104,9 +118,12 @@ export async function applyCoupon(raw: string, opts: { productsCents: number; em
 
   const kind = coupon.kind as CouponKind;
   const value = Number(coupon.value);
-  const discountCents = couponDiscountCents(kind, value, opts.productsCents);
+  const productIds = coupon.productIds && coupon.productIds.length > 0 ? coupon.productIds : null;
+  const eligibleCents = couponEligibleCents(opts.lines, productIds);
+  if (eligibleCents <= 0) throw new CouponError("That code doesn't cover anything in your cart.");
+  const discountCents = couponDiscountCents(kind, value, eligibleCents);
   if (discountCents <= 0) throw new CouponError("That code doesn't take anything off this order.");
-  return { id: coupon.id, code: coupon.code, kind, value, label: couponLabel(kind, value), discountCents };
+  return { id: coupon.id, code: coupon.code, kind, value, label: couponLabel(kind, value), productIds, discountCents };
 }
 
 /** A stored order's coupon line for a receipt, or nothing. */
@@ -131,11 +148,31 @@ const couponInput = z
     oncePerCustomer: z.boolean().optional(),
     minSubtotal: z.coerce.number().min(0).max(100000).nullable().optional(),
     note: z.string().trim().max(500).nullable().optional(),
+    // None named (null or empty) = every product.
+    productIds: z.array(z.string().trim().min(1).max(64)).max(200).nullable().optional(),
+    forOneTime: z.boolean().optional(),
+    forFirstSubscription: z.boolean().optional(),
   })
   .superRefine((v, ctx) => {
     if (v.kind === "percent" && v.value > 100) ctx.addIssue({ code: "custom", path: ["value"], message: "A percent can't be more than 100." });
     if (v.startsOn && v.endsOn && v.endsOn < v.startsOn) ctx.addIssue({ code: "custom", path: ["endsOn"], message: "The end date is before the start date." });
+    if ((v.forOneTime ?? true) === false && !v.forFirstSubscription) {
+      ctx.addIssue({ code: "custom", path: ["forOneTime"], message: "Choose where the code works: one-time orders, a new subscription's first order, or both." });
+    }
   });
+
+/** The products a code can name, for the admin page's picker. */
+async function productChoices() {
+  const rows = await db
+    .select({ id: retailProducts.id, productName: retailProducts.productName, unit: retailProducts.unitDescription, flavor: flavors.name, isActive: retailProducts.isActive, order: retailProducts.displayOrder })
+    .from(retailProducts)
+    .leftJoin(flavors, eq(flavors.id, retailProducts.flavorId))
+    .orderBy(asc(retailProducts.displayOrder), asc(retailProducts.unitDescription));
+  return rows.map((r) => {
+    const name = r.productName || r.flavor;
+    return { id: r.id, label: name && name !== r.unit ? `${name} · ${r.unit}` : r.unit, isActive: r.isActive };
+  });
+}
 
 /** What the admin page lists for each code. */
 async function listCoupons() {
@@ -180,6 +217,9 @@ const shape = (c: RetailCoupon) => ({
   oncePerCustomer: c.oncePerCustomer,
   minSubtotal: c.minSubtotal === null ? null : Number(c.minSubtotal),
   note: c.note,
+  productIds: c.productIds && c.productIds.length > 0 ? c.productIds : null,
+  forOneTime: c.forOneTime,
+  forFirstSubscription: c.forFirstSubscription,
 });
 
 const fieldsOf = (v: z.infer<typeof couponInput>) => ({
@@ -193,6 +233,9 @@ const fieldsOf = (v: z.infer<typeof couponInput>) => ({
   oncePerCustomer: v.oncePerCustomer ?? false,
   minSubtotal: v.minSubtotal === null || v.minSubtotal === undefined ? null : v.minSubtotal.toFixed(2),
   note: v.note ? v.note : null,
+  productIds: v.productIds && v.productIds.length > 0 ? Array.from(new Set(v.productIds)) : null,
+  forOneTime: v.forOneTime ?? true,
+  forFirstSubscription: v.forFirstSubscription ?? false,
 });
 
 function sendError(res: any, e: any, what: string) {
@@ -206,20 +249,22 @@ function sendError(res: any, e: any, what: string) {
 export function registerRetailCouponRoutes(app: Express, deps: { isAuthenticated: RequestHandler; isAdmin: RequestHandler }) {
   const { isAuthenticated, isAdmin } = deps;
 
-  // Public: whether the checkout shows the code box. Says nothing about which codes exist.
+  // Public: whether the checkout shows the code box, for a one-time order and for a new
+  // subscription. Says nothing about which codes exist.
   app.get("/api/checkout/coupons-available", async (_req, res) => {
     try {
       res.set("Cache-Control", "no-store");
-      res.json({ available: await couponsAvailable() });
+      const live = await couponsAvailable();
+      res.json({ available: live.oneTime, subscription: live.firstSubscription });
     } catch (e) {
       console.error("Coupons: couldn't check for live codes:", e);
-      res.json({ available: false });
+      res.json({ available: false, subscription: false });
     }
   });
 
   app.get("/api/admin/coupons", isAuthenticated, isAdmin, async (_req, res) => {
     try {
-      res.json({ today: shopToday(), coupons: await listCoupons() });
+      res.json({ today: shopToday(), coupons: await listCoupons(), products: await productChoices() });
     } catch (e) { sendError(res, e, "load the codes"); }
   });
 
@@ -259,6 +304,10 @@ export function registerRetailCouponRoutes(app: Express, deps: { isAuthenticated
       const gone = await db.delete(retailCoupons).where(eq(retailCoupons.id, req.params.id)).returning({ id: retailCoupons.id });
       if (gone.length === 0) return res.status(404).json({ message: "That code is gone." });
       res.json({ deleted: true });
-    } catch (e) { sendError(res, e, "delete the code"); }
+    } catch (e: any) {
+      // A subscription signup still holding it (its first order not made yet) keeps it too.
+      if (e?.code === "23503" || e?.cause?.code === "23503") return res.status(409).json({ message: "A new subscription is still using that code. Switch it off instead." });
+      sendError(res, e, "delete the code");
+    }
   });
 }

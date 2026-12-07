@@ -193,6 +193,12 @@ export async function finalizeRetailSubscriptionCharge(paymentIntentId: string):
     // interactive transaction plus an advisory lock — the order number was
     // previously derived from count(*) in two places with inconsistent deleted_at
     // filtering, which could collide and throw AFTER the charge.
+    // A code for the first order (owner, 2026-12-07): the charge already had it taken off
+    // (metadata discountAmount); the order records it as one-time orders do. Renewals
+    // never carry one.
+    const firstDiscount = isFirstOrder && sub.firstCouponId ? Number(paymentIntent.metadata.discountAmount ?? 0) : 0;
+    const withCoupon = firstDiscount > 0;
+
     const orderClient = await pool.connect();
     let orderNumber: string;
     try {
@@ -235,8 +241,9 @@ export async function finalizeRetailSubscriptionCharge(paymentIntentId: string):
         `INSERT INTO retail_orders
            (order_number, customer_name, customer_email, customer_phone, status,
             subtotal, tax_amount, total_amount, stripe_payment_intent_id,
-            is_subscription_order, user_id, pickup_date)
-         VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8,true,$9,$10)
+            is_subscription_order, user_id, pickup_date,
+            coupon_id, coupon_code, coupon_kind, coupon_value, coupon_product_ids, discount_amount)
+         VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8,true,$9,$10,$11,$12,$13,$14,$15,$16)
          RETURNING id`,
         [
           orderNumber,
@@ -249,6 +256,12 @@ export async function finalizeRetailSubscriptionCharge(paymentIntentId: string):
           paymentIntentId,
           sub.userId,
           orderPickupDate, // the pickup this charge pays for (signup = now, renewal = scheduled)
+          withCoupon ? sub.firstCouponId : null,
+          withCoupon ? sub.firstCouponCode : null,
+          withCoupon ? sub.firstCouponKind : null,
+          withCoupon ? sub.firstCouponValue : null,
+          withCoupon ? (sub.firstCouponProductIds ?? null) : null,
+          firstDiscount.toFixed(2),
         ]
       );
       const newOrderId = inserted.rows[0].id;
@@ -392,6 +405,7 @@ export async function finalizeRetailSubscriptionCharge(paymentIntentId: string):
           orderDate: new Date(),
           orderItems,
           subtotal,
+          discount: withCoupon ? { code: sub.firstCouponCode ?? 'coupon', amount: firstDiscount } : undefined,
           taxAmount: taxAmount > 0 ? taxAmount : undefined,
           total: totalAmount,
           orderType: isFirstOrder ? 'subscription' : 'renewal',

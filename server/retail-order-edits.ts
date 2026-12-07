@@ -28,7 +28,7 @@ import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
 import { recordEvent } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
-import { couponDiscountCents } from "@shared/retail-coupons";
+import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
  *  checkout and billing paths; an edited order is re-taxed at the same rate. */
@@ -145,6 +145,7 @@ export async function recomputeRetailOrderTotals(tx: DbTx, order: OrderRow): Pro
 
   const v2 = await tx
     .select({
+      retailProductId: retailOrderItemsV2.retailProductId,
       quantity: retailOrderItemsV2.quantity,
       unitPrice: retailOrderItemsV2.unitPrice,
       depositEach: retailOrderItemsV2.depositEach,
@@ -167,9 +168,14 @@ export async function recomputeRetailOrderTotals(tx: DbTx, order: OrderRow): Pro
   // the new subtotal from the kind and value the order was charged under: a percent
   // follows the lines, a dollar amount never comes to more than the products. It comes
   // off before tax; deposits and shipping are never discounted.
+  // A code that names products comes off those lines only.
   const subtotalCents = Math.round(subtotal * 100);
+  const couponLines = [
+    ...v2.map((l) => ({ productId: l.retailProductId, cents: Math.round(Number(l.unitPrice) * l.quantity * 100) })),
+    ...legacy.map((l) => ({ productId: null, cents: Math.round(Number(l.unitPrice) * l.quantity * 100) })),
+  ];
   const discountCents = order.couponKind && order.couponValue != null
-    ? couponDiscountCents(order.couponKind, Number(order.couponValue), subtotalCents)
+    ? couponDiscountCents(order.couponKind, Number(order.couponValue), couponEligibleCents(couponLines, order.couponProductIds))
     : 0;
   const discount = discountCents / 100;
   const goodsCents = subtotalCents - discountCents;
