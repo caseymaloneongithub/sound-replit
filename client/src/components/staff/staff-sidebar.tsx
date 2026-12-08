@@ -90,9 +90,19 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
   // count of overdue tasks.
   const navSections: NavSection[] = [
     {
-      title: "Today",
+      // "This Week", with the Tank Map and Deliveries & Routes in it (owner, 2026-12-07: "Let's
+      // move the Tank Map up into the TODAY section of the menu. Let's rename TODAY to THIS
+      // WEEK"; "Deliveries and Routes should be up there too.").
+      title: "This Week",
       items: [
         { title: "Orders Board", href: "/staff-portal/orders-board", icon: CalendarDays },
+        { title: "Tank Map", href: "/staff-portal/tanks", icon: Cylinder },
+        {
+          title: "Deliveries & Routes",
+          href: "/staff-portal/wholesale/delivery-report",
+          icon: TruckIcon,
+          alsoMatch: ["/staff-portal/wholesale/delivery-routes"],
+        },
         { title: "Driver Mode", href: "/driver", icon: Navigation },
         // The owner's list of filings, payroll and renewals: admins and up (owner, 2026-11-30).
         { title: "Weekly Checklist", href: "/staff-portal/checklist", icon: ClipboardCheck, adminOnly: true, count: overdueCount },
@@ -104,12 +114,6 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
         { title: "Orders", href: "/staff-portal/wholesale/orders", icon: FileText },
         { title: "Place Order", href: "/staff-portal/wholesale/place-order", icon: ShoppingCart },
         { title: "Customers", href: "/staff-portal/wholesale/customers", icon: Users, count: newContactCount },
-        {
-          title: "Deliveries & Routes",
-          href: "/staff-portal/wholesale/delivery-report",
-          icon: TruckIcon,
-          alsoMatch: ["/staff-portal/wholesale/delivery-routes"],
-        },
         { title: "Leads", href: "/staff-portal/wholesale/leads", icon: Building2 },
         { title: "Invoices", href: "/staff-portal/wholesale/invoices", icon: FileCheck, adminOnly: true, adminBadge: true },
       ],
@@ -127,7 +131,6 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
     {
       title: "Brewing & Inventory",
       items: [
-        { title: "Tank Map", href: "/staff-portal/tanks", icon: Cylinder },
         { title: "Production Plan", href: "/admin/production-plan", icon: CalendarDays, adminOnly: true },
         { title: "Dashboard", href: "/inventory/dashboard", icon: LayoutDashboard },
         { title: "Productions", href: "/inventory/productions", icon: Factory },
