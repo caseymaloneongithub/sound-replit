@@ -1,7 +1,8 @@
 import { useState, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import { queryClient, apiRequest, apiErrorMessage } from "@/lib/queryClient";
 import { refreshStockViews } from "@/lib/stock-views";
+import { breweryWhen } from "@shared/material-count";
 import { useToast } from "@/hooks/use-toast";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -22,9 +23,19 @@ import {
 } from "lucide-react";
 import type { Supplier } from "@shared/schema";
 
+// One delivery against a line, all of it or part (owner, 2026-12-08: "need to be able to
+// mark purchase orders partially received"). Each one added its amount to stock.
+type POReceipt = { id: string; units: number; receivedAt: string; receivedBy: string | null };
 type POLine = {
-  id: string; orderId: string; materialId: string; units: string; delivered: boolean;
+  id: string; orderId: string; materialId: string;
+  /** The amount ordered. */
+  units: string;
+  /** Closed: nothing more is expected, because it all came or the rest isn't coming. */
+  delivered: boolean;
+  /** Set when it was closed with less than was ordered. */
+  closedShortAt: string | null;
   materialTitle: string; materialUnit: string;
+  received: number; receipts: POReceipt[];
 };
 type PurchaseOrder = {
   id: string; supplierId: string; dateOrdered: string; dateDelivered: string | null;
@@ -63,14 +74,161 @@ const unitWord = (unit: string, amount: number) => {
   return /(x|ch|sh)$/i.test(u) ? `${u}es` : `${u}s`;
 };
 
+const fmtAmount = (x: number) => x.toLocaleString("en-US", { maximumFractionDigits: 4 });
+/** What's still to come on a line: ordered less received, never below nothing. */
+const remainingOf = (l: POLine) => Math.max(0, Number((n(l.units) - l.received).toFixed(4)));
+
+type LineState = "waiting" | "partial" | "received" | "short";
+function lineState(l: POLine): LineState {
+  if (l.delivered) return l.closedShortAt ? "short" : "received";
+  return l.received > 0 ? "partial" : "waiting";
+}
+
+const GREEN = "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300";
+const AMBER = "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300";
+const BLUE = "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300";
+const MUTED = "bg-muted text-muted-foreground";
+
 function orderStatus(o: PurchaseOrder): { label: string; cls: string } {
-  if (o.lines.length === 0) return { label: "No items", cls: "bg-muted text-muted-foreground" };
-  const delivered = o.lines.filter((l) => l.delivered).length;
-  if (delivered === o.lines.length)
-    return { label: "Delivered", cls: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" };
-  if (delivered === 0)
-    return { label: "Pending", cls: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300" };
-  return { label: `Partial ${delivered}/${o.lines.length}`, cls: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300" };
+  if (o.lines.length === 0) return { label: "No items", cls: MUTED };
+  const states = o.lines.map(lineState);
+  const anyReceived = o.lines.some((l) => l.received > 0);
+  if (states.every((s) => s === "received")) return { label: "Delivered", cls: GREEN };
+  if (states.every((s) => s === "received" || s === "short"))
+    return anyReceived ? { label: "Delivered short", cls: MUTED } : { label: "Not coming", cls: MUTED };
+  if (anyReceived) return { label: "Partially received", cls: AMBER };
+  return { label: "Pending", cls: BLUE };
+}
+
+/**
+ * One line's deliveries: each receipt with an Undo, a box for what came now, and "the rest
+ * isn't coming" for a supplier that short-ships. Reads the line from the page's data, so it
+ * shows each change as soon as it's saved.
+ */
+function LineDialog({ order, line }: { order: PurchaseOrder; line: POLine }) {
+  const { toast } = useToast();
+  const [amount, setAmount] = useState("");
+  const ordered = n(line.units);
+  const left = remainingOf(line);
+  const state = lineState(line);
+  const unit = line.materialUnit;
+  const typed = n(amount);
+
+  const refresh = () => {
+    queryClient.invalidateQueries({ queryKey: ["/api/material-orders"] });
+    refreshStockViews(); // stock and what's on order changed
+  };
+  const failed = (title: string) => (e: unknown) => {
+    refresh(); // whatever changed underneath shows
+    toast({ title, description: apiErrorMessage(e, "Please try again."), variant: "destructive" });
+  };
+
+  const receive = useMutation({
+    mutationFn: async (units: number) =>
+      apiRequest("POST", `/api/material-orders/lines/${line.id}/receipts`, { units, seenReceived: line.received }),
+    onSuccess: (_d, units) => {
+      refresh();
+      setAmount("");
+      toast({ title: `${fmtAmount(units)} ${unitWord(unit, units)} added to stock` });
+    },
+    onError: failed("Nothing was added"),
+  });
+  const undo = useMutation({
+    mutationFn: async (receiptId: string) => apiRequest("DELETE", `/api/material-orders/receipts/${receiptId}`),
+    onSuccess: () => {
+      refresh();
+      toast({ title: "Delivery undone", description: "Its amount came back off the stock." });
+    },
+    onError: failed("Not undone"),
+  });
+  const closeShort = useMutation({
+    mutationFn: async (closedShort: boolean) =>
+      apiRequest("POST", `/api/material-orders/lines/${line.id}/closed-short`, { closedShort }),
+    onSuccess: (_d, closedShort) => {
+      refresh();
+      toast({ title: closedShort ? "Line closed" : "Back on order" });
+    },
+    onError: failed("Not changed"),
+  });
+  const busy = receive.isPending || undo.isPending || closeShort.isPending;
+
+  const summary =
+    state === "waiting" ? `Waiting for all ${fmtAmount(ordered)} ${unitWord(unit, ordered)}.`
+    : state === "partial" ? `${fmtAmount(line.received)} of ${fmtAmount(ordered)} ${unitWord(unit, ordered)} received; ${fmtAmount(left)} still to come.`
+    : state === "short" ? (line.received > 0
+        ? `Closed with ${fmtAmount(line.received)} of ${fmtAmount(ordered)} ${unitWord(unit, ordered)} received. The rest isn't coming.`
+        : "Closed: none of it is coming.")
+    : line.received > ordered ? `${fmtAmount(line.received)} ${unitWord(unit, line.received)} received against ${fmtAmount(ordered)} ordered.`
+    : `All ${fmtAmount(ordered)} ${unitWord(unit, ordered)} received.`;
+
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>{shortMaterial(line.materialTitle)}</DialogTitle>
+        <DialogDescription>
+          {fmtAmount(ordered)} {unitWord(unit, ordered)} ordered from {order.supplierName ?? "the supplier"} on {fmtDate(order.dateOrdered)}.
+        </DialogDescription>
+      </DialogHeader>
+
+      <div className="space-y-4">
+        <p className="text-sm" data-testid="text-po-line-summary">{summary}</p>
+
+        {line.receipts.length > 0 && (
+          <ul className="divide-y rounded-md border" data-testid="list-po-receipts">
+            {line.receipts.map((r) => (
+              <li key={r.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm" data-testid={`row-po-receipt-${r.id}`}>
+                <span>
+                  <span className="font-medium tabular-nums">{fmtAmount(r.units)} {unitWord(unit, r.units)}</span>
+                  <span className="text-muted-foreground">
+                    {" "}received {breweryWhen(r.receivedAt)}{r.receivedBy ? ` by ${r.receivedBy}` : ""}
+                  </span>
+                </span>
+                <Button variant="ghost" size="sm" disabled={busy}
+                  onClick={() => undo.mutate(r.id)}
+                  aria-label={`Undo the ${fmtAmount(r.units)} ${unitWord(unit, r.units)} received ${breweryWhen(r.receivedAt)}`}
+                  data-testid={`button-po-undo-${r.id}`}>
+                  Undo
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {(state === "waiting" || state === "partial") && (
+          <form className="space-y-3 rounded-md border p-3"
+            onSubmit={(e) => { e.preventDefault(); if (typed > 0 && !busy) receive.mutate(typed); }}>
+            <label className="text-sm font-medium" htmlFor="input-po-received-now">What came</label>
+            <div className="flex items-center gap-2">
+              <Input id="input-po-received-now" className="w-32" type="number" step="any" min="0" inputMode="decimal"
+                placeholder={fmtAmount(left)} value={amount} onChange={(e) => setAmount(e.target.value)}
+                data-testid="input-po-received-now" />
+              <span className="text-sm text-muted-foreground">{unitWord(unit, typed || 2)}</span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={busy || !(typed > 0)} data-testid="button-po-add-received">
+                {receive.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                Add to stock
+              </Button>
+              <Button type="button" variant="outline" disabled={busy}
+                onClick={() => closeShort.mutate(true)} data-testid="button-po-rest-not-coming">
+                {line.received > 0 ? "The rest isn't coming" : "None of it is coming"}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {state === "short" && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-3 text-sm">
+            <span className="text-muted-foreground">It no longer counts as on order.</span>
+            <Button variant="outline" size="sm" disabled={busy}
+              onClick={() => closeShort.mutate(false)} data-testid="button-po-back-on-order">
+              {line.received > 0 ? "Put the rest back on order" : "Put it back on order"}
+            </Button>
+          </div>
+        )}
+      </div>
+    </>
+  );
 }
 
 function CreateOrderForm({ suppliers, materials, onClose }: {
@@ -224,15 +382,26 @@ export default function PurchaseOrders() {
   const { data: suppliers = [] } = useQuery<Supplier[]>({ queryKey: ["/api/suppliers"] });
   const { data: materials = [] } = useQuery<MaterialLite[]>({ queryKey: ["/api/materials"] });
 
-  const toggleLine = useMutation({
-    mutationFn: async ({ lineId, delivered }: { lineId: string; delivered: boolean }) =>
-      apiRequest("PATCH", `/api/material-orders/lines/${lineId}`, { delivered }),
-    onSuccess: () => {
+  // One tap: everything still to come on the line arrived. The total received the page
+  // shows goes with it, so a second tap, or someone else's receipt, adds nothing twice.
+  const receiveRest = useMutation({
+    mutationFn: async (l: POLine) =>
+      apiRequest("POST", `/api/material-orders/lines/${l.id}/receipts`, { units: remainingOf(l), seenReceived: l.received }),
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/material-orders"] });
       refreshStockViews(); // stock changed
     },
-    onError: (e: any) => toast({ title: "Error", description: e.message, variant: "destructive" }),
+    onError: (e) => toast({ title: "Nothing was added", description: apiErrorMessage(e, "Please try again."), variant: "destructive" }),
   });
+  // The line whose deliveries are open in the dialog.
+  const [openLineId, setOpenLineId] = useState<string | null>(null);
+  const openLine = useMemo(() => {
+    for (const o of orders) {
+      const line = o.lines.find((l) => l.id === openLineId);
+      if (line) return { order: o, line };
+    }
+    return null;
+  }, [orders, openLineId]);
 
   const del = useMutation({
     mutationFn: async (id: string) => apiRequest("DELETE", `/api/material-orders/${id}`),
@@ -253,12 +422,15 @@ export default function PurchaseOrders() {
     for (const o of orders) {
       if (!isOpenOrder(o)) continue;
       openCount++;
-      const undelivered = o.lines.filter((l) => !l.delivered);
-      awaitingLines += undelivered.length;
+      const open = o.lines.filter((l) => !l.delivered);
+      awaitingLines += open.length;
       // Most POs never had a cost entered — estimate the value still on the truck
-      // from the undelivered lines at current material cost.
-      const estimated = undelivered.reduce((s, l) => s + n(l.units) * (costOf.get(l.materialId) ?? 0), 0);
-      onOrderValue += n(o.cost) > 0 ? n(o.cost) : estimated;
+      // from what's still to come on the open lines, at current material cost. An
+      // order with its own cost counts that cost in the same proportion.
+      const atCost = (l: POLine, amount: number) => amount * (costOf.get(l.materialId) ?? 0);
+      const valueLeft = open.reduce((s, l) => s + atCost(l, remainingOf(l)), 0);
+      const valueAll = o.lines.reduce((s, l) => s + atCost(l, n(l.units)), 0);
+      onOrderValue += n(o.cost) > 0 ? (valueAll > 0 ? n(o.cost) * valueLeft / valueAll : n(o.cost)) : valueLeft;
     }
     return { openCount, onOrderValue, awaitingLines };
   }, [orders, materials]);
@@ -283,12 +455,14 @@ export default function PurchaseOrders() {
 
   return (
     <StaffLayout>
-      <div className="max-w-6xl mx-auto px-6 py-10">
+      {/* Capped at the screen's width: the staff layout grows to its widest content, and
+          the line table would otherwise push the page sideways on a phone. */}
+      <div className="max-w-[min(72rem,100vw)] mx-auto px-6 py-10">
         <div className="flex items-start justify-between gap-4 mb-6">
           <div>
             <h1 className="text-2xl font-bold mb-1" data-testid="text-po-title">Purchase Orders</h1>
             <p className="text-muted-foreground">
-              Orders to suppliers — marking a line received adds it to material stock
+              Orders to suppliers — what's marked received, all of a line or part, goes onto material stock
             </p>
           </div>
           <Button onClick={() => setCreateOpen(true)} disabled={suppliers.length === 0}
@@ -322,7 +496,7 @@ export default function PurchaseOrders() {
                     </div>
                     <Button variant="ghost" size="sm"
                       className="text-destructive hover:text-destructive"
-                      onClick={() => { if (confirm("Delete this purchase order? Delivered stock will be reversed.")) del.mutate(o.id); }}
+                      onClick={() => { if (confirm("Delete this purchase order? Whatever was received on it comes back off the stock.")) del.mutate(o.id); }}
                       data-testid={`button-delete-po-${o.id}`}>Delete</Button>
                   </CardHeader>
                   <CardContent>
@@ -334,34 +508,52 @@ export default function PurchaseOrders() {
                         <TableHeader>
                           <TableRow>
                             <TableHead>Material</TableHead>
-                            <TableHead className="text-right">Units</TableHead>
-                            <TableHead className="text-right w-40">Delivery</TableHead>
+                            <TableHead className="text-right">Ordered</TableHead>
+                            <TableHead className="text-right">Received</TableHead>
+                            <TableHead className="text-right w-64">Delivery</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {o.lines.map((l) => (
-                            <TableRow key={l.id} data-testid={`row-po-line-${l.id}`}>
-                              <TableCell className="text-sm">{shortMaterial(l.materialTitle)}</TableCell>
-                              <TableCell className="text-right tabular-nums text-sm">
-                                {n(l.units).toLocaleString()} <span className="text-muted-foreground text-xs">{l.materialUnit}</span>
-                              </TableCell>
-                              <TableCell className="text-right">
-                                {l.delivered ? (
-                                  <Button variant="ghost" size="sm" className="text-green-700"
-                                    onClick={() => toggleLine.mutate({ lineId: l.id, delivered: false })}
-                                    data-testid={`button-po-received-${l.id}`}>
-                                    <Check className="w-4 h-4 mr-1" /> Received
-                                  </Button>
-                                ) : (
-                                  <Button variant="outline" size="sm"
-                                    onClick={() => toggleLine.mutate({ lineId: l.id, delivered: true })}
-                                    data-testid={`button-po-receive-${l.id}`}>
-                                    <PackageCheck className="w-4 h-4 mr-1" /> Mark received
-                                  </Button>
-                                )}
-                              </TableCell>
-                            </TableRow>
-                          ))}
+                          {o.lines.map((l) => {
+                            const state = lineState(l);
+                            const sending = receiveRest.isPending && receiveRest.variables?.id === l.id;
+                            return (
+                              <TableRow key={l.id} data-testid={`row-po-line-${l.id}`}>
+                                <TableCell className="text-sm">{shortMaterial(l.materialTitle)}</TableCell>
+                                <TableCell className="text-right tabular-nums text-sm">
+                                  {fmtAmount(n(l.units))} <span className="text-muted-foreground text-xs">{l.materialUnit}</span>
+                                </TableCell>
+                                <TableCell className="text-right tabular-nums text-sm" data-testid={`text-po-received-${l.id}`}>
+                                  {l.received > 0 ? fmtAmount(l.received) : <span className="text-muted-foreground">—</span>}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {state === "received" || state === "short" ? (
+                                    <Button variant="ghost" size="sm"
+                                      className={state === "received" ? "text-green-700 dark:text-green-400" : "text-muted-foreground"}
+                                      onClick={() => setOpenLineId(l.id)}
+                                      data-testid={`button-po-received-${l.id}`}>
+                                      {state === "received"
+                                        ? <><Check className="w-4 h-4 mr-1" /> Received</>
+                                        : l.received > 0 ? "Closed short" : "Not coming"}
+                                    </Button>
+                                  ) : (
+                                    <div className="flex justify-end gap-2">
+                                      <Button variant="outline" size="sm" disabled={sending}
+                                        onClick={() => receiveRest.mutate(l)}
+                                        data-testid={`button-po-receive-${l.id}`}>
+                                        {sending ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <PackageCheck className="w-4 h-4 mr-1" />}
+                                        {state === "partial" ? "Rest received" : "Mark received"}
+                                      </Button>
+                                      <Button variant="ghost" size="sm" onClick={() => setOpenLineId(l.id)}
+                                        data-testid={`button-po-partial-${l.id}`}>
+                                        Partial…
+                                      </Button>
+                                    </div>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
                         </TableBody>
                       </Table>
                     )}
@@ -380,6 +572,15 @@ export default function PurchaseOrders() {
             <DialogDescription>Order materials from a supplier. Mark lines received as they arrive.</DialogDescription>
           </DialogHeader>
           <CreateOrderForm suppliers={suppliers} materials={materials} onClose={() => setCreateOpen(false)} />
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={openLine !== null} onOpenChange={(open) => { if (!open) setOpenLineId(null); }}>
+        <DialogContent className="max-w-lg">
+          {openLine && <LineDialog key={openLine.line.id} order={openLine.order} line={openLine.line} />}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpenLineId(null)} data-testid="button-po-line-done">Done</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </StaffLayout>

@@ -2909,14 +2909,73 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // The page's one switch per line from before receipts, for a page still open from then:
+  // on receives whatever is left, off undoes every receipt on the line.
   app.patch("/api/material-orders/lines/:lineId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const delivered = !!req.body?.delivered;
-      await storage.setOrderMaterialDelivered(req.params.lineId, delivered);
+      await storage.setOrderMaterialDelivered(req.params.lineId, delivered, req.user?.id ?? null);
       res.json({ message: "Updated" });
       void checkMaterialStockAlerts(); // a delivery (or un-delivery) moves stock
     } catch (error: any) {
       res.status(500).json({ message: "Error updating delivery: " + error.message });
+    }
+  });
+
+  // What arrived against a line: all that's left of it, or part (owner, 2026-12-08: "need to
+  // be able to mark purchase orders partially received"). seenReceived is the total received
+  // the page showed, so a second tap or a second person can't receive one delivery twice.
+  app.post("/api/material-orders/lines/:lineId/receipts", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      const parsed = z.object({
+        units: z.coerce.number().finite(),
+        seenReceived: z.coerce.number().finite().min(0),
+      }).safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ message: "Enter how much came." });
+      // Stock keeps 4 decimals, so the amount is taken at that.
+      const units = Number(parsed.data.units.toFixed(4));
+      if (!(units > 0)) return res.status(400).json({ message: "Enter how much came, more than nothing." });
+      if (units >= 1e9) return res.status(400).json({ message: "That amount is too large." });
+      const result = await storage.receiveOrderLine(req.params.lineId, { units, seenReceived: parsed.data.seenReceived }, req.user?.id ?? null);
+      if (!result.ok) {
+        if (result.reason === "not-found") return res.status(404).json({ message: "That line isn't on the order any more." });
+        if (result.reason === "closed") return res.status(409).json({ message: "That line is already closed, so nothing was added." });
+        return res.status(409).json({
+          message: `Something was received or undone on this line since the page showed it: ${result.received.toLocaleString("en-US")} received now. Nothing was added; check the line and try again.`,
+        });
+      }
+      res.json({ message: "Received" });
+      void checkMaterialStockAlerts(); // the delivery is on the shelf
+    } catch (error: any) {
+      res.status(500).json({ message: "Error receiving: " + error.message });
+    }
+  });
+
+  app.delete("/api/material-orders/receipts/:receiptId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      const undone = await storage.undoOrderReceipt(req.params.receiptId);
+      if (!undone) return res.status(404).json({ message: "That delivery was already undone." });
+      res.json({ message: "Undone" });
+      void checkMaterialStockAlerts(); // it comes back off the shelf
+    } catch (error: any) {
+      res.status(500).json({ message: "Error undoing the delivery: " + error.message });
+    }
+  });
+
+  // The rest of a line isn't coming (closedShort true), or is after all (false). Moves no stock.
+  app.post("/api/material-orders/lines/:lineId/closed-short", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+    try {
+      const parsed = z.object({ closedShort: z.boolean() }).safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ message: "Say whether the rest is coming." });
+      const result = await storage.setOrderLineClosedShort(req.params.lineId, parsed.data.closedShort);
+      if (!result.ok) {
+        if (result.reason === "not-found") return res.status(404).json({ message: "That line isn't on the order any more." });
+        return res.status(409).json({ message: "Everything on that line has been received, so there's no rest to close or reopen." });
+      }
+      res.json({ message: "Updated" });
+      void checkMaterialStockAlerts(); // what's on order changed
+    } catch (error: any) {
+      res.status(500).json({ message: "Error updating the line: " + error.message });
     }
   });
 

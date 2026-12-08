@@ -51,7 +51,16 @@ app.use((req, res, next) => {
 
 (async () => {
   await storage.seedData();
-  
+
+  // Purchase-order lines the previous version marked received, or not, after
+  // scripts/migrate-po-receipts.sql ran: their whole-line receipts are brought into step.
+  try {
+    const changed = await storage.adoptWholeLineReceipts();
+    if (changed > 0) log(`purchase orders: ${changed} whole-line receipt(s) brought into step`);
+  } catch (error: any) {
+    console.error(`purchase orders: whole-line receipts not checked: ${error.message}`);
+  }
+
   const server = await registerRoutes(app);
 
   // Background jobs. Gated so preview/staging deployments never charge cards or

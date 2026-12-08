@@ -88,7 +88,7 @@ import {
   type WholesalePricing, type InsertWholesalePricing,
   type InventoryAdjustment, type InsertInventoryAdjustment,
   // Materials inventory module
-  suppliers, materials, processes, processMaterials, productions, materialOrders, orderMaterials,
+  suppliers, materials, processes, processMaterials, productions, materialOrders, orderMaterials, orderMaterialReceipts,
   type Supplier, type InsertSupplier,
   type Material, type InsertMaterial,
   type Process, type InsertProcess,
@@ -124,6 +124,23 @@ import { db } from "./db";
 export const pool = createPool(); // Neon's driver, or node-postgres for a local DATABASE_URL (db-pool.ts)
 
 const PostgresSessionStore = connectPg(session);
+
+type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** One delivery against a purchase-order line, as the Purchase Orders page shows it. */
+export type PurchaseOrderReceipt = { id: string; units: number; receivedAt: string; receivedBy: string | null };
+/** A purchase-order line with what has arrived against it. */
+export type PurchaseOrderLine = OrderMaterial & {
+  materialTitle: string;
+  materialUnit: string;
+  /** What its receipts add up to. */
+  received: number;
+  receipts: PurchaseOrderReceipt[];
+};
+// Amounts received go onto material stock, which keeps 4 decimals; two amounts closer
+// than half of the last one are the same amount.
+const roundReceived = (x: number) => Number(x.toFixed(4));
+const SAME_AMOUNT = 0.00005;
 
 /** One line of a customer's own order, from either item table, as My Account lists it. */
 export type CustomerOrderLine = {
@@ -1443,29 +1460,55 @@ export class PostgresStorage implements IStorage {
     });
   }
 
-  // Purchase orders (replenishment). Marking a line delivered adds its units to material stock.
-  async getMaterialOrders(): Promise<(MaterialOrder & {
-    supplierName: string | null;
-    lines: (OrderMaterial & { materialTitle: string; materialUnit: string })[];
-  })[]> {
+  // Purchase orders (replenishment). What arrives against a line is a receipt, all of the
+  // line or part of it (owner, 2026-12-08: "need to be able to mark purchase orders
+  // partially received"), and each receipt added its units to material stock.
+  async getMaterialOrders(): Promise<(MaterialOrder & { supplierName: string | null; lines: PurchaseOrderLine[] })[]> {
     const orderRows = await db
       .select({ order: materialOrders, supplierName: suppliers.name })
       .from(materialOrders)
       .leftJoin(suppliers, eq(materialOrders.supplierId, suppliers.id))
       .orderBy(desc(materialOrders.dateOrdered));
 
+    // In a fixed order: unsorted, a line moved within its order each time it was updated.
     const lineRows = await db
       .select({ line: orderMaterials, materialTitle: materials.title, materialUnit: materials.unit })
       .from(orderMaterials)
-      .innerJoin(materials, eq(orderMaterials.materialId, materials.id));
+      .innerJoin(materials, eq(orderMaterials.materialId, materials.id))
+      .orderBy(asc(materials.title), asc(orderMaterials.id));
 
-    return orderRows.map((o) => ({
-      ...o.order,
-      supplierName: o.supplierName ?? null,
-      lines: lineRows
-        .filter((l) => l.line.orderId === o.order.id)
-        .map((l) => ({ ...l.line, materialTitle: l.materialTitle, materialUnit: l.materialUnit })),
-    }));
+    const receiptRows = await db
+      .select({
+        id: orderMaterialReceipts.id,
+        lineId: orderMaterialReceipts.lineId,
+        units: orderMaterialReceipts.units,
+        receivedAt: orderMaterialReceipts.receivedAt,
+        receivedBy: sql<string | null>`coalesce(nullif(trim(concat_ws(' ', ${users.firstName}, ${users.lastName})), ''), ${users.username})`,
+      })
+      .from(orderMaterialReceipts)
+      .leftJoin(users, eq(users.id, orderMaterialReceipts.receivedByUserId))
+      .orderBy(asc(orderMaterialReceipts.receivedAt), asc(orderMaterialReceipts.id));
+    const receiptsByLine = new Map<string, PurchaseOrderReceipt[]>();
+    for (const r of receiptRows) {
+      const list = receiptsByLine.get(r.lineId) ?? [];
+      list.push({ id: r.id, units: Number(r.units), receivedAt: r.receivedAt.toISOString(), receivedBy: r.receivedBy });
+      receiptsByLine.set(r.lineId, list);
+    }
+
+    const linesByOrder = new Map<string, PurchaseOrderLine[]>();
+    for (const l of lineRows) {
+      const receipts = receiptsByLine.get(l.line.id) ?? [];
+      const list = linesByOrder.get(l.line.orderId) ?? [];
+      list.push({
+        ...l.line,
+        materialTitle: l.materialTitle,
+        materialUnit: l.materialUnit,
+        received: roundReceived(receipts.reduce((sum, r) => sum + r.units, 0)),
+        receipts,
+      });
+      linesByOrder.set(l.line.orderId, list);
+    }
+    return orderRows.map((o) => ({ ...o.order, supplierName: o.supplierName ?? null, lines: linesByOrder.get(o.order.id) ?? [] }));
   }
 
   async createMaterialOrder(
@@ -1488,39 +1531,112 @@ export class PostgresStorage implements IStorage {
   }
 
   /**
-   * Toggle a PO line's delivered flag and move stock accordingly (+units in, -units if
-   * reversed). The flag flip is a compare-and-set: it only succeeds if the line is still
-   * in the state the caller saw, and stock moves only when that flip actually happened.
-   * The old read-then-update let two people tapping "received" at once add the units
-   * twice. All inside one transaction so the flag and the stock can never disagree.
+   * Record what arrived against a purchase-order line: all that's left of it, or part. The
+   * amount goes onto the material's stock as a receipt of its own, with when and by whom. The
+   * line closes once its receipts cover what was ordered; more than was ordered is taken as
+   * it came. A rest that isn't coming is closed separately (setOrderLineClosedShort).
+   *
+   * `seenReceived` is the total received the person was looking at. When the line has had a
+   * receipt recorded or undone since (a second tap, two people at one delivery), nothing is
+   * recorded and they're told, so one delivery can't go onto the shelf twice.
    */
-  async setOrderMaterialDelivered(lineId: string, delivered: boolean): Promise<void> {
-    await db.transaction(async (tx) => {
-      const [line] = await tx.select().from(orderMaterials).where(eq(orderMaterials.id, lineId));
-      if (!line) return;
+  async receiveOrderLine(
+    lineId: string,
+    opts: { units: number; seenReceived: number },
+    userId: string | null,
+  ): Promise<{ ok: true } | { ok: false; reason: 'not-found' } | { ok: false; reason: 'closed' } | { ok: false; reason: 'changed'; received: number }> {
+    const units = roundReceived(opts.units);
+    if (!(units > 0)) throw new Error('A receipt has to be more than nothing');
+    return await db.transaction(async (tx) => {
+      const line = await this.lockOrderLine(tx, lineId);
+      if (!line) return { ok: false as const, reason: 'not-found' as const };
+      if (line.delivered) return { ok: false as const, reason: 'closed' as const };
+      const received = await this.receivedOnLine(tx, lineId);
+      if (Math.abs(received - opts.seenReceived) > SAME_AMOUNT) return { ok: false as const, reason: 'changed' as const, received };
 
-      // Atomic flip: affects 0 rows if someone else already changed it.
-      const flipped = await tx
-        .update(orderMaterials)
-        // The time it was marked goes with the flag, and goes when the flag is undone.
-        .set({ delivered, deliveredAt: delivered ? new Date() : null })
-        .where(and(eq(orderMaterials.id, lineId), eq(orderMaterials.delivered, !delivered)))
-        .returning({ id: orderMaterials.id, units: orderMaterials.units, materialId: orderMaterials.materialId });
-
-      if (flipped.length === 1) {
-        const signedSql = delivered
-          ? sql`${materials.stock} + ${String(flipped[0].units)}::numeric`
-          : sql`${materials.stock} - ${String(flipped[0].units)}::numeric`;
-        await tx.update(materials).set({ stock: signedSql }).where(eq(materials.id, flipped[0].materialId));
+      await tx.insert(orderMaterialReceipts).values({ lineId, units: units.toFixed(4), receivedByUserId: userId });
+      await tx.update(materials).set({ stock: sql`${materials.stock} + ${units.toFixed(4)}::numeric` }).where(eq(materials.id, line.materialId));
+      if (received + units >= Number(line.units) - SAME_AMOUNT) {
+        await tx.update(orderMaterials).set({ delivered: true, deliveredAt: new Date(), closedShortAt: null }).where(eq(orderMaterials.id, lineId));
       }
+      await this.stampOrderDelivered(tx, line.orderId);
+      return { ok: true as const };
+    });
+  }
 
-      // Reflect overall delivery on the order: fully delivered => stamp dateDelivered, else clear it
-      const siblings = await tx.select().from(orderMaterials).where(eq(orderMaterials.orderId, line.orderId));
-      const allDelivered = siblings.length > 0 && siblings.every((s) => s.delivered);
-      await tx
-        .update(materialOrders)
-        .set({ dateDelivered: allDelivered ? new Date() : null })
-        .where(eq(materialOrders.id, line.orderId));
+  /**
+   * Undo a receipt: its units come back off the material's stock, and the line is open again
+   * unless the receipts left still cover what was ordered. A line closed short opens again
+   * too, since what it was closed on has changed. Undoing one already gone does nothing.
+   */
+  async undoOrderReceipt(receiptId: string): Promise<boolean> {
+    return await db.transaction(async (tx) => {
+      const [found] = await tx.select({ lineId: orderMaterialReceipts.lineId }).from(orderMaterialReceipts).where(eq(orderMaterialReceipts.id, receiptId));
+      if (!found) return false;
+      const line = await this.lockOrderLine(tx, found.lineId);
+      if (!line) return false;
+      const [gone] = await tx.delete(orderMaterialReceipts).where(eq(orderMaterialReceipts.id, receiptId)).returning({ units: orderMaterialReceipts.units });
+      if (!gone) return false; // undone by someone else while this waited
+      await tx.update(materials).set({ stock: sql`${materials.stock} - ${String(gone.units)}::numeric` }).where(eq(materials.id, line.materialId));
+      const received = await this.receivedOnLine(tx, line.id);
+      const covered = received > 0 && received >= Number(line.units) - SAME_AMOUNT;
+      await tx.update(orderMaterials)
+        .set({ delivered: covered, deliveredAt: covered ? (line.deliveredAt ?? new Date()) : null, closedShortAt: null })
+        .where(eq(orderMaterials.id, line.id));
+      await this.stampOrderDelivered(tx, line.orderId);
+      return true;
+    });
+  }
+
+  /**
+   * Close a line with less than was ordered: the rest isn't coming, so it no longer counts as
+   * on order. Or open a line closed that way again. Stock doesn't move either way, and asking
+   * for what's already so is fine.
+   */
+  async setOrderLineClosedShort(lineId: string, closedShort: boolean): Promise<{ ok: true } | { ok: false; reason: 'not-found' | 'received' }> {
+    return await db.transaction(async (tx) => {
+      const line = await this.lockOrderLine(tx, lineId);
+      if (!line) return { ok: false as const, reason: 'not-found' as const };
+      if (closedShort) {
+        if (line.delivered) return line.closedShortAt ? { ok: true as const } : { ok: false as const, reason: 'received' as const };
+        const now = new Date();
+        await tx.update(orderMaterials).set({ delivered: true, deliveredAt: now, closedShortAt: now }).where(eq(orderMaterials.id, lineId));
+      } else {
+        if (!line.delivered) return { ok: true as const };
+        if (!line.closedShortAt) return { ok: false as const, reason: 'received' as const };
+        await tx.update(orderMaterials).set({ delivered: false, deliveredAt: null, closedShortAt: null }).where(eq(orderMaterials.id, lineId));
+      }
+      await this.stampOrderDelivered(tx, line.orderId);
+      return { ok: true as const };
+    });
+  }
+
+  /**
+   * The page's one switch per line from before receipts (PATCH /api/material-orders/lines/
+   * :lineId), for a page still open from then: on receives whatever is left and closes the
+   * line; off undoes every receipt on it and opens it again.
+   */
+  async setOrderMaterialDelivered(lineId: string, delivered: boolean, userId: string | null): Promise<void> {
+    await db.transaction(async (tx) => {
+      const line = await this.lockOrderLine(tx, lineId);
+      if (!line) return;
+      if (delivered) {
+        if (line.delivered) return;
+        const left = roundReceived(Number(line.units) - await this.receivedOnLine(tx, lineId));
+        if (left > 0) {
+          await tx.insert(orderMaterialReceipts).values({ lineId, units: left.toFixed(4), receivedByUserId: userId });
+          await tx.update(materials).set({ stock: sql`${materials.stock} + ${left.toFixed(4)}::numeric` }).where(eq(materials.id, line.materialId));
+        }
+        await tx.update(orderMaterials).set({ delivered: true, deliveredAt: new Date(), closedShortAt: null }).where(eq(orderMaterials.id, lineId));
+      } else {
+        const gone = await tx.delete(orderMaterialReceipts).where(eq(orderMaterialReceipts.lineId, lineId)).returning({ units: orderMaterialReceipts.units });
+        if (gone.length) {
+          const total = gone.reduce((sum, r) => sum + Number(r.units), 0);
+          await tx.update(materials).set({ stock: sql`${materials.stock} - ${String(total)}::numeric` }).where(eq(materials.id, line.materialId));
+        }
+        await tx.update(orderMaterials).set({ delivered: false, deliveredAt: null, closedShortAt: null }).where(eq(orderMaterials.id, lineId));
+      }
+      await this.stampOrderDelivered(tx, line.orderId);
     });
   }
 
@@ -1529,15 +1645,84 @@ export class PostgresStorage implements IStorage {
     // between them used to leave either phantom stock or a vanished order with stock
     // still counted.
     await db.transaction(async (tx) => {
+      await tx.select({ id: materialOrders.id }).from(materialOrders).where(eq(materialOrders.id, id)).for('update');
+      await this.adoptWholeLineReceipts(tx, id);
+      // Everything its receipts put on the shelf comes back off, summed per material first:
+      // an UPDATE joined straight to the lines applied only one of two lines of a material.
       await tx.execute(sql`
         UPDATE materials m
-        SET stock = m.stock - om.units
-        FROM order_materials om
-        WHERE om.order_id = ${id} AND om.delivered = true AND om.material_id = m.id
+        SET stock = m.stock - r.units
+        FROM (
+          SELECT om.material_id, sum(rc.units) AS units
+          FROM order_material_receipts rc
+          JOIN order_materials om ON om.id = rc.line_id
+          WHERE om.order_id = ${id}
+          GROUP BY om.material_id
+        ) r
+        WHERE m.id = r.material_id
       `);
-      await tx.delete(orderMaterials).where(eq(orderMaterials.orderId, id));
+      await tx.delete(orderMaterials).where(eq(orderMaterials.orderId, id)); // their receipts go with them
       await tx.delete(materialOrders).where(eq(materialOrders.id, id));
     });
+  }
+
+  /**
+   * Lock a purchase-order line before what it has received changes: its order's row first, so
+   * two people at one order go one after the other and the order's delivered date comes out
+   * right, then the line's. Null when there's no such line.
+   */
+  private async lockOrderLine(tx: DbTx, lineId: string): Promise<OrderMaterial | null> {
+    const [found] = await tx.select({ orderId: orderMaterials.orderId }).from(orderMaterials).where(eq(orderMaterials.id, lineId));
+    if (!found) return null;
+    await tx.select({ id: materialOrders.id }).from(materialOrders).where(eq(materialOrders.id, found.orderId)).for('update');
+    await this.adoptWholeLineReceipts(tx, found.orderId);
+    const [line] = await tx.select().from(orderMaterials).where(eq(orderMaterials.id, lineId)).for('update');
+    return line ?? null;
+  }
+
+  private async receivedOnLine(tx: DbTx, lineId: string): Promise<number> {
+    const [row] = await tx
+      .select({ total: sql<string>`coalesce(sum(${orderMaterialReceipts.units}), 0)` })
+      .from(orderMaterialReceipts)
+      .where(eq(orderMaterialReceipts.lineId, lineId));
+    return Number(row?.total ?? 0);
+  }
+
+  /** An order is delivered once every line is closed: dated then, and undated when a line opens again. */
+  private async stampOrderDelivered(tx: DbTx, orderId: string): Promise<void> {
+    const lines = await tx.select({ delivered: orderMaterials.delivered }).from(orderMaterials).where(eq(orderMaterials.orderId, orderId));
+    const allClosed = lines.length > 0 && lines.every((l) => l.delivered);
+    const [order] = await tx.select({ dateDelivered: materialOrders.dateDelivered }).from(materialOrders).where(eq(materialOrders.id, orderId));
+    if (!order) return;
+    const dateDelivered = allClosed ? (order.dateDelivered ?? new Date()) : null;
+    if (dateDelivered?.getTime() === order.dateDelivered?.getTime()) return;
+    await tx.update(materialOrders).set({ dateDelivered }).where(eq(materialOrders.id, orderId));
+  }
+
+  /**
+   * Lines marked received before receipts existed have one receipt for the whole line, under
+   * the line's own id (scripts/migrate-po-receipts.sql). Until this version was deployed, the
+   * one before it could still mark lines received or not received without receipts; this
+   * brings such lines into step, the same two statements as the migration. Nothing this
+   * version does looks like that: a line it closes has receipts or was closed short, and a
+   * whole-line receipt is only ever on a line it can't add to. Runs when the server starts,
+   * and for an order before its lines change. Returns how many receipts it added or removed.
+   */
+  async adoptWholeLineReceipts(executor: DbTx | typeof db = db, orderId?: string): Promise<number> {
+    const onOrder = orderId ? sql`AND om.order_id = ${orderId}` : sql``;
+    const added = await executor.execute(sql`
+      INSERT INTO order_material_receipts (id, line_id, units, received_at)
+      SELECT om.id, om.id, om.units, coalesce(om.delivered_at, mo.date_delivered, mo.date_ordered) AT TIME ZONE 'UTC'
+      FROM order_materials om
+      JOIN material_orders mo ON mo.id = om.order_id
+      WHERE om.delivered AND om.closed_short_at IS NULL AND om.units > 0 ${onOrder}
+        AND NOT EXISTS (SELECT 1 FROM order_material_receipts r WHERE r.line_id = om.id)
+      ON CONFLICT (id) DO NOTHING`);
+    const removed = await executor.execute(sql`
+      DELETE FROM order_material_receipts r
+      USING order_materials om
+      WHERE r.id = r.line_id AND om.id = r.line_id AND NOT om.delivered ${onOrder}`);
+    return (added.rowCount ?? 0) + (removed.rowCount ?? 0);
   }
 
   /**
@@ -1572,12 +1757,13 @@ export class PostgresStorage implements IStorage {
   /**
    * What moved material stock after `since`, as far as the records show
    * (shared/material-count.ts): the batches logged since, each by the snapshot of what it
-   * drew, and the purchase-order lines marked received since. Also the counts and
-   * corrections recorded since, which a count dated before them can't be laid over.
+   * drew, and the purchase-order receipts recorded since, each delivery on its own. Also
+   * the counts and corrections recorded since, which a count dated before them can't be
+   * laid over.
    *
-   * A batch corrected or deleted since, and a delivery un-received since, are not
-   * listed. Those set the record straight about something earlier, and the count already
-   * is what was on the shelf.
+   * A batch corrected or deleted since, and a receipt undone since, are not listed. Those
+   * set the record straight about something earlier, and the count already is what was on
+   * the shelf.
    */
   async getMaterialMovementsSince(since: Date, executor: Pick<typeof db, 'select'> = db): Promise<MovementsSince> {
     const countDay = breweryDay(since);
@@ -1619,23 +1805,26 @@ export class PostgresStorage implements IStorage {
       batch.lines.push({ materialId: r.materialId, delta: -Number(r.used) });
     }
 
+    // A whole line received before receipts existed has its receipt under the line's own
+    // id, so a count being typed when this changed keeps its choice for it.
     const deliveryRows = await executor
       .select({
-        id: orderMaterials.id,
-        at: orderMaterials.deliveredAt,
+        id: orderMaterialReceipts.id,
+        at: orderMaterialReceipts.receivedAt,
         materialId: orderMaterials.materialId,
-        units: orderMaterials.units,
+        units: orderMaterialReceipts.units,
         supplier: suppliers.name,
       })
-      .from(orderMaterials)
+      .from(orderMaterialReceipts)
+      .innerJoin(orderMaterials, eq(orderMaterials.id, orderMaterialReceipts.lineId))
       .innerJoin(materialOrders, eq(materialOrders.id, orderMaterials.orderId))
       .leftJoin(suppliers, eq(suppliers.id, materialOrders.supplierId))
-      .where(and(eq(orderMaterials.delivered, true), gt(orderMaterials.deliveredAt, since)))
-      .orderBy(asc(orderMaterials.deliveredAt), asc(orderMaterials.id));
+      .where(gt(orderMaterialReceipts.receivedAt, since))
+      .orderBy(asc(orderMaterialReceipts.receivedAt), asc(orderMaterialReceipts.id));
     const deliveries: StockMovement[] = deliveryRows.map((r) => ({
       key: `delivery:${r.id}`,
       kind: "delivery",
-      at: r.at!.toISOString(),
+      at: r.at.toISOString(),
       title: r.supplier ?? "A supplier",
       detail: null,
       lines: [{ materialId: r.materialId, delta: Number(r.units) }],
@@ -1812,21 +2001,26 @@ export class PostgresStorage implements IStorage {
 
   /**
    * Each material's open purchase orders (shared/material-health.ts, OnOrder):
-   * every line not yet marked received, with its calendar due date — the day
+   * what's still to come on every open line, the amount ordered less what its
+   * receipts have brought, with its calendar due date — the day
    * the order was placed (as picked on the form, stored as midnight UTC) plus
    * that PO supplier's lead time, the default without a supplier. Computed and
    * returned as dates, never instants, so the server's time zone can't move
-   * them a day (review, 2026-09-24).
+   * them a day (review, 2026-09-24). The rest of a line received in part keeps
+   * the line's due date, so a late remainder reads as overdue.
    */
   async getMaterialOnOrder(): Promise<Map<string, OnOrder>> {
     const rows = (await db.execute(sql`
       SELECT om.material_id AS "materialId",
-        om.units::float8 AS units,
+        (om.units - coalesce(rc.units, 0))::float8 AS units,
         (mo.date_ordered::date + coalesce(s.lead_time_days, ${DEFAULT_LEAD_TIME_DAYS}))::text AS due
       FROM order_materials om
       JOIN material_orders mo ON mo.id = om.order_id
       LEFT JOIN suppliers s ON s.id = mo.supplier_id
-      WHERE NOT om.delivered AND om.units > 0`)).rows as Array<{ materialId: string; units: number; due: string }>;
+      LEFT JOIN (
+        SELECT line_id, sum(units) AS units FROM order_material_receipts GROUP BY line_id
+      ) rc ON rc.line_id = om.id
+      WHERE NOT om.delivered AND om.units - coalesce(rc.units, 0) > 0`)).rows as Array<{ materialId: string; units: number; due: string }>;
     const byMaterial = new Map<string, OnOrder>();
     for (const r of rows) {
       const delivery = { units: Number(r.units), due: r.due };

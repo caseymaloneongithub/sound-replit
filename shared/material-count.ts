@@ -24,7 +24,7 @@ import { PICKUP_POLICY } from "./pickup-policy";
 
 /** Something recorded after a count that moved material stock. */
 export type StockMovement = {
-  /** "batch:<production id>" or "delivery:<purchase-order line id>". */
+  /** "batch:<production id>" or "delivery:<purchase-order receipt id>". */
   key: string;
   kind: "batch" | "delivery";
   /** When it was recorded: an ISO instant. */

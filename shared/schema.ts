@@ -1376,17 +1376,36 @@ export const materialOrders = pgTable("material_orders", {
   createdAt: timestamp("created_at").defaultNow(),
 });
 
-// Purchase-order line items; marking a line delivered increments material stock
+// Purchase-order line items. What arrives against a line is in its receipts
+// (order_material_receipts), each of which added its amount to material stock.
 export const orderMaterials = pgTable("order_materials", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => materialOrders.id),
   materialId: varchar("material_id").notNull().references(() => materials.id),
-  units: decimal("units", { precision: 16, scale: 6 }).notNull(),
+  units: decimal("units", { precision: 16, scale: 6 }).notNull(), // the amount ordered
+  // The line is closed: nothing more is expected on it. Either its receipts cover what
+  // was ordered, or someone said the rest isn't coming (closed_short_at).
   delivered: boolean("delivered").notNull().default(false),
-  // When the line was marked received; cleared if that is undone. A count typed in
-  // after it was taken reads this to list the deliveries marked since
-  // (shared/material-count.ts). Null on lines received before 2026-12-03.
+  // When the line closed; cleared when it opens again. Null on lines received before
+  // 2026-12-03.
   deliveredAt: timestamp("delivered_at"),
+  // When it was closed with less received than ordered: the rest isn't coming
+  // (owner, 2026-12-08). Null on a line closed by its receipts.
+  closedShortAt: timestamp("closed_short_at", { withTimezone: true }),
+});
+
+// One delivery against a purchase-order line, all of it or part (owner, 2026-12-08: "need
+// to be able to mark purchase orders partially received"). Recording it added its units to
+// the material's stock; undoing it deletes it and takes them back off. A count typed in
+// after it was taken lists the receipts since (shared/material-count.ts). Lines received
+// before receipts existed have one for the whole line, under the line's own id
+// (scripts/migrate-po-receipts.sql).
+export const orderMaterialReceipts = pgTable("order_material_receipts", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  lineId: varchar("line_id").notNull().references(() => orderMaterials.id, { onDelete: "cascade" }),
+  units: decimal("units", { precision: 16, scale: 6 }).notNull(),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+  receivedByUserId: varchar("received_by_user_id").references(() => users.id, { onDelete: "set null" }),
 });
 
 // Insert schemas - MATERIALS INVENTORY MODULE
@@ -1421,6 +1440,7 @@ export type ProcessMaterial = typeof processMaterials.$inferSelect;
 export type Production = typeof productions.$inferSelect;
 export type MaterialOrder = typeof materialOrders.$inferSelect;
 export type OrderMaterial = typeof orderMaterials.$inferSelect;
+export type OrderMaterialReceipt = typeof orderMaterialReceipts.$inferSelect;
 
 // ---------------------------------------------------------------------------
 // Claim-your-store: a new contact at a store we already serve verifies an email,
