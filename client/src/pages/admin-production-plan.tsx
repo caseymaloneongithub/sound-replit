@@ -35,8 +35,10 @@ import {
   demandGallons,
   followThrough,
   forecastWeeks,
+  keptTanks,
   lineGallonsOut,
   mondayOf,
+  nextInRow,
   planCycles,
   projectStock,
   proposeCycle,
@@ -48,6 +50,7 @@ import {
   type PlanLine,
   type PlanLineKind,
   type PlanSettings,
+  type PlanVessel,
   type SavedCycle,
 } from "@shared/production-plan";
 
@@ -152,7 +155,7 @@ export default function AdminProductionPlan() {
           {offRhythm.map((c) => <OffRhythmCycle key={c.brewDay} cycle={c} onDone={refresh} />)}
         </div>
 
-        <SettingsCard settings={settings} onChange={setDraft} {...settingsButtons} />
+        <SettingsCard settings={settings} inputs={inputs} onChange={setDraft} {...settingsButtons} />
         <ForecastCard inputs={inputs} settings={settings} onChange={setDraft} {...settingsButtons} />
         <CapacityCard inputs={inputs} settings={settings} />
         <ProjectionCard inputs={inputs} settings={settings} projection={computed.projection} />
@@ -242,8 +245,20 @@ function SaveSettingsButtons({ dirty, saving, onSave, onReset, testId }: Setting
 
 // ---- Settings ----------------------------------------------------------------------
 
-function SettingsCard({ settings: s, onChange, ...buttons }: SettingsButtons & { settings: PlanSettings; onChange: (s: PlanSettings) => void }) {
+function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsButtons & { settings: PlanSettings; inputs: PlanInputs; onChange: (s: PlanSettings) => void }) {
   const set = (patch: Partial<PlanSettings>) => onChange({ ...s, ...patch });
+  // Fermenters, then brites, each in name order.
+  const byName = (a: PlanVessel, b: PlanVessel) => a.name.localeCompare(b.name, undefined, { numeric: true });
+  const tanks = [...inputs.vessels.filter((v) => v.kind === "fermenter").sort(byName), ...inputs.vessels.filter((v) => v.kind === "brite").sort(byName)];
+  const flavorName = (id: string) => inputs.flavors.find((f) => f.id === id)?.name ?? null;
+  // What the next cycle keeps each tank for, on these settings.
+  const keptNow = keptTanks(upcomingBrewDays(inputs.today, s, 1)[0], inputs, s, []);
+  const keep = (vesselId: string, flavorId: string) => {
+    const tankFlavors = { ...s.tankFlavors };
+    if (flavorId === "any") delete tankFlavors[vesselId];
+    else tankFlavors[vesselId] = flavorId;
+    set({ tankFlavors });
+  };
   const weekdaySelect = (id: string, value: number, pick: (n: number) => void) => (
     <Select value={String(value)} onValueChange={(v) => pick(Number(v))}>
       <SelectTrigger id={id} className="h-9 w-40" data-testid={`select-${id}`}><SelectValue /></SelectTrigger>
@@ -310,6 +325,44 @@ function SettingsCard({ settings: s, onChange, ...buttons }: SettingsButtons & {
           </label>
         </div>
         {s.maxWeeks < s.minWeeks && <p className="text-sm text-destructive">The most weeks of stock can't be below the least.</p>}
+
+        {/* Owner, 2026-12-09: "we've limited FV1 and BT3 to just Sunbreak", and "We strongly prefer
+            using a fermenter or brite at least 2x in a row for a consistent flavor." */}
+        <div className="space-y-3 border-t pt-4" data-testid="plan-tanks">
+          <div className="max-w-3xl">
+            <h3 className="text-sm font-semibold">Tanks and flavors</h3>
+            <p className="text-sm text-muted-foreground">
+              A tank kept for one flavor is planned for nothing else. Any other fermenter or brite is saved for its flavor until it has had it this many times in a row,
+              while more of that flavor is due within two weeks. One whose flavor has plenty of stock can change sooner, and the cycle says why.
+            </p>
+          </div>
+          <NumberField id="batches-in-a-row" label="Keep a tank on its flavor for" value={s.batchesInARow} step="1" width="w-20" suffix="batches in a row"
+            onChange={(n) => set({ batchesInARow: Math.min(6, Math.max(1, Math.round(n))) })} />
+          <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
+            {tanks.map((v) => {
+              const kept = s.tankFlavors[v.id] ?? "any";
+              const lastName = v.run ? flavorName(v.run.flavorId) ?? "a flavor not planned now" : null;
+              const saved = keptNow.get(v.id);
+              return (
+                <div key={v.id} className="space-y-1" data-testid={`tank-${v.name}`}>
+                  <Label htmlFor={`kept-${v.id}`} className="text-sm">{v.name}</Label>
+                  <Select value={kept} onValueChange={(f) => keep(v.id, f)}>
+                    <SelectTrigger id={`kept-${v.id}`} className="h-9 w-48" data-testid={`select-kept-${v.name}`}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="any">Any flavor</SelectItem>
+                      {inputs.flavors.map((f) => <SelectItem key={f.id} value={f.id}>{f.name} only</SelectItem>)}
+                      {kept !== "any" && flavorName(kept) === null && <SelectItem value={kept}>A flavor not planned now</SelectItem>}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground" data-testid={`text-run-${v.name}`}>
+                    {v.run ? `Last ${v.run.count === 1 ? "batch" : `${v.run.count} batches`}: ${lastName}` : "No batches yet"}
+                    {saved && !saved.own && <><br />Saved for {nextInRow(saved, flavorName(saved.flavorId) ?? "it")}</>}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </CardContent>
     </Card>
   );

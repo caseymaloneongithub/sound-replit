@@ -57,6 +57,17 @@ export const planSettingsSchema = z.object({
   seasonality: z.boolean(),
   /** A typical week now, per flavor, in place of the order history where set. */
   baseline: z.record(z.string(), z.object({ cases: z.number().min(0).max(100_000), sixtels: z.number().min(0).max(10_000) })),
+  /**
+   * Tanks kept for one flavor, by tank (owner, 2026-12-09: "we've limited FV1 and BT3 to
+   * just Sunbreak"): the plan brews and drains nothing else into them.
+   */
+  tankFlavors: z.record(z.string().min(1), z.string().min(1)),
+  /**
+   * Batches of one flavor a fermenter or brite has in a row before the plan changes its
+   * flavor (owner, 2026-12-09: "We strongly prefer using a fermenter or brite at least 2x in
+   * a row for a consistent flavor"). 1 lets a tank change after any batch.
+   */
+  batchesInARow: z.number().int().min(1).max(6),
 });
 export type PlanSettings = z.infer<typeof planSettingsSchema>;
 
@@ -75,6 +86,8 @@ export const DEFAULT_PLAN_SETTINGS: PlanSettings = {
   growthBy: "2027-04-01",
   seasonality: true,
   baseline: {},
+  tankFlavors: {},
+  batchesInARow: 2,
 };
 
 /** Saved settings over the defaults, so a setting added later still has a value. */
@@ -128,7 +141,33 @@ export type PlanVessel = {
   holding: { flavorId: string; gallons: number; since: string } | null;
   /** An empty tank marked as holding a flavor's starter. */
   starter: { flavorId: string; gallons: number | null } | null;
+  /** Fermenters and brites: the flavor of its last batch, and how many batches of it in a row. */
+  run: TankRun | null;
 };
+
+export type TankRun = { flavorId: string; count: number };
+
+/**
+ * Each tank's run from the batches it has held, oldest first. A fill that starts while one of
+ * the same flavor is still in the tank is part of that batch (a part split off, or a second
+ * fermenter drained into the same brite); one that starts as the last ends, as a brew on its
+ * starter does, is the next batch. Times are milliseconds; an open fill has no end.
+ */
+export function tankRunsFromFills(fills: { vesselId: string; flavorId: string; filledMs: number; emptiedMs: number | null }[]) {
+  const runs = new Map<string, TankRun>();
+  const openUntil = new Map<string, number>();
+  for (const f of fills) {
+    const run = runs.get(f.vesselId);
+    const until = f.emptiedMs ?? Infinity;
+    if (run && run.flavorId === f.flavorId && f.filledMs < (openUntil.get(f.vesselId) ?? -Infinity)) {
+      openUntil.set(f.vesselId, Math.max(openUntil.get(f.vesselId)!, until));
+      continue;
+    }
+    runs.set(f.vesselId, { flavorId: f.flavorId, count: run?.flavorId === f.flavorId ? run.count + 1 : 1 });
+    openUntil.set(f.vesselId, until);
+  }
+  return runs;
+}
 
 export type PlanInputs = {
   today: string;
@@ -401,31 +440,158 @@ function fermentersOn(dayAt: string, inputs: PlanInputs, s: PlanSettings, lines:
 export type Proposal = { lines: PlanLine[]; notes: string[] };
 
 const flavorNames = (inputs: PlanInputs) => new Map(inputs.flavors.map((f) => [f.id, f.name]));
+/** "BT1 and BT2", "FV1, FV3 and FV4". */
+const listWords = (xs: string[]) => (xs.length <= 2 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+const NTH = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh"];
+const COUNT_WORDS = ["no", "one", "two", "three", "four", "five", "six"];
+/** Most first, with equal (or both endless) as equal. */
+const mostFirst = (x: number, y: number) => (x === y ? 0 : x > y ? -1 : 1);
 
-/**
- * A cycle's brews, given the lines of the cycles before it. Each flavor below its target
- * at the cycle's first canning day gets a fermenter, the neediest first: a tank holding
- * that flavor's starter, then an empty one, and only then one whose starter would be
- * dumped, the starter of the flavor with the most weeks of stock first; of those, the
- * smallest tank whose batch covers what the flavor needs, or else the biggest; all within
- * the tea a brew day allows. A batch keeps its starter's share, so a tank short of
- * starter brews a smaller batch. Notes say why a flavor that is due got nothing.
- */
-function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[], newId: () => string): Proposal {
-  const days = cycleDays(brewDay, s);
-  const firstCan = days.cans[0];
-  const notes: string[] = [];
+/** How a flavor stands at a cycle's first canning day, without that cycle's own batches. */
+type Standing = { at: number; weekly: number; need: number; room: number; cover: number };
 
-  // Where each flavor stands at the first canning day without this cycle.
+function standings(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[]) {
+  const firstCan = cycleDays(brewDay, s).cans[0];
   const sim = simulate(inputs, s, earlier, Math.max(1, daysBetween(inputs.today, firstCan) + 1));
-  const want = new Map<string, { need: number; room: number; weekly: number; cover: number }>();
+  const out = new Map<string, Standing>();
   for (const f of inputs.flavors) {
     const series = sim.get(f.id)!;
     const at = series.find((x) => x.day === firstCan)?.end ?? series[series.length - 1]?.end ?? 0;
     const weekly = demandGallons(weekDemand(f.id, mondayOf(firstCan), inputs, s));
     // Enough to last to the next cycle's canning with the least stock still there, and no more than the most.
-    want.set(f.id, { need: weekly * (s.minWeeks + 1) - at, room: weekly * s.maxWeeks - at, weekly, cover: weekly > 0 ? at / weekly : Infinity });
+    out.set(f.id, { at, weekly, need: weekly * (s.minWeeks + 1) - at, room: weekly * s.maxWeeks - at, cover: weekly > 0 ? at / weekly : Infinity });
   }
+  return out;
+}
+
+/**
+ * Whether more of a flavor is due within two cycles: below its least stock by the next
+ * cycle's canning, with room under the most for a batch by then. A tank short of its
+ * batches in a row is saved for its flavor only while more of it is due that soon; held for
+ * a flavor that sells slowly, it would stand empty for weeks (prod, 2026-12-09: FV3 and FV4
+ * each had one batch of a flavor that sells under 20 gal a week).
+ */
+function comingFrom(standing: Map<string, Standing>, inputs: PlanInputs, s: PlanSettings) {
+  const outputs = inputs.vessels.filter((v) => v.kind === "fermenter" && (v.capacityGal ?? 0) > 0).map((v) => tankOutput(v, s));
+  const smallest = outputs.length ? Math.min(...outputs) : 0;
+  return (flavorId: string) => {
+    const w = standing.get(flavorId);
+    return !!w && w.weekly > 0 && w.need + w.weekly > 0 && w.room + w.weekly >= smallest * 0.5;
+  };
+}
+
+/**
+ * Each tank's run as of a day: what it has held, then the plan's brews into fermenters and
+ * drains into brites before that day, one batch a tank a day.
+ */
+function tankRuns(dayAt: string, inputs: PlanInputs, lines: PlanLine[]) {
+  const runs = new Map<string, TankRun>();
+  for (const v of inputs.vessels) if (v.run) runs.set(v.id, { ...v.run });
+  const kind = new Map(inputs.vessels.map((v) => [v.id, v.kind]));
+  const batches = new Map<string, { day: string; vesselId: string; flavorId: string }>();
+  for (const l of lines) {
+    if (l.day >= dayAt) continue;
+    const into = l.kind === "brew" && kind.get(l.vesselId) === "fermenter" ? l.vesselId
+      : l.kind === "drain" && l.toVesselId && kind.get(l.toVesselId) === "brite" ? l.toVesselId
+        : null;
+    if (into) batches.set(`${l.day}|${into}`, { day: l.day, vesselId: into, flavorId: l.flavorId });
+  }
+  for (const b of Array.from(batches.values()).sort((a, c) => a.day.localeCompare(c.day))) {
+    const run = runs.get(b.vesselId);
+    runs.set(b.vesselId, { flavorId: b.flavorId, count: run?.flavorId === b.flavorId ? run.count + 1 : 1 });
+  }
+  return runs;
+}
+
+/** A tank kept for a flavor: set aside for it in the settings (own), or saved for more of it after a short run. */
+export type Kept = { flavorId: string; own: boolean; count: number };
+
+/**
+ * The flavor a tank is kept for, if any: the one it is set aside for; or else the one it has
+ * had fewer times in a row than the settings ask, while more of that flavor is coming. A
+ * fermenter holding another flavor's starter has been moved on by hand and isn't held to its run.
+ */
+function keptFor(v: PlanVessel, run: TankRun | undefined, s: PlanSettings, coming: (flavorId: string) => boolean, starterOf: string | null = null): Kept | null {
+  const own = s.tankFlavors[v.id];
+  if (own) return { flavorId: own, own: true, count: 0 };
+  if (!run || run.count >= s.batchesInARow || !coming(run.flavorId)) return null;
+  if (starterOf && starterOf !== run.flavorId) return null;
+  return { flavorId: run.flavorId, own: false, count: run.count };
+}
+
+/** What a tank short of its run is saved for: "a second Mist in a row". */
+export const nextInRow = (k: Kept, flavorName: string) => `a ${NTH[k.count] ?? "further"} ${flavorName} in a row`;
+/** "FV1 for Sunbreak", "BT2 for a second Mist in a row". */
+const keptWords = (v: PlanVessel, k: Kept, name: Map<string, string>) => {
+  const flavor = name.get(k.flavorId) ?? "another flavor";
+  return k.own ? `${v.name} for ${flavor}` : `${v.name} for ${nextInRow(k, flavor)}`;
+};
+
+/**
+ * The brite a batch of a flavor drains into: one kept for the flavor (0); then one whose last
+ * batch was the flavor (1); then one that may change flavor (2); and last one changing
+ * before its batches in a row (3). Of those that change, the one whose last flavor has the
+ * most weeks of stock first, so a flavor brewed in the same cycle keeps its brite. None when
+ * each free brite is kept for another flavor.
+ */
+function briteFor(flavorId: string, free: PlanVessel[], kept: (b: PlanVessel) => Kept | null, runs: Map<string, TankRun>, s: PlanSettings, coverOf: (flavorId: string) => number) {
+  const score = (b: PlanVessel) => {
+    const k = kept(b);
+    if (k) return k.flavorId === flavorId ? 0 : Infinity;
+    const run = runs.get(b.id);
+    return !run ? 2 : run.flavorId === flavorId ? 1 : run.count < s.batchesInARow ? 3 : 2;
+  };
+  const cover = (b: PlanVessel) => coverOf(runs.get(b.id)?.flavorId ?? "");
+  return free
+    .map((brite) => ({ brite, at: score(brite) }))
+    .filter((x) => x.at < Infinity)
+    .sort((a, c) => a.at - c.at || (a.at >= 2 ? mostFirst(cover(a.brite), cover(c.brite)) : 0))[0] ?? null;
+}
+
+/** The tanks kept for a flavor in a cycle: the fermenters on its brew day, the brites on its drain day. */
+export function keptTanks(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[]) {
+  const days = cycleDays(brewDay, s);
+  const coming = comingFrom(standings(brewDay, inputs, s, earlier), inputs, s);
+  const tanks = fermentersOn(brewDay, inputs, s, earlier);
+  const runs = { fermenter: tankRuns(days.brew, inputs, earlier), brite: tankRuns(days.drain, inputs, earlier) };
+  const out = new Map<string, Kept>();
+  for (const v of inputs.vessels) {
+    if (v.kind === "fridge") continue;
+    const t = v.kind === "fermenter" ? tanks.get(v.id) : undefined;
+    const k = keptFor(v, runs[v.kind].get(v.id), s, coming, t && t.starter > 0 ? t.flavorId : null);
+    if (k) out.set(v.id, k);
+  }
+  return out;
+}
+
+/**
+ * A cycle's brews, given the lines of the cycles before it. Each flavor below its target
+ * at the cycle's first canning day gets a fermenter, the neediest first: a tank kept for
+ * it, then one holding its starter, then an empty one, and only then one whose starter would
+ * be dumped, the starter of the flavor with the most weeks of stock first; of those, one that
+ * isn't cut short of its batches in a row, then one whose last batch was the flavor, then
+ * the smallest tank whose batch covers what the flavor needs, or else the biggest; all
+ * within the tea a brew day allows and what the brites and the free half-barrels can take
+ * on the drain day.
+ *
+ * A tank kept for a flavor (owner, 2026-12-09) takes no other: one set aside for it, and one
+ * short of its batches of it in a row while more of it is coming. A batch keeps its
+ * starter's share, so a tank short of starter brews a smaller batch. Notes say why a flavor
+ * that is due got nothing, and why a batch is held.
+ */
+function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[], newId: () => string): Proposal {
+  const days = cycleDays(brewDay, s);
+  const firstCan = days.cans[0];
+  const notes: string[] = [];
+  const name = flavorNames(inputs);
+  const drainDay = WEEKDAY_NAMES[weekdayOf(days.drain)];
+
+  // Where each flavor stands at the first canning day without this cycle, and what's left to
+  // make as the cycle's batches are chosen. Which tanks are kept goes by where it stood.
+  const standing = standings(brewDay, inputs, s, earlier);
+  const want = new Map(Array.from(standing.entries()).map(([id, w]) => [id, { ...w }]));
+  const coming = comingFrom(standing, inputs, s);
+  const coverOf = (id: string) => standing.get(id)?.cover ?? Infinity;
 
   const tanks = fermentersOn(brewDay, inputs, s, earlier);
   const fermenters = inputs.vessels
@@ -437,12 +603,47 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   const picks: PlanLine[] = [];
   let tea = 0;
   const teaLeft = () => s.teaPerBrewDay - tea;
-  // What the canning days and the fridge's free half-barrels can take this cycle, after the
-  // half-barrels earlier cycles left waiting are canned: brewing more would only sit in the brites.
+
+  // The fermenters kept for a flavor, counting the plan's own batches before this cycle.
+  const brewRuns = tankRuns(brewDay, inputs, earlier);
+  const keptOf = (v: PlanVessel) => {
+    const t = tanks.get(v.id);
+    return keptFor(v, brewRuns.get(v.id), s, coming, t && t.starter > 0 ? t.flavorId : null);
+  };
+  const takes = (v: PlanVessel, flavorId: string) => {
+    const k = keptOf(v);
+    return !k || k.flavorId === flavorId;
+  };
+
+  // Where each batch goes on the drain day: into a brite that takes its flavor, as far as
+  // the canning days can can this cycle after the half-barrels earlier cycles left waiting,
+  // and into the fridge's free half-barrels. Brewing more would only sit in the tanks.
+  const drainRuns = tankRuns(days.drain, inputs, earlier);
+  const brites = inputs.vessels.filter((v) => v.kind === "brite" && (v.capacityGal ?? 0) > 0);
+  const briteKept = (b: PlanVessel) => keptFor(b, drainRuns.get(b.id), s, coming);
+  const britesBooked = new Set<string>();
+  const britesLeft = () => brites.filter((b) => !britesBooked.has(b.id));
+  const briteOpen = (flavorId: string) => briteFor(flavorId, britesLeft(), briteKept, drainRuns, s, coverOf)?.brite ?? null;
   const waitingHalves = total(plannedHalvesOn(days.drain, inputs, earlier));
   const halvesFree = Math.max(0, s.halfBarrels - total(inputs.fridgeHalfBarrels) - waitingHalves);
-  let outLeft = Math.max(0, canningGallons(days.cans.length, mondayOf(firstCan), inputs, s) - waitingHalves * HALF) + halvesFree * HALF;
-  let held = false;
+  let canLeft = Math.max(0, canningGallons(days.cans.length, mondayOf(firstCan), inputs, s) - waitingHalves * HALF);
+  let halvesLeft = halvesFree * HALF;
+  const roomFor = (flavorId: string) => {
+    const b = briteOpen(flavorId);
+    return (b ? Math.min(b.capacityGal ?? 0, canLeft) : 0) + halvesLeft;
+  };
+  /** Why no brite is left for a flavor: the ones left are kept for others, or every one is taken. */
+  const noBriteWords = (flavorId: string) => {
+    const kept = britesLeft().flatMap((b) => {
+      const k = briteKept(b);
+      return k && k.flavorId !== flavorId ? [keptWords(b, k, name)] : [];
+    });
+    if (!kept.length) return `every brite is taken on ${drainDay}`;
+    return kept.length === 1 ? `the one brite left on ${drainDay} is kept, ${kept[0]}` : `the brites left on ${drainDay} are kept, ${listWords(kept)}`;
+  };
+  let heldByCanning = false;
+  const heldNotes: string[] = [];
+
   const due = (flavorId: string, v: PlanVessel) => {
     const w = want.get(flavorId);
     return !!w && w.need > 0 && w.room >= tankOutput(v, s) * 0.5;
@@ -456,9 +657,17 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
       return batch - starterToKeep(v, batch, s);
     };
     let fresh = Math.round(Math.min(same ? Math.max(0, full - tank.starter) : full * (1 - s.starterShare), same ? teaOnStarter(tank.starter, s) : Infinity, teaLeft()));
-    if (madeBy(fresh) > outLeft) {
-      fresh = Math.max(0, Math.floor(fresh - (madeBy(fresh) - outLeft)));
-      held = true;
+    const brite = briteOpen(flavorId);
+    const room = roomFor(flavorId);
+    if (madeBy(fresh) > room) {
+      fresh = Math.max(0, Math.floor(fresh - (madeBy(fresh) - room)));
+      if (fresh >= SMALLEST_BREW) {
+        // Held by the canning days when they're what's short; otherwise by its brite, or the want of one.
+        const what = name.get(flavorId) ?? "batch";
+        if ((brite && canLeft <= (brite.capacityGal ?? 0)) || (!brite && canLeft < SMALLEST_BREW)) heldByCanning = true;
+        else if (brite) heldNotes.push(`${v.name}'s ${what} is held to what ${brite.name} and the free half-barrels take.`);
+        else heldNotes.push(`${v.name}'s ${what} is held to what the free half-barrels take: ${noBriteWords(flavorId)}.`);
+      }
     }
     if (fresh < SMALLEST_BREW) return false;
     const line: PlanLine = { id: newId(), day: days.brew, kind: "brew", vesselId: v.id, toVesselId: null, flavorId, gallons: fresh, cases: null, sixtels: null, halfBarrels: null };
@@ -466,19 +675,30 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
     const w = want.get(flavorId)!;
     w.need -= made;
     w.room -= made;
-    outLeft -= made;
+    // Its brite, as far as the canning days go, and half-barrels for the rest.
+    const intoBrite = brite ? Math.min(made, brite.capacityGal ?? 0, canLeft) : 0;
+    if (brite && intoBrite >= 10) {
+      britesBooked.add(brite.id);
+      canLeft -= intoBrite;
+      halvesLeft = Math.max(0, halvesLeft - (made - intoBrite));
+    } else halvesLeft = Math.max(0, halvesLeft - made);
     tea += fresh;
     used.add(v.id);
     picks.push(line);
     return true;
   };
 
-  // A tank holding a flavor's starter stays on that flavor when it is due.
-  for (const v of free) {
+  // The flavors due, neediest first, each into the best tank left that takes it: one kept for
+  // it, then one holding its starter, an empty one, and last one whose starter would be
+  // dumped. Neediest first across all of them: tank by tank, the tanks holding starter took
+  // the tea before a flavor with no tank of its own was looked at (prod, 2026-12-09: with FV1
+  // kept for Sunbreak, Wildberry ran out for want of 200 gal of tea). A tank holding the
+  // starter of another flavor that is due waits for that flavor, as it did.
+  const keptForIt = (v: PlanVessel, flavorId: string) => (keptOf(v)?.flavorId === flavorId ? 0 : 1);
+  const savedForAnother = (v: PlanVessel, flavorId: string) => {
     const t = tanks.get(v.id)!;
-    if (t.flavorId && t.starter > 0 && due(t.flavorId, v)) take(v, t.flavorId);
-  }
-  // The flavors still due, neediest first, into the tanks left.
+    return t.starter > 0 && !!t.flavorId && t.flavorId !== flavorId && due(t.flavorId, v);
+  };
   const rank = (v: PlanVessel, flavorId: string) => {
     const t = tanks.get(v.id)!;
     return t.starter <= 0 ? 1 : t.flavorId === flavorId ? 0 : 2;
@@ -486,19 +706,32 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   // A starter that would be dumped: the one whose flavor has the most weeks of stock goes first.
   const starterCover = (v: PlanVessel) => {
     const t = tanks.get(v.id)!;
-    return t.starter > 0 && t.flavorId ? want.get(t.flavorId)?.cover ?? Infinity : Infinity;
+    return t.starter > 0 && t.flavorId ? coverOf(t.flavorId) : Infinity;
   };
+  // A tank changing flavor before its batches in a row goes after one that isn't.
+  const early = (v: PlanVessel, flavorId: string) => {
+    const run = brewRuns.get(v.id);
+    return run && run.flavorId !== flavorId && run.count < s.batchesInARow ? 1 : 0;
+  };
+  // A tank whose last batch was the flavor keeps it the same.
+  const lastWas = (v: PlanVessel, flavorId: string) => (brewRuns.get(v.id)?.flavorId === flavorId ? 0 : 1);
   // The smallest tank whose batch covers the need, or else the biggest.
   const fit = (v: PlanVessel, need: number) => (tankOutput(v, s) >= need ? tankOutput(v, s) : 1e6 - tankOutput(v, s));
-  while (teaLeft() >= SMALLEST_BREW && outLeft >= SMALLEST_BREW) {
+  while (teaLeft() >= SMALLEST_BREW && canLeft + halvesLeft >= SMALLEST_BREW) {
     const left = free.filter((v) => !used.has(v.id));
     const short = inputs.flavors.map((f) => f.id).filter((id) => want.get(id)!.need > 0).sort((a, b) => want.get(b)!.need - want.get(a)!.need);
     let placed = false;
     for (const id of short) {
       const need = want.get(id)!.need;
       const v = left
-        .filter((t) => due(id, t))
-        .sort((a, b) => rank(a, id) - rank(b, id) || (rank(a, id) === 2 ? starterCover(b) - starterCover(a) : 0) || fit(a, need) - fit(b, need))[0];
+        .filter((t) => takes(t, id) && !savedForAnother(t, id) && due(id, t))
+        .sort((a, b) =>
+          keptForIt(a, id) - keptForIt(b, id)
+          || rank(a, id) - rank(b, id)
+          || (rank(a, id) === 2 ? mostFirst(starterCover(a), starterCover(b)) : 0)
+          || early(a, id) - early(b, id)
+          || lastWas(a, id) - lastWas(b, id)
+          || fit(a, need) - fit(b, need))[0];
       if (v && take(v, id)) {
         placed = true;
         break;
@@ -512,24 +745,30 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   for (const f of inputs.flavors) {
     const w = want.get(f.id)!;
     if (w.need <= 0 || w.weekly <= 0 || picks.some((p) => p.flavorId === f.id)) continue;
+    const open = free.filter((v) => !used.has(v.id));
     if (w.room < smallest * 0.5) {
       notes.push(`${f.name} is due, but the smallest batch, about ${Math.round(smallest)} gal, would take about ${Math.round(smallest / w.weekly)} weeks to sell.`);
     } else if (teaLeft() < SMALLEST_BREW) {
       notes.push(`${f.name} is due, but the brew day's ${s.teaPerBrewDay} gal of tea is used up.`);
-    } else if (outLeft < SMALLEST_BREW) {
-      notes.push(`${f.name} is due, but the canning days and the fridge's half-barrels are full this cycle.`);
+    } else if (roomFor(f.id) < SMALLEST_BREW) {
+      notes.push(!briteOpen(f.id) && canLeft >= SMALLEST_BREW
+        ? `${f.name} is due, but the fridge's half-barrels are full and ${noBriteWords(f.id)}.`
+        : `${f.name} is due, but the canning days and the fridge's half-barrels are full this cycle.`);
+    } else if (open.length > 0 && !open.some((v) => takes(v, f.id))) {
+      notes.push(`${f.name} is due, but the free fermenters are kept, ${listWords(open.map((v) => keptWords(v, keptOf(v)!, name)))}.`);
     } else {
       notes.push(`${f.name} is due, but no fermenter is free on ${WEEKDAY_NAMES[weekdayOf(brewDay)]}.`);
     }
   }
-  if (held) notes.push(`Brewing is held to what ${s.casesPerCanDay} cases a canning day and the free half-barrels can take.`);
+  if (heldByCanning) notes.push(`Brewing is held to what ${s.casesPerCanDay} cases a canning day and the free half-barrels can take.`);
+  notes.push(...heldNotes);
   if (!picks.length && !notes.length) notes.push("Nothing is due this cycle: every flavor keeps its least stock without a batch.");
   return { lines: picks, notes };
 }
 
 /**
  * A cycle's drains, canning and kegging, from its brews: each batch, less the starter it
- * keeps, into a brite of its flavor, and what doesn't fit into half-barrels for the
+ * keeps, into a brite that takes its flavor, and what doesn't fit into half-barrels for the
  * fridge; each brite canned, with the sixtels its flavor sells, on the canning day with
  * the most room, split over two days when one can't take it all; then the half-barrels the
  * plan has filled, canned or kegged where the canning days have room.
@@ -561,22 +800,26 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
   // waiting from before; the rest goes into half-barrels, so the brites are empty again by
   // the next drain.
   let briteBudget = Math.max(0, canningGallons(days.cans.length, mondayOf(firstCan), inputs, s) - total(waiting) * HALF);
-  const drains = Array.from(batches.values())
-    .map((b) => ({ ...b, out: Math.floor(b.batch - starterToKeep(b.vessel, b.batch, s)) }))
-    .sort((a, b) => b.out - a.out);
+  const drains = Array.from(batches.values()).map((b) => ({ ...b, out: Math.floor(b.batch - starterToKeep(b.vessel, b.batch, s)) }));
+  // Each batch, in the order the brews are listed, into one empty brite, the best left for its
+  // flavor: the floor drains into a brite once, when it's empty (review, 2026-12-07: two
+  // fermenters of a flavor were sent into one brite), and a brite stays on a flavor (owner,
+  // 2026-12-09). A brite kept for a flavor takes only its batches. What a batch's brite can't
+  // take goes into half-barrels. The order is the one the plan chose the brews in, neediest
+  // first, and it booked their brites the same way: when the drains were sent biggest first,
+  // or kept brites were handed out before the rest, a batch the plan had sized for a brite
+  // could land in half-barrels and part of it had nowhere to go (prod, 2026-12-10).
+  const standing = standings(brewDay, inputs, s, earlier);
+  const coming = comingFrom(standing, inputs, s);
+  const coverOf = (id: string) => standing.get(id)?.cover ?? Infinity;
+  const runs = tankRuns(days.drain, inputs, earlier);
+  const kept = (b: PlanVessel) => keptFor(b, runs.get(b.id), s, coming);
   for (const d of drains) {
     let left = d.out;
-    // Empty brites only: the floor drains into a brite once, when it's empty, and refuses
-    // one already holding beer (review, 2026-12-07: two fermenters of a flavor were sent
-    // into one brite). A second batch takes another brite or goes into half-barrels.
-    const order = brites.filter((t) => !briteUse.has(t.id));
-    for (const t of order) {
-      if (left <= 0 || briteBudget < 10) break;
-      const used = briteUse.get(t.id)?.gallons ?? 0;
-      const room = (t.capacityGal ?? 0) - used;
-      if (room < 10) continue;
-      const moved = Math.min(left, Math.floor(room), Math.floor(briteBudget));
-      briteUse.set(t.id, { flavorId: d.flavorId, gallons: used + moved });
+    const t = briteFor(d.flavorId, brites.filter((b) => !briteUse.has(b.id)), kept, runs, s, coverOf)?.brite ?? null;
+    const moved = t ? Math.min(left, Math.floor(t.capacityGal ?? 0), Math.floor(briteBudget)) : 0;
+    if (t && moved >= 10) {
+      briteUse.set(t.id, { flavorId: d.flavorId, gallons: moved });
       lines.push({ id: newId(), day: days.drain, kind: "drain", vesselId: d.vessel.id, toVesselId: t.id, flavorId: d.flavorId, gallons: moved, cases: null, sixtels: null, halfBarrels: null });
       left -= moved;
       briteBudget -= moved;
@@ -714,6 +957,37 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
       const dumped = t.flavorId && t.starter > 0 ? ` Its ${flavor.get(t.flavorId) ?? "other"} starter is dumped.` : "";
       notes.push(`${tank.name} needs about ${gal(starterFor(l.gallons ?? 0, s))} gal of ${name} starter from elsewhere.${dumped}`);
     }
+  }
+
+  // Tanks kept for a flavor (owner, 2026-12-09): one set aside for a flavor takes no other,
+  // and one cut short of its batches in a row says so, and why when the plan does it.
+  const standing = standings(brewDay, inputs, s, earlier);
+  const coming = comingFrom(standing, inputs, s);
+  const runsOn = { brew: tankRuns(days.brew, inputs, earlier), drain: tankRuns(days.drain, inputs, earlier) };
+  const keptChecked = new Set<string>();
+  for (const l of lines) {
+    if (l.kind !== "brew" && l.kind !== "drain") continue;
+    const into = v.get(l.kind === "brew" ? l.vesselId : l.toVesselId ?? "");
+    if (!into || into.kind !== (l.kind === "brew" ? "fermenter" : "brite") || keptChecked.has(into.id)) continue;
+    keptChecked.add(into.id);
+    const now = flavor.get(l.flavorId) ?? "another flavor";
+    const own = s.tankFlavors[into.id];
+    if (own && own !== l.flavorId) {
+      const kept = flavor.get(own) ?? "another flavor";
+      problems.push(`${into.name} is kept for ${kept}, but ${l.kind === "brew" ? `this brews ${now} in it` : `${now} is drained into it`}.`);
+      continue;
+    }
+    const run = runsOn[l.kind].get(into.id);
+    if (own || !run || run.flavorId === l.flavorId || run.count >= s.batchesInARow) continue;
+    // A fermenter holding another flavor's starter was moved on by hand already.
+    const t = l.kind === "brew" ? tanks.get(into.id) : undefined;
+    if (t && t.starter > 0 && t.flavorId !== run.flavorId) continue;
+    const was = flavor.get(run.flavorId) ?? "another flavor";
+    const after = `${into.name} changes from ${was} to ${now} after ${COUNT_WORDS[run.count] ?? run.count} ${run.count === 1 ? "batch" : "batches"} of ${was}`;
+    const cover = standing.get(run.flavorId)?.cover;
+    if (coming(run.flavorId)) notes.push(`${after}, though more ${was} is due within two weeks.`);
+    else if (cover !== undefined && Number.isFinite(cover)) notes.push(`${after}: ${was} has about ${Math.max(0, Math.round(cover))} weeks of stock, so its next batch is a while off.`);
+    else notes.push(`${after}.`);
   }
 
   // What each batch gives on the drain day, against what the drain and kegging lines take from it.

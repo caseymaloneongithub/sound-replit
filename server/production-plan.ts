@@ -25,6 +25,7 @@ import {
   mondayOf,
   planLinesSchema,
   planSettingsSchema,
+  tankRunsFromFills,
   withDefaults,
   type PlanInputs,
   type PlanLine,
@@ -57,7 +58,7 @@ async function loadInputs(): Promise<PlanInputs> {
   const historyTo = mondayOf(today);
   const historyFrom = addDays(historyTo, -7 * HISTORY_WEEKS);
 
-  const [flavorRows, vesselRows, openFills, stockRows, historyRows, brewMonths, otherRows] = await Promise.all([
+  const [flavorRows, vesselRows, openFills, stockRows, historyRows, brewMonths, otherRows, fillRows] = await Promise.all([
     db.execute(sql`
       select f.id, f.name from flavors f
       where f.is_active and exists (
@@ -103,7 +104,22 @@ async function loadInputs(): Promise<PlanInputs> {
         left join flavors f on f.id = t.flavor_id
       where t.done_at is null and t.plan_brew_date is null and t.due_date >= ${today}::date
       order by t.due_date, t.display_order`),
+    // Every batch the fermenters and brites have held, oldest first, for each one's run of a
+    // flavor (owner, 2026-12-09: "at least 2x in a row for a consistent flavor").
+    db.execute(sql`
+      select f.vessel_id, f.flavor_id,
+        (extract(epoch from f.filled_at) * 1000)::float8 as filled_ms,
+        (extract(epoch from f.emptied_at) * 1000)::float8 as emptied_ms
+      from vessel_fills f join vessels v on v.id = f.vessel_id
+      where v.is_active and v.kind in ('fermenter', 'brite')
+      order by f.vessel_id, f.filled_at, f.id`),
   ]);
+  const runs = tankRunsFromFills((fillRows.rows as any[]).map((r) => ({
+    vesselId: r.vessel_id,
+    flavorId: r.flavor_id,
+    filledMs: Number(r.filled_ms),
+    emptiedMs: r.emptied_ms === null ? null : Number(r.emptied_ms),
+  })));
 
   const planVessels: PlanVessel[] = vesselRows.map((v) => {
     const open = openFills.filter((f) => f.vesselId === v.id);
@@ -116,6 +132,7 @@ async function loadInputs(): Promise<PlanInputs> {
       capacityGal: num(v.capacityGal),
       holding: fill ? { flavorId: fill.flavorId, gallons: num(fill.volumeGal) ?? 0, since: iso(fill.filledAt)! } : null,
       starter: !fill && kind !== "fridge" && v.status === "starter" && v.starterFlavorId ? { flavorId: v.starterFlavorId, gallons: num(v.starterGal) } : null,
+      run: runs.get(v.id) ?? null,
     };
   });
 
@@ -189,10 +206,14 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
   });
 
   app.put("/api/admin/production-plan/settings", isAuthenticated, isAdmin, async (req: any, res) => {
-    const parsed = planSettingsSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Check the settings" });
-    if (parsed.data.maxWeeks < parsed.data.minWeeks) return res.status(400).json({ message: "The most weeks of stock can't be below the least." });
     try {
+      // Over the saved settings: a page loaded before a setting was added sends the rest
+      // without it, and it stays as saved.
+      const [saved] = await db.select().from(productionPlanSettings).where(eq(productionPlanSettings.id, SETTINGS_ID));
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const parsed = planSettingsSchema.safeParse({ ...withDefaults(saved?.settings), ...body });
+      if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Check the settings" });
+      if (parsed.data.maxWeeks < parsed.data.minWeeks) return res.status(400).json({ message: "The most weeks of stock can't be below the least." });
       const now = new Date();
       await db.insert(productionPlanSettings)
         .values({ id: SETTINGS_ID, settings: parsed.data, updatedAt: now, updatedByUserId: actingUserId(req) })
