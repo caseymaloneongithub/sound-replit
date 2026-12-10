@@ -35,6 +35,7 @@ import { registerProductionPlanRoutes } from "./production-plan";
 import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFor, type AppliedCoupon } from "./retail-coupons";
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
+import { registerKegDepositRoutes, countHeldDeposits } from "./keg-deposits";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -11215,6 +11216,8 @@ If you have any questions, please don't hesitate to reach out!`,
   app.get("/api/retail/orders/counts", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       const counts = await storage.getRetailOrderCounts();
+      // The Keg Deposits tab's badge: deposits still held (server/keg-deposits.ts).
+      counts.keg_deposits = await countHeldDeposits();
       res.json(counts);
     } catch (error: any) {
       console.error("Error fetching retail order counts:", error);
@@ -14619,6 +14622,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerFloorTaskRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
+  registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

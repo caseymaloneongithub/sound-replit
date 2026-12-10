@@ -14,6 +14,7 @@ import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, P
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
+import { KegDepositsPanel } from "@/components/staff/keg-deposits-panel";
 import type { RetailOrder } from "@shared/schema";
 
 interface OrderItem {
@@ -54,6 +55,8 @@ interface RetailOrderWithItems extends RetailOrder {
 
 const isOpenStatus = (s: string) => s === 'pending' || s === 'ready_for_pickup' || s === 'packed';
 const invalidateOrders = () => queryClient.invalidateQueries({ predicate: q => String(q.queryKey[0]).startsWith('/api/retail/orders') });
+/** A status change or cancellation moves an order on or off the Keg Deposits tab. */
+const invalidateDeposits = () => queryClient.invalidateQueries({ predicate: q => String(q.queryKey[0]).startsWith('/api/retail/orders/deposits') });
 
 const PAGE_SIZE = 25;
 
@@ -113,6 +116,8 @@ export default function RetailOrders() {
     cancelled: 'desc',
   });
 
+  // The Keg Deposits tab lists by deposit, not by status (KegDepositsPanel).
+  const isDepositsTab = activeTab === 'keg_deposits';
   const currentPage = tabPages[activeTab] || 1;
   const offset = (currentPage - 1) * PAGE_SIZE;
 
@@ -124,6 +129,7 @@ export default function RetailOrders() {
   // Fetch orders for the active tab with pagination
   const { data: ordersData, isLoading } = useQuery<{ orders: RetailOrderWithItems[]; total: number }>({
     queryKey: [`/api/retail/orders?status=${activeTab}&limit=${PAGE_SIZE}&offset=${offset}`],
+    enabled: !isDepositsTab,
   });
 
   // Product catalog for the open-order item editor (flavor/split pickers).
@@ -151,6 +157,7 @@ export default function RetailOrders() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/retail/orders/counts'] });
+      invalidateDeposits();
       // Invalidate all tab queries since status change moves orders between tabs
       STATUSES.forEach(s => {
         queryClient.invalidateQueries({
@@ -180,6 +187,7 @@ export default function RetailOrders() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/retail/orders/counts'] });
+      invalidateDeposits();
       STATUSES.forEach(s => {
         queryClient.invalidateQueries({
           predicate: (query) => {
@@ -717,7 +725,9 @@ export default function RetailOrders() {
 
   return (
     <StaffLayout>
-      <div className="max-w-7xl mx-auto px-6 py-12">
+      {/* Sized by the screen, not by its widest table: the tables scroll inside their
+          cards and the tabs wrap, where on a phone the whole page used to scroll sideways. */}
+      <div className="max-w-7xl mx-auto px-6 py-12 [contain:inline-size]">
         <div className="mb-8">
           <h1 className="text-2xl font-bold mb-2" style={{ fontFamily: 'var(--font-heading)' }}>
             Retail Orders
@@ -728,7 +738,7 @@ export default function RetailOrders() {
         </div>
 
         <Tabs value={activeTab} onValueChange={handleTabChange} data-testid="tabs-retail-orders">
-          <TabsList className="mb-6">
+          <TabsList className="mb-6 h-auto flex-wrap justify-start">
             <TabsTrigger value="pending" data-testid="tab-pending">
               Pending
               {(orderCounts?.pending ?? 0) > 0 && (
@@ -769,9 +779,21 @@ export default function RetailOrders() {
                 </Badge>
               )}
             </TabsTrigger>
+            <TabsTrigger value="keg_deposits" data-testid="tab-keg-deposits">
+              Keg Deposits
+              {(orderCounts?.keg_deposits ?? 0) > 0 && (
+                <Badge variant="secondary" className="ml-2">
+                  {orderCounts!.keg_deposits}
+                </Badge>
+              )}
+            </TabsTrigger>
           </TabsList>
 
-          {isLoading ? (
+          {isDepositsTab ? (
+            <TabsContent value="keg_deposits">
+              <KegDepositsPanel />
+            </TabsContent>
+          ) : isLoading ? (
             <div className="flex items-center justify-center py-12 gap-2">
               <Loader2 className="w-6 h-6 animate-spin" />
               <span className="text-muted-foreground">Loading orders...</span>
