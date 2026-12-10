@@ -7103,19 +7103,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
         case 'refund.created': {
           // A refund made outside the app (the Stripe dashboard, or anything else with
           // the account's key) is recorded on its order and emailed to the customer.
-          // The app's own refunds carry metadata and are skipped (server/refund-notices.ts).
+          // The app's own refunds carry metadata and are skipped (server/refund-notices.ts),
+          // unless Stripe has failed one already: see refund.failed below.
+          const refund = event.data.object as Stripe.Refund;
           const { recordOutsideRefund } = await import('./refund-notices');
-          await recordOutsideRefund(event.data.object as Stripe.Refund);
+          await recordOutsideRefund(refund);
+          const { followUpAppRefund } = await import('./refund-failures');
+          await followUpAppRefund(refund);
           break;
         }
 
         // A refund made outside the app that was pending has gone through, failed or been
         // canceled (review, 2026-12-07). Needs refund.updated (and refund.failed) on the
         // webhook endpoint in Stripe.
+        //
+        // One of the app's own that Stripe failed or canceled after accepting it (a closed
+        // card, a short Stripe balance) is followed up too (2026-12-10): the order is put
+        // back as it stood, noted, and staff are alerted (server/refund-failures.ts). Each
+        // of the two looks only at its own kind of refund, so both are asked.
         case 'refund.updated':
         case 'refund.failed': {
+          const refund = event.data.object as Stripe.Refund;
           const { updateOutsideRefund } = await import('./refund-notices');
-          await updateOutsideRefund(event.data.object as Stripe.Refund);
+          await updateOutsideRefund(refund);
+          const { followUpAppRefund } = await import('./refund-failures');
+          await followUpAppRefund(refund);
           break;
         }
 

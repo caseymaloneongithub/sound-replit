@@ -36,6 +36,8 @@ type KegDeposit = {
   returnedBy: string | null;
   returnedHow: "card" | "stripe" | "other" | null;
   refundInProgress: boolean;
+  /** A refund of this deposit to the card that Stripe accepted and failed afterwards. */
+  cardRefundFailed: { amount: string; at: string } | null;
   outsideRefunds: Array<{ amount: string; at: string; status: string }>;
   /** The Stripe refunds that have gone through cover the deposit. */
   coveredInStripe: boolean;
@@ -107,11 +109,16 @@ function pickupLines(d: KegDeposit): [string, string | null] {
   return ["Not yet", d.pickupDate ? `Pickup ${shortDate(d.pickupDate)}` : null];
 }
 
-/** What staff should know before returning it: a Stripe-dashboard refund, or one of the app's still going through. */
+/** What staff should know before returning it: a card refund that failed, a Stripe-dashboard refund, or one of the app's still going through. */
 function DepositFlags({ d, className = "" }: { d: KegDeposit; className?: string }) {
-  if (d.outsideRefunds.length === 0 && !d.refundInProgress) return null;
+  if (d.outsideRefunds.length === 0 && !d.refundInProgress && !d.cardRefundFailed) return null;
   return (
     <div className={className}>
+      {d.cardRefundFailed && (
+        <div className="text-xs text-red-700 dark:text-red-400" data-testid={`text-keg-card-refund-failed-${d.orderId}`}>
+          Card refund failed {shortDate(d.cardRefundFailed.at)}
+        </div>
+      )}
       {d.outsideRefunds.map((r, i) => (
         <div key={i} className="text-xs text-amber-700 dark:text-amber-400">
           {r.status === "pending"
@@ -408,6 +415,13 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
                 {d.customerName}: {kegWord(d.kegCount || 1)}, {flavorsOf(d)}. Deposit {dollars(d.depositAmount)}.
               </DialogDescription>
             </DialogHeader>
+
+            {d.cardRefundFailed && (
+              <p className="text-sm rounded-md border border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200 px-3 py-2" data-testid="text-keg-card-refund-failed">
+                A {dollars(d.cardRefundFailed.amount)} refund of this deposit to the card failed on {shortDate(d.cardRefundFailed.at)}, so the customer hasn't had it back.
+                {" "}Stripe may refuse another refund to that card: if it does, hand the deposit back another way and record that below.
+              </p>
+            )}
 
             {d.outsideRefunds.length > 0 && (
               <p className="text-sm rounded-md border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 px-3 py-2" data-testid="text-keg-outside-refunds">

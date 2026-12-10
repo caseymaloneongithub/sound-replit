@@ -5,7 +5,8 @@
  *
  * - The app's own refunds (a cancellation, the difference after an edit, a keg deposit)
  *   email the customer where they are made: server/retail-order-edits.ts and the
- *   cancel-with-refund route. Each carries metadata that marks it as the app's.
+ *   cancel-with-refund route. Each carries metadata that marks it as the app's. One that
+ *   Stripe fails after accepting it is followed up in server/refund-failures.ts.
  * - A refund made anywhere else on the Stripe account (the dashboard, or other software
  *   holding the key) reaches the app as Stripe's `refund.created` event. It is recorded
  *   on the order once, noted on it, shown in Site Events, and emailed to the customer.
@@ -24,11 +25,14 @@ import { sendRetailRefundEmail, type RetailRefundReason } from "./email";
 
 /**
  * Metadata the app puts on its own refunds. `retail_refund_op` is set by
- * runRetailRefund (server/retail-order-edits.ts, OP_METADATA_KEY); `retail_order_cancel`
- * by the cancel-with-refund route.
+ * runRetailRefund (server/retail-order-edits.ts, OP_METADATA_KEY) and holds the refund
+ * operation's id; `retail_order_cancel` is set by the cancel-with-refund route and holds
+ * the order's id. Both are how a refund Stripe fails later is traced back
+ * (server/refund-failures.ts).
  */
-export const APP_REFUND_METADATA_KEYS = ["retail_refund_op", "retail_order_cancel"] as const;
+export const OPERATION_REFUND_METADATA_KEY = "retail_refund_op";
 export const CANCEL_REFUND_METADATA_KEY = "retail_order_cancel";
+export const APP_REFUND_METADATA_KEYS = [OPERATION_REFUND_METADATA_KEY, CANCEL_REFUND_METADATA_KEY] as const;
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 
@@ -192,7 +196,7 @@ async function refundWentThrough(order: OrderNote, amount: number, refundId: str
  * (review, 2026-12-07). One that was pending and has gone through is marked done and the
  * customer is emailed. One that failed or was canceled is marked failed and staff are told;
  * if the customer had already been told it went through, that is an alert. The app's own
- * refunds are left to the app.
+ * refunds are skipped here: followUpAppRefund (server/refund-failures.ts) has those.
  */
 export async function updateOutsideRefund(refund: Stripe.Refund): Promise<void> {
   const metadata = refund.metadata ?? {};

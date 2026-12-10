@@ -17,6 +17,10 @@
  * still holds the whole charge, so the cancellation's refund leaves the cash out
  * (handedBackOutsideStripe; review, 2026-12-10). A deposit recorded as the refund made
  * in Stripe needs that refund to have gone through and to cover the deposit.
+ *
+ * A refund to the card that Stripe fails after accepting it (a closed card) takes the
+ * stamp off again: the deposit is held once more, with its 'deposit' operation marked
+ * failed (server/refund-failures.ts), and the list says so (cardRefundFailed).
  */
 import { randomUUID } from "node:crypto";
 import type { Express, RequestHandler } from "express";
@@ -69,6 +73,10 @@ export type KegDeposit = {
   returnedHow: "card" | "stripe" | "other" | null;
   /** One of the app's refunds on this order reached Stripe but isn't settled yet. */
   refundInProgress: boolean;
+  /** The latest refund of this deposit to the card that Stripe accepted and then failed
+   *  (server/refund-failures.ts). On a held deposit: the customer was told it went back,
+   *  and Stripe may refuse another refund to the same card. */
+  cardRefundFailed: { amount: string; at: Date } | null;
   /** Refunds made in the Stripe dashboard on this order. They change no totals, so a
    *  deposit refunded that way still reads as held until someone records it. */
   outsideRefunds: Array<{ amount: string; at: Date; status: string }>;
@@ -145,6 +153,7 @@ export async function listKegDeposits(which: "held" | "returned", page: { limit:
       kind: retailOrderRefunds.kind,
       status: retailOrderRefunds.status,
       amount: retailOrderRefunds.amount,
+      stripeRefundId: retailOrderRefunds.stripeRefundId,
       createdAt: retailOrderRefunds.createdAt,
       completedAt: retailOrderRefunds.completedAt,
     })
@@ -155,6 +164,10 @@ export async function listKegDeposits(which: "held" | "returned", page: { limit:
   const deposits = rows.map(({ stripePaymentIntentId, ...r }): KegDeposit => {
     const kegs = kegLines.filter((l) => l.orderId === r.orderId).map(({ orderId: _o, ...l }) => l);
     const ops = refunds.filter((op) => op.orderId === r.orderId);
+    // A failed 'deposit' operation with a Stripe refund is one Stripe accepted and failed
+    // afterwards. One Stripe turned down outright never became a refund and has no id:
+    // staff saw that fail when they clicked.
+    const failedOnCard = ops.filter((op) => op.kind === "deposit" && op.status === "failed" && op.stripeRefundId).at(-1);
     return {
       ...r,
       paidByCard: !!stripePaymentIntentId,
@@ -162,6 +175,7 @@ export async function listKegDeposits(which: "held" | "returned", page: { limit:
       kegCount: kegs.reduce((n, k) => n + k.quantity, 0),
       returnedHow: r.returnedAt ? wayReturned(ops) : null,
       refundInProgress: ops.some((op) => op.status === "pending" && op.kind !== "stripe"),
+      cardRefundFailed: failedOnCard ? { amount: failedOnCard.amount, at: failedOnCard.completedAt ?? failedOnCard.createdAt } : null,
       outsideRefunds: ops
         .filter((op) => op.kind === "stripe" && op.status !== "failed")
         .map((op) => ({ amount: op.amount, at: op.completedAt ?? op.createdAt, status: op.status })),

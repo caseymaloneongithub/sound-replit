@@ -326,11 +326,14 @@ export const opsEvents = pgTable("ops_events", {
 export const retailOrderRefunds = pgTable("retail_order_refunds", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => retailOrders.id),
-  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts)
+  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts) | 'cancellation' (a cancellation's refund that Stripe failed after accepting it: always 'failed'; server/refund-failures.ts)
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
   idempotencyKey: text("idempotency_key").notNull().unique(),
   stripeRefundId: text("stripe_refund_id"),
-  status: text("status").notNull().default('pending'), // 'pending' | 'done' | 'failed' (a 'stripe' refund that failed)
+  // 'pending' | 'done' | 'failed': Stripe turned it down, or accepted it and failed it later.
+  // A 'deposit' or 'overpayment' that failed later carries its Stripe refund id, and the order
+  // was put back as it stood before the refund (server/refund-failures.ts).
+  status: text("status").notNull().default('pending'),
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),

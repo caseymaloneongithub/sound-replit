@@ -33,26 +33,46 @@ async function superAdminEmails(): Promise<string[]> {
   return admins.map((u) => u.email).filter((e): e is string => !!e);
 }
 
+const eventRow = (input: OpsEventInput) => ({
+  severity: input.severity,
+  kind: input.kind,
+  message: input.message.slice(0, 2000),
+  detail: input.detail ?? null,
+  refType: input.ref?.type ?? null,
+  refId: input.ref?.id ?? null,
+});
+
+function emailAlert(id: string, input: OpsEventInput): void {
+  void sendAlertEmail(id, input).catch((e) => console.error("[OPS] alert email failed:", e?.message));
+}
+
 /** Record an event. Alerts are also emailed at once. Never throws. */
 export async function recordEvent(input: OpsEventInput): Promise<void> {
   try {
-    const [row] = await db
-      .insert(opsEvents)
-      .values({
-        severity: input.severity,
-        kind: input.kind,
-        message: input.message.slice(0, 2000),
-        detail: input.detail ?? null,
-        refType: input.ref?.type ?? null,
-        refId: input.ref?.id ?? null,
-      })
-      .returning();
-    if (input.severity === "alert") {
-      void sendAlertEmail(row.id, input).catch((e) => console.error("[OPS] alert email failed:", e?.message));
-    }
+    const [row] = await db.insert(opsEvents).values(eventRow(input)).returning();
+    if (input.severity === "alert") emailAlert(row.id, input);
   } catch (e: any) {
     console.error(`[OPS] could not record event ${input.kind}: ${e?.message}`);
   }
+}
+
+type EventTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Record an event as part of the caller's transaction, so it is written if what it
+ * describes is written, and not otherwise. For a change whose event is the only way
+ * anyone hears of it (a refund Stripe failed, server/refund-failures.ts): Stripe sends a
+ * webhook again when its handler fails, and that only helps if the change and its event
+ * can't come apart. Unlike recordEvent this throws, which fails the transaction.
+ *
+ * An alert's email can't be taken back by a rollback, so it isn't sent from in here:
+ * call the function this returns once the transaction has committed.
+ */
+export async function recordEventInTransaction(tx: EventTransaction, input: OpsEventInput): Promise<() => void> {
+  const [row] = await tx.insert(opsEvents).values(eventRow(input)).returning({ id: opsEvents.id });
+  return () => {
+    if (input.severity === "alert") emailAlert(row.id, input);
+  };
 }
 
 async function sendAlertEmail(id: string, input: OpsEventInput): Promise<void> {
