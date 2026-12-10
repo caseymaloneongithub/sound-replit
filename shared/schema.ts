@@ -326,7 +326,7 @@ export const opsEvents = pgTable("ops_events", {
 export const retailOrderRefunds = pgTable("retail_order_refunds", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => retailOrders.id),
-  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app)
+  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts)
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
   idempotencyKey: text("idempotency_key").notNull().unique(),
   stripeRefundId: text("stripe_refund_id"),

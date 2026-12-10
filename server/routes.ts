@@ -35,7 +35,7 @@ import { registerProductionPlanRoutes } from "./production-plan";
 import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFor, type AppliedCoupon } from "./retail-coupons";
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
-import { registerKegDepositRoutes, countHeldDeposits } from "./keg-deposits";
+import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -11725,6 +11725,14 @@ If you have any questions, please don't hesitate to reach out!`,
         return res.status(400).json({ message: "No payment found for this order" });
       }
 
+      // Money already handed back outside Stripe: a keg deposit returned in cash
+      // (server/keg-deposits.ts). Stripe refunds what is left of the charge and knows
+      // nothing of it, so it comes off the refund below: an open $130 order with its $30
+      // deposit handed back in cash sent $130 to the card, $160 returned against $130
+      // received (review, 2026-12-10). Read before anything changes, so a failed read
+      // cancels nothing.
+      let handedBack = await handedBackOutsideStripe(order.id);
+
       // Cancel order and restore inventory in a transaction FIRST
       // This ensures database consistency even if Stripe refund fails
       let orderCancelled = false;
@@ -11750,8 +11758,29 @@ If you have any questions, please don't hesitate to reach out!`,
       try {
         // Marked as the app's own, so the refund.created webhook doesn't record it a second time.
         const { CANCEL_REFUND_METADATA_KEY, emailRetailRefund } = await import('./refund-notices');
+        // Read again now the order is cancelled: nothing more can be recorded as handed
+        // back on it, so this figure is final.
+        handedBack = await handedBackOutsideStripe(order.id);
+        // With nothing handed back, Stripe is asked for all that is left, as before.
+        let amountCents: number | undefined;
+        if (handedBack > 0) {
+          const intent = await stripe.paymentIntents.retrieve(order.stripePaymentIntentId, { expand: ['latest_charge'] });
+          const charge = intent.latest_charge && typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+          if (!charge) throw new Error("Stripe shows no charge on this payment");
+          amountCents = charge.amount_captured - charge.amount_refunded - Math.round(handedBack * 100);
+          if (amountCents <= 0) {
+            console.log('[CANCEL ORDER] Nothing left to refund after what was handed back, order:', order.orderNumber);
+            return res.json({
+              success: true,
+              refundId: null,
+              refunded: 0,
+              handedBack,
+              message: `Order cancelled. No refund was made: the $${handedBack.toFixed(2)} keg deposit already handed back covers what was left of the payment.`,
+            });
+          }
+        }
         const refund = await stripe.refunds.create(
-          { payment_intent: order.stripePaymentIntentId, metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
+          { payment_intent: order.stripePaymentIntentId, ...(amountCents != null ? { amount: amountCents } : {}), metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
           { idempotencyKey: `retail-cancel-refund:${order.id}` },
         );
 
@@ -11762,7 +11791,11 @@ If you have any questions, please don't hesitate to reach out!`,
         res.json({ 
           success: true, 
           refundId: refund.id,
-          message: "Order cancelled and refund processed successfully" 
+          refunded: refund.amount / 100,
+          handedBack,
+          message: handedBack > 0
+            ? `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card. The $${handedBack.toFixed(2)} keg deposit had already been handed back, so it wasn't refunded again.`
+            : `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card.` 
         });
       } catch (refundError: any) {
         // Order is already cancelled, but refund failed
@@ -11770,7 +11803,9 @@ If you have any questions, please don't hesitate to reach out!`,
         console.error('[CANCEL ORDER] Stripe refund failed for cancelled order:', order.orderNumber, refundError);
         
         return res.status(500).json({ 
-          message: "Order was cancelled and inventory restored, but Stripe refund failed. Please manually issue refund in Stripe Dashboard.",
+          message: handedBack > 0
+            ? `Order was cancelled and inventory restored, but Stripe refund failed. Please manually issue refund in Stripe Dashboard, less the $${handedBack.toFixed(2)} keg deposit already handed back.`
+            : "Order was cancelled and inventory restored, but Stripe refund failed. Please manually issue refund in Stripe Dashboard.",
           orderNumber: order.orderNumber,
           orderId: order.id,
           paymentIntentId: order.stripePaymentIntentId,

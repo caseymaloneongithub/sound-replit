@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
 import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, Pencil, Mail, Trash2, Plus } from "lucide-react";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
 import { KegDepositsPanel } from "@/components/staff/keg-deposits-panel";
@@ -181,44 +181,49 @@ export default function RetailOrders() {
     },
   });
 
+  const refreshAfterCancel = () => {
+    queryClient.invalidateQueries({ queryKey: ['/api/retail/orders/counts'] });
+    invalidateDeposits();
+    STATUSES.forEach(s => {
+      queryClient.invalidateQueries({
+        predicate: (query) => {
+          const key = query.queryKey[0];
+          return typeof key === 'string' && key.startsWith(`/api/retail/orders?status=${s}`);
+        },
+      });
+    });
+  };
+
   const cancelOrderWithRefundMutation = useMutation({
     mutationFn: async (orderId: string) => {
       return await apiRequest('POST', `/api/retail/orders/${orderId}/cancel-with-refund`);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/retail/orders/counts'] });
-      invalidateDeposits();
-      STATUSES.forEach(s => {
-        queryClient.invalidateQueries({
-          predicate: (query) => {
-            const key = query.queryKey[0];
-            return typeof key === 'string' && key.startsWith(`/api/retail/orders?status=${s}`);
-          },
-        });
-      });
+    onSuccess: (data: any) => {
+      refreshAfterCancel();
       toast({
         title: "Order cancelled",
-        description: "Order has been cancelled and refund has been processed",
+        // The server says how much went to the card: a keg deposit already handed back
+        // in cash is left out of the refund.
+        description: data?.message || "Order has been cancelled and refund has been processed",
       });
     },
-    onError: async (error: any) => {
-      let errorMessage = "Failed to cancel order with refund";
+    onError: (error: any) => {
+      // The order may be cancelled with its refund still to make by hand: show it as it is.
+      refreshAfterCancel();
+      // apiRequest throws "500: {json}". The server's message says what to do next,
+      // and how much to leave out of a refund made by hand.
+      const errorMessage = apiErrorMessage(error, "Failed to cancel order with refund");
       let errorDetails = "";
-
-      if (error instanceof Response) {
-        try {
-          const errorData = await error.json();
-          errorMessage = errorData.message || errorMessage;
-          if (errorData.action) {
-            errorDetails = errorData.action;
-          }
-          if (errorData.paymentIntentId) {
-            errorDetails += `\nPayment Intent: ${errorData.paymentIntentId}`;
-          }
-        } catch {
+      try {
+        const errorData = JSON.parse(String(error?.message ?? "").replace(/^\d{3}: /, ""));
+        if (errorData?.action) {
+          errorDetails = errorData.action;
         }
-      } else if (error.message) {
-        errorMessage = error.message;
+        if (errorData?.paymentIntentId) {
+          errorDetails += `\nPayment Intent: ${errorData.paymentIntentId}`;
+        }
+      } catch {
+        // Not JSON: the message stands alone.
       }
 
       toast({
@@ -562,8 +567,15 @@ export default function RetailOrders() {
                                     <AlertDialogHeader>
                                       <AlertDialogTitle>Cancel Order with Refund?</AlertDialogTitle>
                                       <AlertDialogDescription>
-                                        This will cancel order #{order.orderNumber} and process a full refund of ${Number(order.totalAmount).toFixed(2)} to the customer's payment method.
-                                        This action cannot be undone.
+                                        {Number(order.depositAmount || 0) > 0 && order.depositRefundedAt ? (
+                                          <>
+                                            This will cancel order #{order.orderNumber} and refund what is left of the payment to the customer's payment method.
+                                            The ${Number(order.depositAmount).toFixed(2)} keg deposit is recorded as already returned: if it was handed back in cash, the refund leaves it out.
+                                          </>
+                                        ) : (
+                                          <>This will cancel order #{order.orderNumber} and process a full refund of ${Number(order.totalAmount).toFixed(2)} to the customer's payment method.</>
+                                        )}
+                                        {" "}This action cannot be undone.
                                       </AlertDialogDescription>
                                     </AlertDialogHeader>
                                     <AlertDialogFooter>

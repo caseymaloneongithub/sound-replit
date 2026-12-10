@@ -693,11 +693,14 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   // dumped. Neediest first across all of them: tank by tank, the tanks holding starter took
   // the tea before a flavor with no tank of its own was looked at (prod, 2026-12-09: with FV1
   // kept for Sunbreak, Wildberry ran out for want of 200 gal of tea). A tank holding the
-  // starter of another flavor that is due waits for that flavor, as it did.
+  // starter of another flavor that is due waits for that flavor, as it did, unless the tank
+  // is kept for a different one: it can't take the starter's flavor, so waiting for it left
+  // the tank to neither (review, 2026-12-10: FV1 set aside for Sunbreak and still holding
+  // Bonfire starter brewed nothing with both due).
   const keptForIt = (v: PlanVessel, flavorId: string) => (keptOf(v)?.flavorId === flavorId ? 0 : 1);
   const savedForAnother = (v: PlanVessel, flavorId: string) => {
     const t = tanks.get(v.id)!;
-    return t.starter > 0 && !!t.flavorId && t.flavorId !== flavorId && due(t.flavorId, v);
+    return t.starter > 0 && !!t.flavorId && t.flavorId !== flavorId && due(t.flavorId, v) && takes(v, t.flavorId);
   };
   const rank = (v: PlanVessel, flavorId: string) => {
     const t = tanks.get(v.id)!;

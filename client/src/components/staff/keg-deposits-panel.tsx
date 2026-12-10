@@ -2,8 +2,9 @@
  * The Keg Deposits tab on Retail Orders (owner, 2026-12-09: "Can you add a tab for keg
  * deposits here?"). Deposits still held come first, the longest out at the top;
  * returned ones follow, newest first. A keg coming back opens one dialog: the deposit
- * goes back to the card that paid the order, or is recorded as handed back some other
- * way (server/keg-deposits.ts).
+ * goes back to the card that paid the order, or is recorded as returned another way,
+ * by a refund already made in Stripe once that has gone through, or in cash
+ * (server/keg-deposits.ts).
  */
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -33,10 +34,13 @@ type KegDeposit = {
   kegCount: number;
   returnedAt: string | null;
   returnedBy: string | null;
-  returnedHow: "card" | "other" | null;
+  returnedHow: "card" | "stripe" | "other" | null;
   refundInProgress: boolean;
   outsideRefunds: Array<{ amount: string; at: string; status: string }>;
+  /** The Stripe refunds that have gone through cover the deposit. */
+  coveredInStripe: boolean;
 };
+type HandBackWay = "cash" | "stripe";
 type DepositList = { deposits: KegDeposit[]; total: number };
 
 const RETURNED_PAGE = 25;
@@ -110,7 +114,9 @@ function DepositFlags({ d, className = "" }: { d: KegDeposit; className?: string
     <div className={className}>
       {d.outsideRefunds.map((r, i) => (
         <div key={i} className="text-xs text-amber-700 dark:text-amber-400">
-          {dollars(r.amount)} refunded in Stripe {shortDate(r.at)}{r.status === "pending" ? ", not through yet" : ""}
+          {r.status === "pending"
+            ? `${dollars(r.amount)} Stripe refund started ${shortDate(r.at)}, not through yet`
+            : `${dollars(r.amount)} refunded in Stripe ${shortDate(r.at)}`}
         </div>
       ))}
       {d.refundInProgress && <div className="text-xs text-muted-foreground">Refund going through</div>}
@@ -118,7 +124,32 @@ function DepositFlags({ d, className = "" }: { d: KegDeposit; className?: string
   );
 }
 
-const howReturned = (d: KegDeposit) => (d.returnedHow === "card" ? "Refunded to card" : "Handed back another way");
+const howReturned = (d: KegDeposit) =>
+  d.returnedHow === "card" ? "Refunded to card"
+    : d.returnedHow !== "stripe" ? "Handed back another way"
+      : d.coveredInStripe ? "Refunded in Stripe" : "Recorded as refunded in Stripe";
+const stripeRefundPending = (d: KegDeposit) => d.outsideRefunds.some((r) => r.status === "pending");
+/** A refund made in Stripe, as it stands: one still on its way hasn't reached the customer and can fail. */
+const outsideRefundLine = (r: KegDeposit["outsideRefunds"][number]) =>
+  r.status === "pending"
+    ? `A ${dollars(r.amount)} refund started in Stripe on ${shortDate(r.at)} hasn't gone through yet`
+    : `${dollars(r.amount)} was refunded on this order in Stripe on ${shortDate(r.at)}`;
+
+/**
+ * A deposit recorded as returned by a refund made in Stripe that the customer doesn't
+ * have: the refund failed after it was recorded, or was recorded before it went through.
+ * Not on a cancelled order: its cancellation refunded whatever Stripe still held.
+ */
+function StripeRefundShort({ d }: { d: KegDeposit }) {
+  if (d.returnedHow !== "stripe" || d.coveredInStripe || d.status === "cancelled") return null;
+  return (
+    <div className="text-xs text-red-700 dark:text-red-400 whitespace-normal" data-testid={`text-keg-refund-short-${d.orderId}`}>
+      {stripeRefundPending(d)
+        ? "Its Stripe refund isn't through yet."
+        : "Its Stripe refund failed. The customer hasn't had this deposit back."}
+    </div>
+  );
+}
 
 /** One deposit on a phone, where the table would push the button off screen. */
 function PhoneRow({ d, children }: { d: KegDeposit; children: ReactNode }) {
@@ -266,6 +297,7 @@ export function KegDepositsPanel() {
                     <div className="text-sm text-muted-foreground">
                       Returned {shortDate(d.returnedAt!)}{d.returnedBy ? ` by ${d.returnedBy}` : ""} · {howReturned(d)}
                     </div>
+                    <StripeRefundShort d={d} />
                   </PhoneRow>
                 ))}
               </ul>
@@ -292,7 +324,10 @@ export function KegDepositsPanel() {
                           {d.returnedBy && <div className="text-xs text-muted-foreground">by {d.returnedBy}</div>}
                         </TableCell>
                         <TableCell className="text-right font-semibold tabular-nums">{dollars(d.depositAmount)}</TableCell>
-                        <TableCell className="whitespace-nowrap">{howReturned(d)}</TableCell>
+                        <TableCell>
+                          <div className="whitespace-nowrap">{howReturned(d)}</div>
+                          <StripeRefundShort d={d} />
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -339,12 +374,20 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
       toast({ title: "Refund didn't go through", description: apiErrorMessage(e, "Couldn't refund the deposit."), variant: "destructive" });
     },
   });
+  // How it went back is kept: cash already handed over is left out of a later
+  // cancellation's refund, and a Stripe refund counts only once it has gone through.
   const handedBack = useMutation({
-    mutationFn: async (orderId: string) => apiRequest("POST", `/api/retail/orders/${orderId}/deposit-handed-back`),
+    mutationFn: async ({ orderId, how }: { orderId: string; how: HandBackWay }) =>
+      apiRequest("POST", `/api/retail/orders/${orderId}/deposit-handed-back`, { how }),
     onSuccess: (res: any) => {
       invalidateRetailOrders();
       onClose();
-      toast({ title: "Deposit recorded as returned", description: `${dollars(res?.amount ?? 0)} on #${res?.orderNumber ?? ""}. No card was refunded.` });
+      toast({
+        title: "Deposit recorded as returned",
+        description: res?.how === "stripe"
+          ? `${dollars(res?.amount ?? 0)} on #${res?.orderNumber ?? ""}, by the refund made in Stripe. Nothing more was refunded.`
+          : `${dollars(res?.amount ?? 0)} on #${res?.orderNumber ?? ""}. No card was refunded.`,
+      });
     },
     onError: (e) => {
       invalidateRetailOrders();
@@ -352,6 +395,7 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
     },
   });
   const busy = refund.isPending || handedBack.isPending;
+  const recording = (how: HandBackWay) => handedBack.isPending && handedBack.variables?.how === how;
 
   return (
     <Dialog open={!!deposit} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
@@ -366,9 +410,14 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
             </DialogHeader>
 
             {d.outsideRefunds.length > 0 && (
-              <p className="text-sm rounded-md border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 px-3 py-2">
-                {d.outsideRefunds.map((r) => `${dollars(r.amount)} was refunded on this order in Stripe on ${shortDate(r.at)}`).join("; ")}.
-                {" "}If that was this deposit, record it as handed back rather than refunding it again.
+              <p className="text-sm rounded-md border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 px-3 py-2" data-testid="text-keg-outside-refunds">
+                {d.outsideRefunds.map(outsideRefundLine).join(". ")}.
+                {" "}
+                {d.coveredInStripe
+                  ? "If that was this deposit, record it as refunded in Stripe rather than refunding it again."
+                  : stripeRefundPending(d)
+                    ? "If that is this deposit, don't refund it again. Wait until it has gone through, then record it here: it can still fail."
+                    : "That is less than this deposit."}
               </p>
             )}
 
@@ -386,12 +435,22 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
                     {refund.isPending ? "Refunding..." : `Refund ${dollars(d.depositAmount)} to card`}
                   </Button>
                 </div>
+                {d.coveredInStripe && (
+                  <div className="space-y-2 border-t pt-4">
+                    <p className="text-muted-foreground">
+                      Already refunded in Stripe? This records the deposit as returned by that refund and refunds nothing more.
+                    </p>
+                    <Button variant="outline" className="w-full" disabled={busy} onClick={() => handedBack.mutate({ orderId: d.orderId, how: "stripe" })} data-testid="button-deposit-refunded-in-stripe">
+                      {recording("stripe") ? "Recording..." : "Record as refunded in Stripe"}
+                    </Button>
+                  </div>
+                )}
                 <div className="space-y-2 border-t pt-4">
                   <p className="text-muted-foreground">
-                    Handed back another way, such as cash at the counter or a refund already made in Stripe? This records the deposit as returned and refunds nothing.
+                    Handed back in cash, or another way that didn't go through Stripe? This records the deposit as returned and refunds nothing.
                   </p>
-                  <Button variant="outline" className="w-full" disabled={busy} onClick={() => handedBack.mutate(d.orderId)} data-testid="button-deposit-handed-back">
-                    {handedBack.isPending ? "Recording..." : "Record as handed back"}
+                  <Button variant="outline" className="w-full" disabled={busy} onClick={() => handedBack.mutate({ orderId: d.orderId, how: "cash" })} data-testid="button-deposit-handed-back">
+                    {recording("cash") ? "Recording..." : "Record as handed back"}
                   </Button>
                 </div>
               </div>
@@ -400,8 +459,8 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
                 <p>
                   This order wasn't paid by card through the site, so there's no card to refund. Hand back the {dollars(d.depositAmount)} in person, then record it here.
                 </p>
-                <Button className="w-full" disabled={busy} onClick={() => handedBack.mutate(d.orderId)} data-testid="button-deposit-handed-back">
-                  {handedBack.isPending ? "Recording..." : "Record as handed back"}
+                <Button className="w-full" disabled={busy} onClick={() => handedBack.mutate({ orderId: d.orderId, how: "cash" })} data-testid="button-deposit-handed-back">
+                  {recording("cash") ? "Recording..." : "Record as handed back"}
                 </Button>
               </div>
             )}
