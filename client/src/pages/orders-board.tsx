@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 const TZ = PICKUP_POLICY.timezone;
@@ -104,6 +105,10 @@ function flavorAbbr(flavor: string): string {
 
 export default function OrdersBoard() {
   const { toast } = useToast();
+  const { user } = useAuth();
+  // A staff login marks orders ready and fulfilled and sets shelf counts (owner,
+  // 2026-12-10); buying labels is an admin's.
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   // From SATURDAY morning the board looks ahead: the weekend is prep time for the
   // coming Monday-week, so "Today" lands there and this week's leftovers ride along.
   // (ISO day 6 = Saturday, 7 = Sunday, Pacific.)
@@ -230,7 +235,7 @@ export default function OrdersBoard() {
         </div>
 
         {/* Monday shipping batch — only when the week has shipped orders */}
-        {shipOrders.length > 0 && (
+        {isAdmin && shipOrders.length > 0 && (
           <Card data-testid="card-ship-batch">
             <CardContent className="pt-5 flex flex-wrap items-center gap-3">
               <div className="flex-1 min-w-[12rem]">
@@ -284,6 +289,7 @@ export default function OrdersBoard() {
                 catalog={data?.catalog ?? {}}
                 onAdvance={(o) => advance.mutate(o)}
                 advancing={advance.isPending}
+                canBuyLabels={isAdmin}
               />
             )}
           </CardContent>
@@ -315,13 +321,15 @@ function advanceButtonClass(status: string): string {
  * (short codes from the old sheet); Total and editable In Stock rows at the bottom.
  * Item labels arrive as "Flavor — Unit".
  */
-function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing }: {
+function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing, canBuyLabels }: {
   orders: BoardOrder[];
   flavorOrder: string[];
   stock: Record<string, { quantity: number; productId: string } | null>;
   catalog: Record<string, Array<{ flavor: string; quantity: number; productId: string }>>;
   onAdvance: (o: BoardOrder) => void;
   advancing: boolean;
+  /** Shipping a packed order buys its label, which a staff login can't. */
+  canBuyLabels: boolean;
 }) {
   const parse = (label: string) => {
     const idx = label.lastIndexOf(" — ");
@@ -444,6 +452,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing 
           {openRows.map((o) => {
             const next = nextStatus(o);
             const done = next === null;
+            const waitsForLabel = !canBuyLabels && flowKey(o) === "ship" && next === "fulfilled";
             return (
               <tr key={`${o.kind}-${o.id}`} className={done ? "opacity-50" : ""} data-testid={`order-${o.id}`}>
                 <td className={`py-1.5 pr-2 pl-2 border-b ${CHANNEL_EDGE[flowKey(o)]}`}>
@@ -469,8 +478,8 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing 
                   })()}
                 </td>
                 <td className="py-1.5 pr-3 border-b whitespace-nowrap">
-                  {done ? (
-                    <span className="text-xs text-muted-foreground">{statusLabel(o)}</span>
+                  {done || waitsForLabel ? (
+                    <span className="text-xs text-muted-foreground">{statusLabel(o)}{waitsForLabel ? ", label from an admin" : ""}</span>
                   ) : (
                     <Button
                       size="sm"

@@ -30,7 +30,7 @@ import {
   Send,
   Activity,
   Cylinder,
-  Navigation, Truck, TrendingUp, TicketPercent } from "lucide-react";
+  Navigation, Truck, TrendingUp, TicketPercent, ClipboardList } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { useNewContactCount } from "@/components/staff/contact-requests-panel";
 import { useOverdueChecklist } from "@/hooks/use-overdue-checklist";
@@ -40,6 +40,8 @@ interface NavItem {
   href: string;
   icon: React.ComponentType<{ className?: string }>;
   adminOnly?: boolean;
+  /** A staff login's shortcut to a page admins reach from elsewhere in the menu. */
+  staffOnly?: boolean;
   /** Narrower still: super admins only (operational pages). */
   superAdminOnly?: boolean;
   /** Show the "Admin" pill — only for admin items inside sections staff can also see. */
@@ -84,10 +86,11 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
   const isElevated = user?.role === "admin" || user?.role === "super_admin";
 
   // Ordered by how often each page is touched: daily work first, setup and money last.
-  // Admin-only pages cluster into admin-only sections so staff never see stubs of things
-  // they can't open. Two admin items stay inside shared sections, hidden from staff:
-  // Invoices, which wears the "Admin" pill, and the Weekly Checklist, whose pill is its
-  // count of overdue tasks.
+  // A staff login sees the Orders Board, the Tank Map, Deliveries & Routes, Driver Mode,
+  // the materials count and Wholesale Orders, and nothing else (owner, 2026-12-10: "Staff
+  // should really only be able to check off tasks on the tank map and mark orders ready
+  // and fulfilled", then stock, the count, deliveries, routes and delivery days); every
+  // other page is admins and up.
   const navSections: NavSection[] = [
     {
       // "This Week", with the Tank Map and Deliveries & Routes in it (owner, 2026-12-07: "Let's
@@ -104,6 +107,7 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
           alsoMatch: ["/staff-portal/wholesale/delivery-routes"],
         },
         { title: "Driver Mode", href: "/driver", icon: Navigation },
+        { title: "Materials Count", href: "/inventory/materials/count", icon: ClipboardList, staffOnly: true, alsoMatch: ["/inventory/materials/count-sheet"] },
         // The owner's list of filings, payroll and renewals: admins and up (owner, 2026-11-30).
         { title: "Weekly Checklist", href: "/staff-portal/checklist", icon: ClipboardCheck, adminOnly: true, count: overdueCount },
       ],
@@ -112,14 +116,15 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
       title: "Wholesale",
       items: [
         { title: "Orders", href: "/staff-portal/wholesale/orders", icon: FileText },
-        { title: "Place Order", href: "/staff-portal/wholesale/place-order", icon: ShoppingCart },
-        { title: "Customers", href: "/staff-portal/wholesale/customers", icon: Users, count: newContactCount },
-        { title: "Leads", href: "/staff-portal/wholesale/leads", icon: Building2 },
+        { title: "Place Order", href: "/staff-portal/wholesale/place-order", icon: ShoppingCart, adminOnly: true },
+        { title: "Customers", href: "/staff-portal/wholesale/customers", icon: Users, count: newContactCount, adminOnly: true },
+        { title: "Leads", href: "/staff-portal/wholesale/leads", icon: Building2, adminOnly: true },
         { title: "Invoices", href: "/staff-portal/wholesale/invoices", icon: FileCheck, adminOnly: true, adminBadge: true },
       ],
     },
     {
       title: "Retail",
+      adminOnly: true,
       items: [
         { title: "Orders", href: "/retail/orders", icon: ShoppingCart },
         { title: "Customers", href: "/retail/customers", icon: Users },
@@ -130,6 +135,7 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
     },
     {
       title: "Brewing & Inventory",
+      adminOnly: true,
       items: [
         { title: "Production Plan", href: "/admin/production-plan", icon: CalendarDays, adminOnly: true },
         { title: "Dashboard", href: "/inventory/dashboard", icon: LayoutDashboard },
@@ -192,7 +198,7 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
         {navSections.map((section) => {
           if (section.adminOnly && !isElevated) return null;
           const visibleItems = section.items.filter(
-            (item) => (!item.adminOnly || isElevated) && (!item.superAdminOnly || user?.role === "super_admin"),
+            (item) => (!item.adminOnly || isElevated) && (!item.staffOnly || !isElevated) && (!item.superAdminOnly || user?.role === "super_admin"),
           );
           if (visibleItems.length === 0) return null;
 

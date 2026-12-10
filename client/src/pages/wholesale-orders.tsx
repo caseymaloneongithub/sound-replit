@@ -93,6 +93,8 @@ export default function WholesaleOrders() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
   const showsRevenue = isAdmin;
+  // A staff login sets delivery days and moves an order forward, nothing else (owner,
+  // 2026-12-10): editing, invoices and deleting are an admin's.
   // Deleting an order is admin-only on the server (DELETE /api/wholesale/orders/:id),
   // so staff don't see a Delete button that could only fail (owner, 2026-10-20).
 
@@ -138,7 +140,8 @@ export default function WholesaleOrders() {
 
   const { data: customerLocations = [] } = useQuery<WholesaleLocation[]>({
     queryKey: ["/api/wholesale/customers", selectedOrder?.customerId, "locations"],
-    enabled: !!selectedOrder?.customerId,
+    // Only the edit form lists locations, and only an admin edits.
+    enabled: isAdmin && !!selectedOrder?.customerId,
   });
   const locationLabel = (loc: WholesaleLocation) =>
     `${loc.locationName}${loc.address ? ` — ${loc.address}${loc.city ? `, ${loc.city}` : ''}` : ''}`;
@@ -735,7 +738,7 @@ export default function WholesaleOrders() {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="pending" data-testid="status-pending">
+                            <SelectItem value="pending" disabled={!isAdmin} data-testid="status-pending">
                               Pending
                             </SelectItem>
                             <SelectItem value="packaged" data-testid="status-packaged">
@@ -752,6 +755,7 @@ export default function WholesaleOrders() {
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1">
+                          {isAdmin && (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -761,6 +765,7 @@ export default function WholesaleOrders() {
                           >
                             <FileText className="w-4 h-4" />
                           </Button>
+                          )}
                           {isAdmin && (
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
@@ -931,7 +936,7 @@ export default function WholesaleOrders() {
               </div>
               {/* Delete lives in the footer, far from the X — top-right had it one
                   slip away from "close" (owner, 2026-09-01). */}
-              {!isEditMode && selectedOrder?.status !== 'delivered' && (
+              {!isEditMode && isAdmin && selectedOrder?.status !== 'delivered' && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -1039,10 +1044,12 @@ export default function WholesaleOrders() {
                               : <span className="text-muted-foreground" data-testid="text-order-notes">none</span>}
                           </div>
                         </div>
-                        <Button variant="outline" size="sm" onClick={openDetailsEditor} data-testid="button-edit-details">
-                          <Pencil className="w-3.5 h-3.5 mr-1.5" />
-                          {selectedOrder.poNumber || selectedOrder.notes ? 'Edit' : 'Add PO # or notes'}
-                        </Button>
+                        {isAdmin && (
+                          <Button variant="outline" size="sm" onClick={openDetailsEditor} data-testid="button-edit-details">
+                            <Pencil className="w-3.5 h-3.5 mr-1.5" />
+                            {selectedOrder.poNumber || selectedOrder.notes ? 'Edit' : 'Add PO # or notes'}
+                          </Button>
+                        )}
                       </div>
                     )}
                   </div>

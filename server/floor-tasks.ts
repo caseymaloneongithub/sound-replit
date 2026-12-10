@@ -431,7 +431,7 @@ export function registerFloorTaskRoutes(
   });
 
   // A task goes on a checklist. Staff can add one for work that wasn't planned.
-  app.post("/api/floor/tasks", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/floor/tasks", isAuthenticated, isAdmin, async (req: any, res) => {
     const parsed = taskFieldsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Check the task" });
     const body = parsed.data;

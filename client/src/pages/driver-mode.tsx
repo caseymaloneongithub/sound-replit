@@ -9,6 +9,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
 import { mapsLink, type MapsLink } from "@/lib/maps-links";
@@ -132,6 +133,9 @@ function useLocalDone(dateKey: string) {
 
 export default function DriverMode() {
   const { toast } = useToast();
+  // A staff login marks deliveries (owner, 2026-12-10); a sales visit is marked by an admin.
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const [selectedDate, setSelectedDate] = useSharedDeliveryDate();
   // The calendar day as the driver sees it. The UTC date is already tomorrow
   // from 5 p.m. Pacific, which loaded the next day's stops under "Today".
@@ -399,7 +403,9 @@ export default function DriverMode() {
                             </Button>
                           )
                         ) : stop.type === "visit" ? (
-                          isDone ? (
+                          !isAdmin ? (
+                            <span className="self-center text-sm text-muted-foreground" data-testid={`text-visit-${stop.key}`}>{isDone ? "Visited" : "Sales visit"}</span>
+                          ) : isDone ? (
                             <Button variant="outline" className="h-12" disabled={setVisited.isPending}
                               onClick={() => setConfirming({ stop, action: "unvisit" })} data-testid={`button-unvisit-${stop.key}`}>
                               <Undo2 className="w-4 h-4 mr-1.5" /> Undo

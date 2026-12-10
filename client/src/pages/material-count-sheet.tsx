@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "wouter";
+import { useAuth } from "@/hooks/use-auth";
 import { ArrowLeft, Loader2, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -66,6 +67,9 @@ function WriteIn({ label }: { label: string }) {
 }
 
 export default function MaterialCountSheet() {
+  // A staff login takes the count too (owner, 2026-12-10); the Materials page is an admin's.
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const [showSystem, setShowSystem] = useState(false);
   const [withInactive, setWithInactive] = useState(false);
   const { data: materials = [], isLoading, isError, dataUpdatedAt } = useQuery<Material[]>({
@@ -99,11 +103,13 @@ export default function MaterialCountSheet() {
 
       <div className="border-b bg-background print:hidden">
         <div className="mx-auto flex max-w-[8.5in] flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3">
-          <Button variant="ghost" size="sm" className="-ml-2" asChild data-testid="link-back-to-materials">
-            <Link href="/inventory/materials">
-              <ArrowLeft className="mr-1.5 h-4 w-4" />Materials
-            </Link>
-          </Button>
+          {isAdmin && (
+            <Button variant="ghost" size="sm" className="-ml-2" asChild data-testid="link-back-to-materials">
+              <Link href="/inventory/materials">
+                <ArrowLeft className="mr-1.5 h-4 w-4" />Materials
+              </Link>
+            </Button>
+          )}
           <label className="flex items-center gap-2 text-sm">
             <Switch checked={showSystem} onCheckedChange={setShowSystem} data-testid="switch-show-system" />
             Show what the system has

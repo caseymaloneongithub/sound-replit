@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Textarea } from "@/components/ui/textarea";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
 
 export type LinkRequestRow = {
   id: string;
@@ -33,8 +34,15 @@ function requestsQuery(status: string) {
   };
 }
 
+/** Contact requests are an admin's to see; a staff login doesn't ask for them (owner, 2026-12-10). */
+function useAdminLogin() {
+  const { user } = useAuth();
+  return user?.role === "admin" || user?.role === "super_admin";
+}
+
 export function usePendingLinkRequests() {
-  return useQuery<LinkRequestRow[]>({ ...requestsQuery("pending"), refetchInterval: 60_000 });
+  const enabled = useAdminLogin();
+  return useQuery<LinkRequestRow[]>({ ...requestsQuery("pending"), refetchInterval: 60_000, enabled });
 }
 
 function invalidateAll() {
@@ -181,7 +189,8 @@ export function ContactRequestsPanel() {
 
 /** Sidebar badge: legacy pending requests + contacts who self-joined in the last 14 days. */
 export function useNewContactCount(): number {
-  const { data: pending = [] } = useQuery<LinkRequestRow[]>({ ...requestsQuery("pending"), refetchInterval: 60_000, staleTime: 30_000 });
-  const { data: recent = [] } = useQuery<LinkRequestRow[]>({ ...requestsQuery("recent"), refetchInterval: 60_000, staleTime: 30_000 });
+  const enabled = useAdminLogin();
+  const { data: pending = [] } = useQuery<LinkRequestRow[]>({ ...requestsQuery("pending"), refetchInterval: 60_000, staleTime: 30_000, enabled });
+  const { data: recent = [] } = useQuery<LinkRequestRow[]>({ ...requestsQuery("recent"), refetchInterval: 60_000, staleTime: 30_000, enabled });
   return pending.length + recent.length;
 }

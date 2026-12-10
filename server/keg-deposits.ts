@@ -189,15 +189,15 @@ export async function recordDepositHandedBack(orderId: string, byUserId: string 
   return done;
 }
 
-export function registerKegDepositRoutes(app: Express, deps: { isAuthenticated: RequestHandler; isStaffOrAdmin: RequestHandler }) {
-  const { isAuthenticated, isStaffOrAdmin } = deps;
+export function registerKegDepositRoutes(app: Express, deps: { isAuthenticated: RequestHandler; isAdmin: RequestHandler }) {
+  const { isAuthenticated, isAdmin } = deps;
   const listQuery = z.object({
     which: z.enum(["held", "returned"]).default("held"),
     limit: z.coerce.number().int().min(1).max(500).default(500),
     offset: z.coerce.number().int().min(0).default(0),
   });
 
-  app.get("/api/retail/orders/deposits", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/orders/deposits", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const q = listQuery.parse(req.query);
       res.json(await listKegDeposits(q.which, { limit: q.limit, offset: q.offset }));
@@ -208,7 +208,7 @@ export function registerKegDepositRoutes(app: Express, deps: { isAuthenticated: 
     }
   });
 
-  app.post("/api/retail/orders/:id/deposit-handed-back", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/retail/orders/:id/deposit-handed-back", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const actor = (req.originalUser || req.user)?.id ?? null;
       res.json({ success: true, ...(await recordDepositHandedBack(req.params.id, actor)) });

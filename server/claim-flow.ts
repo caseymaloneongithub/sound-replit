@@ -408,13 +408,13 @@ export type PlaceCustomerOrder = (
 
 export type ClaimRouteDeps = {
   isAuthenticated: (req: any, res: any, next: any) => any;
-  isStaffOrAdmin: (req: any, res: any, next: any) => any;
+  isAdmin: (req: any, res: any, next: any) => any;
   placeCustomerOrder: PlaceCustomerOrder;
   baseUrl: () => string;
 };
 
 export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
-  const { isAuthenticated, isStaffOrAdmin, placeCustomerOrder, baseUrl } = deps;
+  const { isAuthenticated, isAdmin, placeCustomerOrder, baseUrl } = deps;
 
   // Someone who can claim: a verified login that is not already on a wholesale account.
   const isClaimant = async (req: any, res: any, next: any) => {
@@ -508,7 +508,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
   });
 
   // ---- staff side ---------------------------------------------------------------
-  app.get("/api/wholesale/link-requests", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.get("/api/wholesale/link-requests", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const status = typeof req.query.status === "string" ? req.query.status : "pending";
       const rows = await db
@@ -543,7 +543,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     }
   });
 
-  app.post("/api/wholesale/link-requests/:id/approve", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/wholesale/link-requests/:id/approve", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const [request] = await db.select().from(wholesaleLinkRequests).where(eq(wholesaleLinkRequests.id, req.params.id));
       if (!request) return res.status(404).json({ message: "Request not found" });
@@ -599,7 +599,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     }
   });
 
-  app.post("/api/wholesale/link-requests/:id/deny", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/wholesale/link-requests/:id/deny", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const [request] = await db.select().from(wholesaleLinkRequests).where(eq(wholesaleLinkRequests.id, req.params.id));
       if (!request) return res.status(404).json({ message: "Request not found" });
@@ -618,7 +618,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
   });
 
   // ---- authorized contacts per store ---------------------------------------------
-  app.get("/api/wholesale/customers/:id/contacts", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/customers/:id/contacts", isAuthenticated, isAdmin, async (req, res) => {
     try {
       res.json(await getCustomerContacts(req.params.id));
     } catch (e: any) {
@@ -626,7 +626,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     }
   });
 
-  app.post("/api/wholesale/customers/:id/contacts", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/customers/:id/contacts", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const customer = await storage.getWholesaleCustomer(req.params.id);
       if (!customer) return res.status(404).json({ message: "Customer not found" });
@@ -638,7 +638,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     }
   });
 
-  app.post("/api/wholesale/customers/:id/contacts/primary", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/customers/:id/contacts/primary", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const customer = await storage.getWholesaleCustomer(req.params.id);
       if (!customer) return res.status(404).json({ message: "Customer not found" });
@@ -650,7 +650,7 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     }
   });
 
-  app.delete("/api/wholesale/customers/:id/contacts/:email", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/wholesale/customers/:id/contacts/:email", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const customer = await storage.getWholesaleCustomer(req.params.id);
       if (!customer) return res.status(404).json({ message: "Customer not found" });

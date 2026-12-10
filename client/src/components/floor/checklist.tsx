@@ -792,9 +792,11 @@ export function WeekChecklist({ area, data, map, plan, isAdmin, following }: {
           <div className="text-base font-semibold" data-testid={`text-checklist-title-${area}${testSuffix}`}>
             {following ? <>{following.name}<span className="ml-2 text-sm font-normal text-muted-foreground">{following.dates}</span></> : AREA_CHECKLIST_TITLES[area]}
           </div>
-          <Button variant="outline" className={TOUCH} onClick={() => setAdding(true)} data-testid={`button-add-task-${area}${testSuffix}`}>
-            <Plus className="mr-1.5 h-4 w-4" />Add task
-          </Button>
+          {isAdmin && (
+            <Button variant="outline" className={TOUCH} onClick={() => setAdding(true)} data-testid={`button-add-task-${area}${testSuffix}`}>
+              <Plus className="mr-1.5 h-4 w-4" />Add task
+            </Button>
+          )}
         </div>
         {!groups.length && <p className="mt-3 text-sm text-muted-foreground">{following ? "Nothing on this list yet." : "Nothing on this week's list yet."}</p>}
         {groups.map((g) => (

@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "wouter";
+import { useAuth } from "@/hooks/use-auth";
 import { Loader2, Printer } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Button } from "@/components/ui/button";
@@ -96,6 +97,9 @@ function walkCounts(e: KeyboardEvent<HTMLInputElement>) {
 }
 
 export default function MaterialCountEntry() {
+  // A staff login takes the count too (owner, 2026-12-10); the Materials page is an admin's.
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const { toast } = useToast();
   const { data: materials = [], isLoading, isError } = useQuery<Material[]>({
     queryKey: ["/api/materials"],
@@ -276,9 +280,11 @@ export default function MaterialCountEntry() {
             </Card>
           )}
           <div className="mt-6 flex flex-wrap gap-2">
-            <Button asChild data-testid="link-count-done">
-              <Link href="/inventory/materials">Back to Materials</Link>
-            </Button>
+            {isAdmin && (
+              <Button asChild data-testid="link-count-done">
+                <Link href="/inventory/materials">Back to Materials</Link>
+              </Button>
+            )}
             <Button variant="outline" onClick={() => { startOver(); setRecorded(null); }} data-testid="button-count-another">Enter another count</Button>
           </div>
         </div>

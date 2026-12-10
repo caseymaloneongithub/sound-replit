@@ -13,6 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { sugarPerServing, type TankMapFill, type TankMapVessel, type TankReading } from "@shared/tank-map";
 import { FlavorDot, TANK_MAP_KEY, TOUCH, dateWord, dayWord, daysSince, fromInput, todayInput } from "./shared";
@@ -98,6 +99,9 @@ export function ReadingForm({ fill, onSaved }: { fill: TankMapFill; onSaved?: ()
 /** A batch's readings, newest first, each with the tank it was taken in. */
 export function ReadingsList({ fill, limit }: { fill: TankMapFill; limit?: number }) {
   const { toast } = useToast();
+  const { user } = useAuth();
+  // Readings are an admin's to take or remove; a staff login reads them (owner, 2026-12-10).
+  const canEdit = user?.role === "admin" || user?.role === "super_admin";
   const [confirm, setConfirm] = useState<string | null>(null);
   const remove = useMutation({
     mutationFn: (id: string) => apiRequest("DELETE", `/api/tank-map/readings/${id}`),
@@ -119,13 +123,13 @@ export function ReadingsList({ fill, limit }: { fill: TankMapFill; limit?: numbe
             <span className="font-medium tabular-nums">{readingWord(r) || "Note"}</span>
             {r.note && <span className="text-muted-foreground"> · {r.note}</span>}
           </span>
-          {confirm === r.id ? (
+          {canEdit && (confirm === r.id ? (
             <Button size="sm" variant="destructive" disabled={remove.isPending} onClick={() => remove.mutate(r.id)} data-testid="button-reading-remove-confirm">Remove</Button>
           ) : (
             <Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground" aria-label="Remove this reading" onClick={() => setConfirm(r.id)} data-testid="button-reading-remove">
               <X className="h-4 w-4" />
             </Button>
-          )}
+          ))}
         </li>
       ))}
     </ul>
@@ -134,9 +138,11 @@ export function ReadingsList({ fill, limit }: { fill: TankMapFill; limit?: numbe
 
 /**
  * The tab's readings at a glance: every tank with a batch in it, how old the batch is,
- * its latest reading, and a button to take another.
+ * its latest reading, and for an admin a button to take another.
  */
 export function ReadingsCard({ vessels }: { vessels: TankMapVessel[] }) {
+  const { user } = useAuth();
+  const canEdit = user?.role === "admin" || user?.role === "super_admin";
   const [openId, setOpenId] = useState<string | null>(null);
   const batches = vessels.filter((v) => v.kind !== "fridge" && v.fills.length > 0);
   const open = batches.find((v) => v.fills[0].id === openId);
@@ -159,9 +165,11 @@ export function ReadingsCard({ vessels }: { vessels: TankMapVessel[] }) {
                     {last ? ` · ${readingWord(last)} · ${dateWord(last.takenAt)}${daysSince(last.takenAt) > 0 ? `, ${dayWord(daysSince(last.takenAt))} ago` : ""}` : " · no readings yet"}
                   </div>
                 </div>
-                <Button variant="outline" className={TOUCH} onClick={() => setOpenId(f.id)} data-testid={`button-add-reading-${v.id}`}>
-                  <Plus className="mr-1.5 h-4 w-4" />Reading
-                </Button>
+                {canEdit && (
+                  <Button variant="outline" className={TOUCH} onClick={() => setOpenId(f.id)} data-testid={`button-add-reading-${v.id}`}>
+                    <Plus className="mr-1.5 h-4 w-4" />Reading
+                  </Button>
+                )}
               </li>
             );
           })}

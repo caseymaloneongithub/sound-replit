@@ -335,6 +335,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   };
 
+  // What a staff login may do, and nothing more (owner, 2026-12-10): "Staff should really
+  // only be able to check off tasks on the tank map and mark orders ready and fulfilled",
+  // then "They should be able to update stock on the orders board. Also, they should be
+  // able to do the inventory check and mark orders delivered", and "Also to make routes
+  // and assign delivery days to wholesale orders." isStaffOrAdmin now guards only the tank
+  // map and its checklist, the orders board and its shelf counts, the materials count,
+  // Driver Mode, delivery routes, the wholesale order list (read, and a delivery day set),
+  // and the two order status changes, where a staff login may only move an order forward.
+  // Every other staff page and action is isAdmin. An admin impersonating keeps an admin's
+  // reach.
+  const isStaffLogin = (req: any) => (req.originalUser || req.user)?.role === 'staff';
+
   // Wholesale customer middleware - checks if user is a wholesale customer or super admin
   const isWholesaleCustomer = async (req: any, res: any, next: any) => {
     try {
@@ -355,17 +367,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
   };
 
   /**
-   * Allows staff/admin, or the wholesale customer who actually owns the order named by
+   * Allows an admin, or the wholesale customer who actually owns the order named by
    * `:id`. Invoice viewing and paying were staff-only, so a customer clicking "Pay Now"
    * on their own invoice got Access Denied — they could see an amount owed but had no
-   * way to look at or settle it.
+   * way to look at or settle it. Staff logins lost both on 2026-12-10 (owner: no money
+   * for staff).
    */
-  const isStaffOrOwningWholesaleCustomer = async (req: any, res: any, next: any) => {
+  const isAdminOrOwningWholesaleCustomer = async (req: any, res: any, next: any) => {
     try {
       if (!req.user) {
         return res.status(401).json({ message: "Unauthorized - please log in" });
       }
-      if (['staff', 'admin', 'super_admin'].includes(req.user.role)) {
+      if (['admin', 'super_admin'].includes(req.user.role)) {
         return next();
       }
       if (req.user.role !== 'wholesale_customer') {
@@ -2528,7 +2541,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // ===== Materials inventory module =====
 
   // Suppliers
-  app.get("/api/suppliers", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/suppliers", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       res.json(await storage.getSuppliers());
     } catch (error: any) {
@@ -2536,7 +2549,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/suppliers", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/suppliers", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const data = insertSupplierSchema.parse(req.body);
       res.json(await storage.createSupplier(data));
@@ -2548,7 +2561,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/suppliers/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/suppliers/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const updates = insertSupplierSchema.partial().parse(req.body);
       const supplier = await storage.updateSupplier(req.params.id, updates);
@@ -2563,7 +2576,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/suppliers/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/suppliers/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const materialsDetached = await storage.deleteSupplier(req.params.id);
       res.json({ message: "Supplier deleted successfully", materialsDetached });
@@ -2573,18 +2586,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Materials
-  app.get("/api/materials", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  // Materials. The list is the materials count's too, which a staff login takes (owner,
+  // 2026-12-10: "they should be able to do the inventory check"); a staff login gets it
+  // without what each material costs.
+  app.get("/api/materials", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       // Each row carries its stock level (Order now / Watch / Healthy / No recent
       // use), computed exactly as the dashboard and the stock emails compute it.
-      res.json(await storage.getMaterialLevels());
+      const levels = await storage.getMaterialLevels();
+      res.json(isStaffLogin(req) ? levels.map(({ cost: _cost, ...rest }) => rest) : levels);
     } catch (error: any) {
       res.status(500).json({ message: "Error fetching materials: " + error.message });
     }
   });
 
-  app.post("/api/materials", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/materials", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const data = insertMaterialSchema.parse(req.body);
       res.json(await storage.createMaterial(data));
@@ -2682,7 +2698,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
    * number and writes a ledger row with the delta vs what the system believed, who, when,
    * why. A monthly count is a series of these; the ledger is where drift gets diagnosed.
    */
-  app.post("/api/materials/:id/count", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/materials/:id/count", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const schema = z.object({
         counted: z.coerce.number().min(0, "Counted quantity cannot be negative").max(1e9),
@@ -2700,7 +2716,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/materials/:id/adjustments", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/materials/:id/adjustments", isAuthenticated, isAdmin, async (req, res) => {
     try {
       res.json(await storage.getMaterialAdjustments(req.params.id));
     } catch (error: any) {
@@ -2708,7 +2724,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/materials/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/materials/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const updates = insertMaterialSchema.partial().parse(req.body);
       // Stock is NOT editable here. Overwriting it silently is how a count drifts without
@@ -2730,7 +2746,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/materials/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/materials/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteMaterial(req.params.id);
       res.json({ message: "Material deleted successfully" });
@@ -2741,7 +2757,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Recipes (processes)
-  app.get("/api/processes", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/processes", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       res.json(await storage.getProcesses());
     } catch (error: any) {
@@ -2749,7 +2765,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/processes", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/processes", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const data = insertProcessSchema.parse(req.body);
       res.json(await storage.createProcess(data));
@@ -2761,7 +2777,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/processes/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/processes/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const updates = insertProcessSchema.partial().parse(req.body);
       const process = await storage.updateProcess(req.params.id, updates);
@@ -2775,7 +2791,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/processes/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/processes/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteProcess(req.params.id);
       res.json({ message: "Recipe deleted successfully" });
@@ -2785,7 +2801,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Recipe bill-of-materials lines
-  app.post("/api/processes/:id/materials", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/processes/:id/materials", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const schema = z.object({
         materialId: z.string().min(1),
@@ -2804,7 +2820,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/process-materials/:lineId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/process-materials/:lineId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { units } = z.object({
         units: z.union([z.string(), z.number()]).transform((v) => String(v)),
@@ -2821,7 +2837,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/process-materials/:lineId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/process-materials/:lineId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteProcessMaterial(req.params.lineId);
       res.json({ message: "Ingredient removed" });
@@ -2835,7 +2851,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // recipe. There is no route to log one here any more (owner, 2026-12-02: "It should
   // all be done on the tank map page"); the tank map and its checklists create them
   // (server/tank-map.ts logProduction). This page lists them and corrects them.
-  app.get("/api/productions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/productions", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 200;
       res.json(await storage.getProductions(limit));
@@ -2847,12 +2863,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Refused, not just missing: with no route at all the request falls through to the
   // page itself and comes back 200, and a copy of the old Productions page still open on
   // a tablet would say "Production logged" over a batch that was never recorded.
-  app.post("/api/productions", isAuthenticated, isStaffOrAdmin, (_req, res) => {
+  app.post("/api/productions", isAuthenticated, isAdmin, (_req, res) => {
     res.status(410).json({ message: "Productions are recorded on the Tank Map now. Nothing was logged. Reload this page." });
   });
 
   // Correct a logged batch; stock follows the correction (owner, 2026-11-18; storage.updateProduction says how).
-  app.patch("/api/productions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/productions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const body = { ...req.body };
       if (typeof body.date === 'string') body.date = new Date(body.date);
@@ -2869,7 +2885,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/productions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/productions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteProduction(req.params.id);
       res.json({ message: "Production deleted successfully" });
@@ -2880,7 +2896,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Purchase orders (delivering a line replenishes material stock)
-  app.get("/api/material-orders", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/material-orders", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       res.json(await storage.getMaterialOrders());
     } catch (error: any) {
@@ -2888,7 +2904,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/material-orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/material-orders", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { lines, ...orderBody } = req.body ?? {};
       if (typeof orderBody.dateOrdered === 'string') orderBody.dateOrdered = new Date(orderBody.dateOrdered);
@@ -2912,7 +2928,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // The page's one switch per line from before receipts, for a page still open from then:
   // on receives whatever is left, off undoes every receipt on the line.
-  app.patch("/api/material-orders/lines/:lineId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/material-orders/lines/:lineId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const delivered = !!req.body?.delivered;
       await storage.setOrderMaterialDelivered(req.params.lineId, delivered, req.user?.id ?? null);
@@ -2926,7 +2942,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // What arrived against a line: all that's left of it, or part (owner, 2026-12-08: "need to
   // be able to mark purchase orders partially received"). seenReceived is the total received
   // the page showed, so a second tap or a second person can't receive one delivery twice.
-  app.post("/api/material-orders/lines/:lineId/receipts", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/material-orders/lines/:lineId/receipts", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const parsed = z.object({
         units: z.coerce.number().finite(),
@@ -2952,7 +2968,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/material-orders/receipts/:receiptId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/material-orders/receipts/:receiptId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const undone = await storage.undoOrderReceipt(req.params.receiptId);
       if (!undone) return res.status(404).json({ message: "That delivery was already undone." });
@@ -2964,7 +2980,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // The rest of a line isn't coming (closedShort true), or is after all (false). Moves no stock.
-  app.post("/api/material-orders/lines/:lineId/closed-short", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/material-orders/lines/:lineId/closed-short", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const parsed = z.object({ closedShort: z.boolean() }).safeParse(req.body ?? {});
       if (!parsed.success) return res.status(400).json({ message: "Say whether the rest is coming." });
@@ -2980,7 +2996,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/material-orders/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/material-orders/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteMaterialOrder(req.params.id);
       res.json({ message: "Purchase order deleted successfully" });
@@ -3030,7 +3046,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Inventory analytics
-  app.get("/api/inventory/reorder-report", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/inventory/reorder-report", isAuthenticated, isAdmin, async (req, res) => {
     try {
       // Same levels as the Materials table and the stock emails (shared/material-health.ts);
       // the usage window is fixed there so the three can't disagree.
@@ -3106,7 +3122,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/inventory/cogs-report", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/inventory/cogs-report", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const days = req.query.days ? parseInt(req.query.days as string, 10) : 90;
       res.json(await storage.getCogsReport(days));
@@ -3115,7 +3131,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/inventory/dashboard", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/inventory/dashboard", isAuthenticated, isAdmin, async (req, res) => {
     try {
       res.json(await storage.getInventoryDashboard(typeof req.query.mixPeriod === 'string' ? req.query.mixPeriod : undefined));
     } catch (error: any) {
@@ -3126,7 +3142,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Production limits: max producible per recipe from stock on hand + the limiting
   // ingredient. Staff-visible (not admin-only) — this answers the brewery-floor question
   // "what can we actually make today", same audience as the orders board.
-  app.get("/api/inventory/finished-goods", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/inventory/finished-goods", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       // Mixed cases are assembled from single-flavor stock, so their own count is
       // meaningless and untracked for now (owner, 2026-08-31) — hidden here; the
@@ -3146,7 +3162,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/inventory/limit-report", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/inventory/limit-report", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       res.json(await storage.getInventoryLimitReport());
     } catch (error: any) {
@@ -3621,7 +3637,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Wholesale Customer Pricing routes
-  app.get("/api/wholesale-customer-pricing/:customerId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale-customer-pricing/:customerId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const pricing = await storage.getWholesaleCustomerPricing(req.params.customerId);
       res.json(pricing);
@@ -3657,7 +3673,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // pay different prices per store. Resolution: location -> customer -> list.
   // All of a customer's location overrides at once (owner, 2026-10-06): the
   // pricing dialog opens on the scope that actually holds pricing.
-  app.get("/api/wholesale-location-pricing/for-customer/:customerId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale-location-pricing/for-customer/:customerId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       res.json(await storage.getWholesaleLocationPricingForCustomer(req.params.customerId));
     } catch (error: any) {
@@ -3665,7 +3681,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/wholesale-location-pricing/:locationId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale-location-pricing/:locationId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       res.json(await storage.getWholesaleLocationPricing(req.params.locationId));
     } catch (error: any) {
@@ -3697,7 +3713,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Product Types routes
-  app.get("/api/product-types", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/product-types", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const productTypes = await storage.getProductTypes();
       res.json(productTypes);
@@ -3749,7 +3765,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Public file upload URL endpoint (for flavor images, etc.)
-  app.post("/api/object-storage/upload-url", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/object-storage/upload-url", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { filename, directory, contentType } = req.body;
       if (!filename) {
@@ -3795,7 +3811,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.put(
     "/api/object-storage/upload/:key(*)",
     isAuthenticated,
-    isStaffOrAdmin,
+    isAdmin,
     express.raw({ type: () => true, limit: '20mb' }),
     async (req, res) => {
       try {
@@ -3865,7 +3881,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   );
 
   // Make uploaded file publicly readable
-  app.post("/api/object-storage/make-public", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/object-storage/make-public", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { fileUrl } = req.body;
       if (!fileUrl) {
@@ -3977,7 +3993,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Inventory routes (staff only)
-  app.post("/api/inventory/production", isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/inventory/production", isAdmin, async (req: any, res) => {
     try {
       const { productId, quantity, batchNumber, productionDate, notes } = req.body;
       const effectiveUser = req.originalUser || req.user;
@@ -4011,7 +4027,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
   
-  app.get("/api/inventory/adjustments", isStaffOrAdmin, async (req: any, res) => {
+  app.get("/api/inventory/adjustments", isAdmin, async (req: any, res) => {
     try {
       const { productId, reason, limit } = req.query;
       
@@ -8825,7 +8841,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Staff routes for managing wholesale customer locations
-  app.get("/api/wholesale/customers/:customerId/locations", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/customers/:customerId/locations", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const locations = await storage.getWholesaleLocations(req.params.customerId);
       res.json(locations);
@@ -8835,7 +8851,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/wholesale/customers/:customerId/locations", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/customers/:customerId/locations", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const location = insertWholesaleLocationSchema.parse({
         ...req.body,
@@ -8848,7 +8864,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.patch("/api/wholesale/customers/:customerId/locations/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/wholesale/customers/:customerId/locations/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       // Verify the location belongs to the specified customer
       const location = await storage.getWholesaleLocation(req.params.id);
@@ -8875,7 +8891,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.delete("/api/wholesale/customers/:customerId/locations/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/wholesale/customers/:customerId/locations/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       // Verify the location belongs to the specified customer
       const location = await storage.getWholesaleLocation(req.params.id);
@@ -8913,7 +8929,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // Staff adds a retail customer; the welcome email (with its set-password link) is
   // opt-in per add and only actually sends where RETAIL_WELCOME_EMAILS=true (production).
-  app.post("/api/retail/customers", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/customers", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const schema = z.object({
         firstName: z.string().trim().min(1),
@@ -8937,7 +8953,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/retail/customers/:id/send-welcome", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/customers/:id/send-welcome", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const user = await storage.getUser(req.params.id);
       if (!user) return res.status(404).json({ message: "Customer not found" });
@@ -9055,7 +9071,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Staff-entered retail order (phone/walk-in): no Stripe payment — pay at pickup. Uses
   // the same v2 item rows as checkout, so the orders board and stock fulfilment treat it
   // like any other order.
-  app.post("/api/retail/orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const schema = z.object({
         userId: z.string().min(1),
@@ -9131,7 +9147,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // unconfirmed charge, which only reads what Stripe has. How a charge is kept from
   // happening twice, and an order from existing unpaid, is in
   // server/staff-order-charge.ts. Open to whoever can place a staff order.
-  app.get("/api/retail/customers/:id/cards", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/customers/:id/cards", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const user = await storage.getUser(req.params.id);
       if (!user) return res.status(404).json({ message: "Customer not found" });
@@ -9146,7 +9162,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/retail/orders/charge-card", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/retail/orders/charge-card", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const schema = z.object({
         // Made up by the page for one attempt, and sent again only to ask about that attempt.
@@ -9184,7 +9200,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/retail/orders/charge-card/:attemptId/check", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/charge-card/:attemptId/check", isAuthenticated, isAdmin, async (req, res) => {
     try {
       if (!/^[A-Za-z0-9-]{16,64}$/.test(req.params.attemptId)) return res.status(400).json({ message: "That charge isn't on record.", problem: "invalid" });
       const result = await checkStaffCharge(req.params.attemptId);
@@ -9211,7 +9227,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/retail/customers", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/customers", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const searchQuery = typeof req.query.search === 'string' ? req.query.search : undefined;
       const customers = await storage.getRetailCustomers(searchQuery);
@@ -9325,7 +9341,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Wholesale location routes (staff and admin access)
-  app.get("/api/wholesale/locations/:customerId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/locations/:customerId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const locations = await storage.getWholesaleLocations(req.params.customerId);
       res.json(locations);
@@ -9334,7 +9350,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/wholesale/locations", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/locations", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const location = insertWholesaleLocationSchema.parse(req.body);
       const created = await storage.createWholesaleLocation(location);
@@ -9344,7 +9360,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.patch("/api/wholesale/locations/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/wholesale/locations/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const location = await storage.getWholesaleLocation(req.params.id);
       if (!location) {
@@ -9365,7 +9381,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.delete("/api/wholesale/locations/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/wholesale/locations/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       await storage.deleteWholesaleLocation(req.params.id);
       res.json({ message: "Location deleted successfully" });
@@ -9487,7 +9503,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/wholesale/orders/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/orders/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const order = await storage.getWholesaleOrder(req.params.id);
       if (!order) {
@@ -9553,7 +9569,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }));
   }
 
-  app.get("/api/retail/pickup-report", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/pickup-report", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { date } = req.query;
       if (!date || typeof date !== 'string') {
@@ -9717,7 +9733,7 @@ If you have any questions, please don't hesitate to reach out!`,
     return { order, labels: bought.labels, alreadyHad: bought.alreadyHad };
   }
 
-  app.post("/api/staff/shipping/orders/:id/labels", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/staff/shipping/orders/:id/labels", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const result = await shipOrder(req.params.id, req.user?.id);
       res.json(result);
@@ -9745,7 +9761,7 @@ If you have any questions, please don't hesitate to reach out!`,
   }
 
   /** Monday: buy every open label in the batch. Failures are reported per order, never hidden. */
-  app.post("/api/staff/shipping/batch/labels", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/staff/shipping/batch/labels", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const weekOffset = Math.max(-4, Math.min(4, Number(req.body?.weekOffset) || 0));
       const orders = await shipOrdersForWeek(weekOffset, 'open');
@@ -9765,7 +9781,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/staff/shipping/batch/labels.pdf", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/staff/shipping/batch/labels.pdf", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const weekOffset = Math.max(-26, Math.min(26, Number(req.query.weekOffset) || 0));
       const orders = (await shipOrdersForWeek(weekOffset, 'all')).filter((o) => completeLabels(o).length > 0);
@@ -9780,7 +9796,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/staff/shipping/batch/stickers.csv", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/staff/shipping/batch/stickers.csv", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const weekOffset = Math.max(-26, Math.min(26, Number(req.query.weekOffset) || 0));
       const orders = await shipOrdersForWeek(weekOffset, 'all');
@@ -10031,7 +10047,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/wholesale/orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/orders", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { order, items } = req.body;
 
@@ -10222,17 +10238,17 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/wholesale/orders/:id/invoice", isAuthenticated, isStaffOrOwningWholesaleCustomer, async (req, res) => {
+  app.get("/api/wholesale/orders/:id/invoice", isAuthenticated, isAdminOrOwningWholesaleCustomer, async (req, res) => {
     try {
       const orderDetails = await storage.getWholesaleOrderWithDetails(req.params.id);
       if (!orderDetails) {
         return res.status(404).json({ message: "Order not found" });
       }
       const adjustments = await storage.getWholesaleOrderAdjustments(req.params.id);
-      // Staff also get the link to hand to the customer (owner, 2026-10-29); the
+      // Admins also get the link to hand to the customer (owner, 2026-10-29); the
       // customer's own view has no use for it.
-      const staffViewing = ['staff', 'admin', 'super_admin'].includes((req as any).user?.role);
-      res.json({ ...orderDetails, adjustments, ...(staffViewing ? { invoiceLink: wholesaleInvoiceLink(req.params.id) } : {}) });
+      const adminViewing = ['admin', 'super_admin'].includes((req as any).user?.role);
+      res.json({ ...orderDetails, adjustments, ...(adminViewing ? { invoiceLink: wholesaleInvoiceLink(req.params.id) } : {}) });
     } catch (error: any) {
       res.status(500).json({ message: "Error fetching invoice: " + error.message });
     }
@@ -10241,7 +10257,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Edit one invoice line's quantity and/or unit price BEFORE payment (owner,
   // 2026-09-09): pallet shortages, negotiated one-off prices, entry mistakes.
   // Locked the moment payment starts, exactly like adjustments.
-  app.patch("/api/wholesale/orders/:orderId/items/:itemId", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.patch("/api/wholesale/orders/:orderId/items/:itemId", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const order = await storage.getWholesaleOrder(req.params.orderId);
       if (!order || (order as any).deletedAt) return res.status(404).json({ message: "Order not found" });
@@ -10281,7 +10297,7 @@ If you have any questions, please don't hesitate to reach out!`,
    * to an order. Locked once payment is settled or an ACH debit is in flight — changing
    * an invoice mid-debit would desync the amount charged from the amount invoiced.
    */
-  app.post("/api/wholesale/orders/:id/adjustments", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/wholesale/orders/:id/adjustments", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const order = await storage.getWholesaleOrder(req.params.id);
       if (!order) return res.status(404).json({ message: "Order not found" });
@@ -10317,7 +10333,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.delete("/api/wholesale/orders/:id/adjustments/:adjustmentId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/wholesale/orders/:id/adjustments/:adjustmentId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const order = await storage.getWholesaleOrder(req.params.id);
       if (!order) return res.status(404).json({ message: "Order not found" });
@@ -10336,7 +10352,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Order confirmation for an existing order — preview (returns the rendered email)
   // or send, with editable recipients/subject/body. Backs the staff-order preview
   // dialog (owner, 2026-09-02).
-  app.post("/api/wholesale/orders/:id/confirmation", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/wholesale/orders/:id/confirmation", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const isPreview = req.body?.preview === true;
       const overrides = z.object({
@@ -10678,6 +10694,21 @@ If you have any questions, please don't hesitate to reach out!`,
         return res.status(404).json({ message: "Order not found" });
       }
 
+      // A staff login sets an order's delivery day, or marks it packaged or delivered, and
+      // changes nothing else (owner, 2026-12-10). Status only moves forward, except Driver
+      // Mode's Undo, which takes a stray Delivered tap back to packaged.
+      if (isStaffLogin(req)) {
+        const keys = Object.keys(req.body ?? {});
+        const dayOnly = keys.length === 1 && keys[0] === 'deliveryDate';
+        const step: Record<string, number> = { pending: 0, processing: 0, packaged: 1, shipped: 1, delivered: 2 };
+        const from = order.status ?? '';
+        const undoDelivery = from === 'delivered' && status === 'packaged';
+        const statusOnly = keys.length === 1 && keys[0] === 'status';
+        if (!dayOnly && (!statusOnly || (status !== 'packaged' && status !== 'delivered') || !(from in step) || (step[status] <= step[from] && !undoDelivery))) {
+          return res.status(403).json({ message: "A staff login can set an order's delivery day or mark it packaged or delivered, nothing else." });
+        }
+      }
+
       let updated = order;
 
       // The order editor's fields (fulfillment, PO, notes, items) are VALIDATED
@@ -10870,7 +10901,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/wholesale/pricing/all", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/pricing/all", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const pricing = await storage.getAllWholesalePricing();
       res.json(pricing);
@@ -10879,7 +10910,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/wholesale/pricing/:customerId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/wholesale/pricing/:customerId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const pricing = await storage.getWholesalePricing(req.params.customerId);
       res.json(pricing);
@@ -10910,7 +10941,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Create Stripe checkout session for wholesale invoice payment
   // Was completely unauthenticated: anyone who guessed an order id could mint Stripe
   // checkout sessions against it.
-  app.post("/api/wholesale/orders/:id/create-payment", isAuthenticated, isStaffOrOwningWholesaleCustomer, async (req, res) => {
+  app.post("/api/wholesale/orders/:id/create-payment", isAuthenticated, isAdminOrOwningWholesaleCustomer, async (req, res) => {
     try {
       if (!stripe) {
         return res.status(503).json({ message: "Payment processing is not configured" });
@@ -11131,7 +11162,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Inventory management routes
-  app.get("/api/inventory/low-stock", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/inventory/low-stock", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const lowStockProducts = await storage.getLowStockProducts();
       res.json(lowStockProducts);
@@ -11140,6 +11171,8 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
+  // A staff login sets shelf counts from the Orders Board (owner, 2026-12-10); the route
+  // changes a product's stock quantity and nothing else.
   app.patch("/api/inventory/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const { stockQuantity } = req.body;
@@ -11171,8 +11204,8 @@ If you have any questions, please don't hesitate to reach out!`,
         return res.status(404).json({ message: "Order not found" });
       }
 
-      // Verify user owns this order or is staff
-      if (order.userId !== req.user!.id && req.user!.role !== 'staff' && req.user!.role !== 'admin' && req.user!.role !== 'super_admin') {
+      // Verify user owns this order or is an admin (staff logins resend nothing since 2026-12-10)
+      if (order.userId !== req.user!.id && req.user!.role !== 'admin' && req.user!.role !== 'super_admin') {
         return res.status(403).json({ message: "Not authorized to resend email for this order" });
       }
 
@@ -11213,7 +11246,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Retail order counts by status
-  app.get("/api/retail/orders/counts", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+  app.get("/api/retail/orders/counts", isAuthenticated, isAdmin, async (_req, res) => {
     try {
       const counts = await storage.getRetailOrderCounts();
       // The Keg Deposits tab's badge: deposits still held (server/keg-deposits.ts).
@@ -11226,7 +11259,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Retail orders routes (staff and admin access)
-  app.get("/api/retail/orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/orders", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string) : undefined;
       const offset = req.query.offset ? parseInt(req.query.offset as string) : undefined;
@@ -11319,7 +11352,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // either way). Quantities move money, so they're only editable on orders with no
   // Stripe charge (staff-entered / pay-at-pickup) — a paid order's stored totals
   // must keep matching the settled charge; cancel-with-refund and re-enter instead.
-  app.patch("/api/retail/orders/:orderId/items/:itemId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/retail/orders/:orderId/items/:itemId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const schema = z.object({
         selectedFlavorId: z.string().optional().nullable(),
@@ -11400,7 +11433,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // product's current price — or free on a no-charge order — and merged into an
   // identical existing line by the storage layer. Totals are recomputed; money
   // is not moved (see retail-order-edits.ts).
-  app.post("/api/retail/orders/:orderId/items", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:orderId/items", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const schema = z.object({
         retailProductId: z.string().min(1),
@@ -11458,7 +11491,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // Remove a line from an OPEN retail order. The last line can't go — an order
   // with nothing on it is a cancellation, which has its own (refunding) path.
-  app.delete("/api/retail/orders/:orderId/items/:itemId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/retail/orders/:orderId/items/:itemId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const order = await storage.getRetailOrder(req.params.orderId);
       if (!order || (order as any).deletedAt) return res.status(404).json({ message: "Order not found" });
@@ -11485,7 +11518,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Refund what the customer overpaid after edits shrank an order — an explicit
   // staff click, never automatic. Partial refund against the original charge;
   // the paid amount comes down to the new total.
-  app.post("/api/retail/orders/:id/refund-difference", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:id/refund-difference", isAuthenticated, isAdmin, async (req, res) => {
     try {
       if (!stripe) return res.status(500).json({ message: "Stripe is not configured" });
       // A persisted, idempotent operation — see runRetailRefund.
@@ -11507,7 +11540,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // Staff-triggered receipt email (owner, 2026-09-05): normally the payment webhook
   // sends this; when an order was created or repaired by hand, staff can send it here.
-  app.post("/api/retail/orders/:id/send-receipt", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:id/send-receipt", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const order = await storage.getRetailOrder(req.params.id);
       if (!order || (order as any).deletedAt) return res.status(404).json({ message: "Order not found" });
@@ -11548,6 +11581,18 @@ If you have any questions, please don't hesitate to reach out!`,
       const parsed = statusSchema.safeParse(req.body);
       if (!parsed.success) {
         return res.status(400).json({ message: "Invalid status value" });
+      }
+
+      // A staff login marks an order ready (packed, when it ships) or fulfilled, and only
+      // forward: never back, never cancelled (owner, 2026-12-10).
+      if (isStaffLogin(req)) {
+        const current = await storage.getRetailOrder(req.params.id);
+        if (!current) return res.status(404).json({ message: "Order not found" });
+        const step: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
+        const to = parsed.data.status;
+        if (to === 'pending' || !(to in step) || !(current.status in step) || step[to] <= step[current.status]) {
+          return res.status(403).json({ message: "A staff login can only mark an order ready or fulfilled." });
+        }
       }
 
       // A shipped order reaches 'fulfilled' only through the label purchase
@@ -11657,7 +11702,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.post("/api/retail/orders/:id/cancel-with-refund", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:id/cancel-with-refund", isAuthenticated, isAdmin, async (req, res) => {
     try {
       if (!stripe) {
         return res.status(500).json({ message: "Stripe is not configured" });
@@ -11741,7 +11786,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Refund deposit for retail order
-  app.post("/api/retail/orders/:id/refund-deposit", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:id/refund-deposit", isAuthenticated, isAdmin, async (req, res) => {
     try {
       if (!stripe) {
         return res.status(500).json({ message: "Stripe is not configured" });
@@ -11790,7 +11835,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // ====== Staff Retail Subscription Management Routes ======
   
   // List all retail subscriptions (staff/admin)
-  app.get("/api/retail/subscriptions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/subscriptions", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const statusFilter = req.query.status as string | undefined;
       const searchQuery = req.query.search as string | undefined;
@@ -11858,7 +11903,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get single retail subscription with items (staff/admin)
-  app.get("/api/retail/subscriptions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/retail/subscriptions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const [subscription] = await db
         .select()
@@ -11902,7 +11947,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Create new retail subscription (staff/admin)
-  app.post("/api/retail/subscriptions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/subscriptions", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const createSchema = z.object({
         customerName: z.string().min(1),
@@ -11962,7 +12007,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Update retail subscription (staff/admin)
-  app.patch("/api/retail/subscriptions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/retail/subscriptions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const updateSchema = z.object({
         customerName: z.string().min(1).optional(),
@@ -12050,7 +12095,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Skip a customer's next delivery from the staff portal (owner, 2026-10-09:
   // "an easy skip button") — the customer's own Skip, done for them: one
   // cadence interval forward, charge on the Monday of the new pickup week.
-  app.post("/api/retail/subscriptions/:id/skip", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/retail/subscriptions/:id/skip", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const [sub] = await db
         .select()
@@ -12092,7 +12137,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Delete/Cancel retail subscription (staff/admin)
-  app.delete("/api/retail/subscriptions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/retail/subscriptions/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const [subscription] = await db
         .select()
@@ -12132,7 +12177,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Add item to subscription (staff/admin)
-  app.post("/api/retail/subscriptions/:id/items", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.post("/api/retail/subscriptions/:id/items", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const itemSchema = z.object({
         retailProductId: z.string(),
@@ -12192,7 +12237,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Update subscription item (staff/admin)
-  app.patch("/api/retail/subscriptions/:subscriptionId/items/:itemId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/retail/subscriptions/:subscriptionId/items/:itemId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const updateSchema = z.object({
         retailProductId: z.string().optional(),
@@ -12239,7 +12284,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Delete subscription item (staff/admin)
-  app.delete("/api/retail/subscriptions/:subscriptionId/items/:itemId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/retail/subscriptions/:subscriptionId/items/:itemId", isAuthenticated, isAdmin, async (req, res) => {
     try {
       // Check item exists
       const [existing] = await db
@@ -12277,7 +12322,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // Staff portal routes
   // Update wholesale order status
-  app.patch("/api/staff/orders/:id/status", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/staff/orders/:id/status", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const statusSchema = z.object({
         status: z.enum(['pending', 'processing', 'packaged', 'shipped', 'delivered', 'fulfilled']),
@@ -12323,7 +12368,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Update product details (admin can update all fields, staff can only update stock)
-  app.patch("/api/staff/products/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/staff/products/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       if (!req.user) {
         return res.status(401).json({ message: "Unauthorized" });
@@ -12749,7 +12794,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // ============================================
 
   // Get all leads with optional filters
-  app.get("/api/crm/leads", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/crm/leads", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { status, priorityLevel, assignedToUserId } = req.query;
       
@@ -12767,7 +12812,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Search leads
-  app.get("/api/crm/leads/search", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/crm/leads/search", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { q } = req.query;
       
@@ -12784,7 +12829,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get single lead by ID
-  app.get("/api/crm/leads/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/crm/leads/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { id } = req.params;
       
@@ -12829,7 +12874,7 @@ If you have any questions, please don't hesitate to reach out!`,
   };
 
   // Create new lead
-  app.post("/api/crm/leads", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/crm/leads", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const { businessName, contactName, email, phone, priorityLevel, status, notes, assignedToUserId } = req.body;
 
@@ -12869,7 +12914,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Update lead
-  app.patch("/api/crm/leads/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.patch("/api/crm/leads/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { id } = req.params;
       const extra = leadFieldsFrom(req.body);
@@ -12904,7 +12949,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // Tag a lead for a visit (owner, 2026-10-05: "tag it for a visit this week"), or
   // clear the tag. { week } is any date of the week wanted; null clears it. The
   // Routes page offers the week's tagged leads as stops on any day of that week.
-  app.put("/api/crm/leads/:id/visit", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.put("/api/crm/leads/:id/visit", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const week = req.body?.week ?? null;
       if (week !== null && !(typeof week === "string" && /^\d{4}-\d{2}-\d{2}$/.test(week))) {
@@ -12926,7 +12971,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // so the visit is in its history. DELETE undoes both. Both are one transaction
   // and both are safe to repeat: a second Visited adds nothing, a second Undo
   // removes nothing more (review, 2026-10-06).
-  app.post("/api/crm/leads/:id/visited", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/crm/leads/:id/visited", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const date = typeof req.body?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date) ? req.body.date : null;
       // Driver Mode sends the route day; the leads sheet sends source "sheet" for a
@@ -12945,7 +12990,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.delete("/api/crm/leads/:id/visited", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/crm/leads/:id/visited", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const lead = await storage.undoLeadVisit(req.params.id);
       if (!lead) {
@@ -12959,7 +13004,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Delete lead
-  app.delete("/api/crm/leads/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.delete("/api/crm/leads/:id", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { id } = req.params;
       
@@ -12976,7 +13021,7 @@ If you have any questions, please don't hesitate to reach out!`,
   // ============================================
 
   // Get touch points for a lead
-  app.get("/api/crm/leads/:id/touchpoints", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/crm/leads/:id/touchpoints", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { id } = req.params;
       
@@ -12989,7 +13034,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Create new touch point
-  app.post("/api/crm/leads/:id/touchpoints", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
+  app.post("/api/crm/leads/:id/touchpoints", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const { id } = req.params;
       const { type, subject, notes } = req.body;
@@ -13014,7 +13059,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Get recent touch points across all leads
-  app.get("/api/crm/touchpoints/recent", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  app.get("/api/crm/touchpoints/recent", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string) : 10;
       
@@ -14166,7 +14211,8 @@ If you have any questions, please don't hesitate to reach out!`,
   // route, tap a stop to navigate, mark it delivered). One call gives the day
   // as the driver needs it: the saved route's stops in drive order (or, with
   // no route yet, the day's deliveries), each with the address, who to ask
-  // for, what to unload, and where the order stands. ----
+  // for, what to unload, and where the order stands. A staff login uses it to mark
+  // orders delivered (owner, 2026-12-10). ----
   app.get("/api/driver/day/:date", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const { date } = req.params;
@@ -14616,13 +14662,13 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  registerClaimRoutes(app, { isAuthenticated, isStaffOrAdmin, placeCustomerOrder, baseUrl: getBaseUrl });
+  registerClaimRoutes(app, { isAuthenticated, isAdmin, placeCustomerOrder, baseUrl: getBaseUrl });
   registerProfitabilityRoutes(app, { isAuthenticated, isAdmin });
   registerTankMapRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerFloorTaskRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
-  registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin });
+  registerKegDepositRoutes(app, { isAuthenticated, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

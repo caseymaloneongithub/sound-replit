@@ -132,15 +132,17 @@ function Router() {
       <Route path="/wholesale/customers" component={() => <Redirect to="/staff-portal/wholesale/customers" />} />
       
       {/* Consolidated Staff Portal - Wholesale Section */}
-      <StaffProtectedRoute path="/staff-portal/wholesale/place-order" component={WholesalePlaceOrder} />
+      <AdminProtectedRoute path="/staff-portal/wholesale/place-order" component={WholesalePlaceOrder} />
       <StaffProtectedRoute path="/staff-portal/wholesale/orders" component={WholesaleOrders} />
       <StaffProtectedRoute path="/staff-portal/wholesale/delivery-report" component={WholesaleDeliveryReport} />
-      <StaffProtectedRoute path="/staff-portal/wholesale/customers" component={WholesaleCustomers} />
-      <StaffProtectedRoute path="/staff-portal/wholesale/leads" component={LeadsPage} />
+      <AdminProtectedRoute path="/staff-portal/wholesale/customers" component={WholesaleCustomers} />
+      <AdminProtectedRoute path="/staff-portal/wholesale/leads" component={LeadsPage} />
       <StaffProtectedRoute path="/staff-portal/wholesale/delivery-routes" component={DeliveryRoutes} />
       {/* Driver mode: the delivery day on a phone (owner, 2026-09-22). Short path — it's the installed app's start page. */}
       <StaffProtectedRoute path="/driver" component={DriverMode} />
-      <StaffProtectedRoute path="/staff-portal/wholesale/invoices" component={WholesaleInvoices} />
+      <AdminProtectedRoute path="/staff-portal/wholesale/invoices" component={WholesaleInvoices} />
+      {/* A staff login reaches these two pages, Wholesale Orders, Deliveries & Routes,
+          Driver Mode and the materials count, and nothing else (owner, 2026-12-10). */}
       <StaffProtectedRoute path="/staff-portal/orders-board" component={OrdersBoard} />
       <StaffProtectedRoute path="/staff-portal/tanks" component={TankMap} />
       {/* The Weekly Checklist is the owner's list of filings, payroll and renewals: admins
@@ -152,11 +154,11 @@ function Router() {
       <Route path="/invoice/:orderId/:signature/payment-success" component={WholesalePaymentSuccess} />
       <Route path="/invoice/:orderId/:signature" component={WholesaleInvoice} />
       {/* Invoice pages remain accessible outside main navigation */}
-      <StaffProtectedRoute path="/wholesale/invoice/:id/payment-success" component={WholesalePaymentSuccess} />
-      <StaffProtectedRoute path="/wholesale/invoice/:id" component={WholesaleInvoice} />
-      <StaffProtectedRoute path="/retail/orders" component={RetailOrders} />
-      <StaffProtectedRoute path="/retail/subscriptions" component={RetailSubscriptions} />
-      <StaffProtectedRoute path="/retail/customers" component={RetailCustomers} />
+      <AdminProtectedRoute path="/wholesale/invoice/:id/payment-success" component={WholesalePaymentSuccess} />
+      <AdminProtectedRoute path="/wholesale/invoice/:id" component={WholesaleInvoice} />
+      <AdminProtectedRoute path="/retail/orders" component={RetailOrders} />
+      <AdminProtectedRoute path="/retail/subscriptions" component={RetailSubscriptions} />
+      <AdminProtectedRoute path="/retail/customers" component={RetailCustomers} />
       {/* Catalog admin: every save on these pages is admin-only on the server and the
           sidebar already hides them from staff, so the pages are admin-only too
           (owner, 2026-10-20: no buttons staff can't use). */}
@@ -180,15 +182,15 @@ function Router() {
       <SuperAdminProtectedRoute path="/admin/ops-events" component={AdminOpsEvents} />
       {/* The old /inventory hub duplicated the sidebar; the dashboard is the real front door. */}
       <Route path="/inventory" component={() => <Redirect to="/inventory/dashboard" />} />
-      <StaffProtectedRoute path="/inventory/dashboard" component={InventoryDashboard} />
-      <StaffProtectedRoute path="/inventory/materials" component={Materials} />
+      <AdminProtectedRoute path="/inventory/dashboard" component={InventoryDashboard} />
+      <AdminProtectedRoute path="/inventory/materials" component={Materials} />
       <StaffProtectedRoute path="/inventory/materials/count-sheet" component={MaterialCountSheet} />
       <StaffProtectedRoute path="/inventory/materials/count" component={MaterialCountEntry} />
-      <StaffProtectedRoute path="/inventory/suppliers" component={Suppliers} />
-      <StaffProtectedRoute path="/inventory/recipes" component={Recipes} />
-      <StaffProtectedRoute path="/inventory/productions" component={Productions} />
-      <StaffProtectedRoute path="/inventory/purchase-orders" component={PurchaseOrders} />
-      <StaffProtectedRoute path="/reports" component={Reports} />
+      <AdminProtectedRoute path="/inventory/suppliers" component={Suppliers} />
+      <AdminProtectedRoute path="/inventory/recipes" component={Recipes} />
+      <AdminProtectedRoute path="/inventory/productions" component={Productions} />
+      <AdminProtectedRoute path="/inventory/purchase-orders" component={PurchaseOrders} />
+      <AdminProtectedRoute path="/reports" component={Reports} />
       <Route path="/account" component={Account} />
       
       {/* The legacy tabbed Staff Portal answered at these two paths; its only two
