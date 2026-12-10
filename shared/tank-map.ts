@@ -22,6 +22,22 @@ export const VESSEL_KIND_LABELS: Record<VesselKind, string> = {
   fridge: "Keg fridge",
 };
 
+/**
+ * The small pots (owner, 2026-12-10: "We also have 3 45 gallon pots used mostly for brewing
+ * Hummingbrew for 1/6 barrels and used as starter for other flavors"). On the floor they are
+ * fermenters like the others: brewed into, drained into kegs, kegged from, cleaned, marked as
+ * holding starter, so a vessel's kind stays "fermenter" and everything that records a
+ * fermenter's work records theirs. What sets them apart is their size, and that is what
+ * marks them: a fermenter under SMALL_POT_GALLONS stands in its own row on the Brewing tab
+ * and in the task form, and the production plan leaves it out, since a batch that size has
+ * no brite or canning day of its own (server/production-plan.ts).
+ */
+export const SMALL_POT_GALLONS = 100;
+export const isSmallPot = (v: { kind: string; capacityGal: number | null }): boolean =>
+  v.kind === "fermenter" && v.capacityGal !== null && v.capacityGal > 0 && v.capacityGal < SMALL_POT_GALLONS;
+/** What a vessel is, in words: "Fermenter", "Small pot", "Brite tank", "Keg fridge". */
+export const vesselKindWord = (v: { kind: VesselKind; capacityGal: number | null }): string => (isSmallPot(v) ? "Small pot" : VESSEL_KIND_LABELS[v.kind]);
+
 /** How a vessel is drawn. Owner, 2026-11-16: "Our brite tanks are conical. Our small fermenters are pots. The large fermenter is an IBC tote." */
 export const VESSEL_SHAPES = ["conical", "pot", "tote"] as const;
 export type VesselShape = (typeof VESSEL_SHAPES)[number];

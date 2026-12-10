@@ -17,7 +17,7 @@ import { db } from "./db";
 import { flavors, floorTasks, productionPlanCycles, productionPlanSettings, vesselFills, vessels } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { taskFieldsSchema, taskProblem, type TaskArea } from "@shared/floor-tasks";
-import type { VesselKind } from "@shared/tank-map";
+import { isSmallPot, type VesselKind } from "@shared/tank-map";
 import {
   addDays,
   cycleDays,
@@ -121,7 +121,13 @@ async function loadInputs(): Promise<PlanInputs> {
     emptiedMs: r.emptied_ms === null ? null : Number(r.emptied_ms),
   })));
 
-  const planVessels: PlanVessel[] = vesselRows.map((v) => {
+  // The small pots are left out (owner, 2026-12-10: "3 45 gallon pots used mostly for brewing
+  // Hummingbrew for 1/6 barrels and used as starter for other flavors"). Counted as three more
+  // fermenters, the plan would brew 45 gal batches of whatever is due and book a brite for
+  // each. What is in one isn't counted as stock on its way either: it may be kegged, or it
+  // may be poured into another tank as starter, where that batch already counts it.
+  const isPot = (v: (typeof vesselRows)[number]) => isSmallPot({ kind: v.kind, capacityGal: num(v.capacityGal) });
+  const planVessels: PlanVessel[] = vesselRows.filter((v) => !isPot(v)).map((v) => {
     const open = openFills.filter((f) => f.vesselId === v.id);
     const kind = v.kind as PlanVessel["kind"];
     const fill = kind === "fridge" ? null : open[0] ?? null;
@@ -166,6 +172,7 @@ async function loadInputs(): Promise<PlanInputs> {
     today,
     flavors: (flavorRows.rows as any[]).map((r) => ({ id: r.id, name: r.name })),
     vessels: planVessels,
+    smallPots: vesselRows.filter(isPot).map((v) => v.name),
     fridgeHalfBarrels,
     stock,
     history,

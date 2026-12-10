@@ -173,7 +173,14 @@ export type PlanInputs = {
   today: string;
   /** The flavors that can be planned: on sale, with a Brew recipe. */
   flavors: { id: string; name: string }[];
+  /** The tanks the plan fills and follows. The small pots are not among them. */
   vessels: PlanVessel[];
+  /**
+   * The small pots, by name (shared/tank-map.ts isSmallPot). The plan leaves them out: their
+   * batches are too small for a brite or a canning day, and what is in one may be kegged or
+   * may become another tank's starter. Their brews are added on the tank map by hand.
+   */
+  smallPots: string[];
   /** Half-barrels in the fridge now, by flavor. */
   fridgeHalfBarrels: Record<string, number>;
   /** Finished stock now, by flavor. */

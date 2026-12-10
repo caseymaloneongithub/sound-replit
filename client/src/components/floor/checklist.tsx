@@ -14,13 +14,13 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { refreshStockViews } from "@/lib/stock-views";
 import { GALLONS_PER_CASE } from "@shared/profitability";
-import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type KegSize, type Leaves, type TankMapData, type TankMapVessel } from "@shared/tank-map";
+import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, isSmallPot, kegCountWord, type KegSize, type Leaves, type TankMapData, type TankMapVessel } from "@shared/tank-map";
 import {
   AREA_CHECKLIST_TITLES,
   AREA_KINDS,
@@ -178,8 +178,17 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
     // A drain, a canning or a kegging is most likely about a tank with something in it;
     // a brew about an empty one that is ready, a cleaning about one that is waiting for it.
     const empty = choices.filter((v) => v.fills.length === 0);
-    const likely = k === "drain" || k === "can" || k === "keg" ? choices.find((v) => v.fills.length > 0)
-      : k === "brew" ? empty.find((v) => v.status !== "needs_cleaning") ?? empty[0]
+    // Most brews are for the fermenters. A small pot is picked by hand, and offered first only
+    // where there is no fermenter at all: with every fermenter full, the first of them is
+    // still the likelier guess than a 45 gal pot that happens to be empty.
+    const emptyBig = empty.filter((v) => !isSmallPot(v));
+    const brewInto = emptyBig.length ? emptyBig : choices.some((v) => !isSmallPot(v)) ? [] : empty;
+    // Kegging straight from a tank is mostly the small pots' work (their batches go into
+    // sixtels), so a pot holding a batch is offered before a fermenter that is.
+    const holding = choices.filter((v) => v.fills.length > 0);
+    const likely = k === "keg" ? holding.find((v) => isSmallPot(v)) ?? holding[0]
+      : k === "drain" || k === "can" ? holding[0]
+      : k === "brew" ? brewInto.find((v) => v.status !== "needs_cleaning") ?? brewInto[0]
       : k === "clean" ? empty.find((v) => v.status === "needs_cleaning")
       : undefined;
     return likely ?? choices[0];
@@ -203,6 +212,21 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
   const [title, setTitle] = useState(initial?.title ?? "");
   const [notes, setNotes] = useState(initial?.notes ?? "");
   const choices = vesselChoices(kind, area, map.vessels);
+  // The small pots are listed under their own heading, as they stand on the tab (owner,
+  // 2026-12-10: a Hummingbrew brew "didn't have the option for the smaller pots").
+  const smallChoices = choices.filter((v) => isSmallPot(v));
+  const choiceGroups = smallChoices.length > 0 && smallChoices.length < choices.length
+    ? [{ label: "Fermenters", vessels: choices.filter((v) => !isSmallPot(v)) }, { label: "Small pots", vessels: smallChoices }]
+    : null;
+  const choiceItem = (v: TankMapVessel) => (
+    <SelectItem key={v.id} value={v.id}>
+      {v.name}
+      {v.kind !== "fridge" && v.fills[0]
+        ? ` · ${v.fills[0].flavorName}, ${gal(v.fills[0].volumeGal ?? 0)}`
+        // A brew has to fit its tank, so an empty one says its size.
+        : kind === "brew" && v.capacityGal ? ` · holds ${gal(v.capacityGal)}` : ""}
+    </SelectItem>
+  );
   const vessel = map.vessels.find((v) => v.id === vesselId);
   const fromFridge = (kind === "keg" || kind === "can") && vessel?.kind === "fridge";
   // A drain into kegs in the fridge (owner, 2026-12-04): counted in kegs, not gallons.
@@ -277,11 +301,14 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
               <Select value={vesselId} onValueChange={pickVessel}>
                 <SelectTrigger className={TOUCH} data-testid="select-task-vessel"><SelectValue placeholder="Tank" /></SelectTrigger>
                 <SelectContent>
-                  {choices.map((v) => (
-                    <SelectItem key={v.id} value={v.id}>
-                      {v.name}{v.kind !== "fridge" && v.fills[0] ? ` · ${v.fills[0].flavorName}, ${gal(v.fills[0].volumeGal ?? 0)}` : ""}
-                    </SelectItem>
-                  ))}
+                  {choiceGroups
+                    ? choiceGroups.map((g) => (
+                      <SelectGroup key={g.label}>
+                        <SelectLabel>{g.label}</SelectLabel>
+                        {g.vessels.map(choiceItem)}
+                      </SelectGroup>
+                    ))
+                    : choices.map(choiceItem)}
                 </SelectContent>
               </Select>
             </div>
@@ -303,6 +330,9 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
           <div className="space-y-1">
             <Label htmlFor="task-gallons">Gallons of fresh tea</Label>
             <Input id="task-gallons" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={gallons} onChange={(e) => setGallons(e.target.value)} data-testid="input-task-gallons" />
+            {vessel?.capacityGal && (numOrNull(gallons) ?? 0) > vessel.capacityGal + REMAINDER_GALLONS ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="text-task-over">{vessel.name} holds {gal(vessel.capacityGal)}.</p>
+            ) : null}
           </div>
         )}
         {kind === "drain" && (

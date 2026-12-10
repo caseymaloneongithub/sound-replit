@@ -27,14 +27,17 @@ import {
   KEG_SIZES,
   REMAINDER_GALLONS,
   SIXTELS_PER_HALF_BARREL,
+  SMALL_POT_GALLONS,
   VESSEL_KIND_LABELS,
   VESSEL_SHAPES,
   VESSEL_SHAPE_LABELS,
   VESSEL_STATUS_LABELS,
   defaultVesselShape,
+  isSmallPot,
   kegCountWord,
   kegGallons,
   packagesFromGallons,
+  vesselKindWord,
   type FillOutcome,
   type KegSize,
   type Leaves,
@@ -101,13 +104,13 @@ const SHAPES: Record<VesselShape, { top: number; bottom: number; body: string; b
 const SHAPE_WORDS: Record<VesselShape, string> = { conical: "conical", pot: "pot", tote: "IBC tote" };
 
 /** The silhouette of a vessel, filled to its level. */
-function TankFigure({ shape, ratio, color, faint }: { shape: VesselShape; ratio: number; color: string | null; faint?: boolean }) {
+function TankFigure({ shape, ratio, color, faint, small }: { shape: VesselShape; ratio: number; color: string | null; faint?: boolean; small?: boolean }) {
   const clipId = useId();
   const s = SHAPES[shape];
   const level = Math.max(0, Math.min(1, ratio));
   const y = s.bottom - (s.bottom - s.top) * level;
   return (
-    <svg viewBox="0 0 100 140" className="h-28 w-auto text-foreground" aria-hidden="true">
+    <svg viewBox="0 0 100 140" className={`${small ? "h-20" : "h-28"} w-auto text-foreground`} aria-hidden="true">
       <defs>
         <clipPath id={clipId}>
           <path d={s.body} />
@@ -127,8 +130,15 @@ function TankFigure({ shape, ratio, color, faint }: { shape: VesselShape; ratio:
   );
 }
 
-export function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: () => void }) {
+/**
+ * A tank as it stands. `small` is for the small pots' row (owner, 2026-12-10; pages/tank-map.tsx):
+ * they stand three to a row under the fermenters, so the figure and the type are a size down
+ * and the lines are kept short enough to read at that width.
+ */
+export function TankCard({ vessel, onOpen, small = false }: { vessel: TankMapVessel; onOpen: () => void; small?: boolean }) {
   const fill = vessel.fills[0];
+  // Room for the longest case, so every tile in a row is the same height whatever is in it.
+  const textBlock = small ? "min-h-[4.75rem]" : "min-h-[5.25rem]";
   const color = fill ? accentFor(fill.flavorName) : null;
   const ratio = fill && fill.volumeGal !== null && vessel.capacityGal ? fill.volumeGal / vessel.capacityGal : fill ? 1 : 0;
   const brewed = fill ? fill.brewedAt ?? fill.filledAt : null;
@@ -141,7 +151,7 @@ export function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: ()
     <button
       type="button"
       onClick={onOpen}
-      className={`flex h-full w-full flex-col items-center rounded-xl border-2 bg-card p-3 text-left shadow-sm transition hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${starterColor ? "border-dashed" : ""}`}
+      className={`flex h-full w-full flex-col items-center rounded-xl border-2 bg-card ${small ? "p-2.5" : "p-3"} text-left shadow-sm transition hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${starterColor ? "border-dashed" : ""}`}
       style={{ borderColor: color ?? starterColor ?? undefined }}
       data-testid={`vessel-${vessel.id}`}
     >
@@ -149,19 +159,19 @@ export function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: ()
         <span className="text-base font-semibold">{vessel.name}</span>
         <span className="text-xs text-muted-foreground">{vessel.capacityGal ? gal(vessel.capacityGal) : VESSEL_KIND_LABELS[vessel.kind]}</span>
       </div>
-      <TankFigure shape={shape} ratio={fill ? ratio : starterColor ? STARTER_LEVEL : 0} color={color ?? starterColor} faint={!fill} />
+      <TankFigure shape={shape} ratio={fill ? ratio : starterColor ? STARTER_LEVEL : 0} color={color ?? starterColor} faint={!fill} small={small} />
       {/* The text block has room for the longest case (name, amount, when, the last reading), so
           every tile is the same height whatever is in it, and an empty one lines up with a full one. */}
       {fill ? (
-        <div className="min-h-[5.25rem] w-full text-center">
-          <div className="truncate text-lg font-semibold leading-tight" style={{ color: color ?? undefined }}>{fill.flavorName}</div>
+        <div className={`${textBlock} w-full text-center`}>
+          <div className={`truncate ${small ? "text-base" : "text-lg"} font-semibold leading-tight`} style={{ color: color ?? undefined }}>{fill.flavorName}</div>
           <div className="truncate text-sm">
             {fill.volumeGal !== null ? gal(fill.volumeGal) : ""}
             {vessel.kind === "brite" && fill.volumeGal !== null && <span className="text-muted-foreground"> · ≈ {round(packagesFromGallons(fill.volumeGal).cases)} cases</span>}
           </div>
           <div className="mt-1 truncate text-xs text-muted-foreground">
             {vessel.kind === "fermenter"
-              ? `Brewed ${dateWord(fill.filledAt)} · ${dayWord(daysSince(fill.filledAt))}`
+              ? `${small ? "" : "Brewed "}${dateWord(fill.filledAt)} · ${dayWord(daysSince(fill.filledAt))}`
               : brewed && brewed !== fill.filledAt
                 ? `In ${dateWord(fill.filledAt)} · brewed ${dateWord(brewed)}`
                 : `In since ${dateWord(fill.filledAt)} · ${dayWord(daysSince(fill.filledAt))}`}
@@ -169,9 +179,10 @@ export function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: ()
           <div className="truncate text-xs text-muted-foreground" data-testid={`reading-${vessel.id}`}>{last ? readingWord(last) : "No readings yet"}</div>
         </div>
       ) : (
-        <div className="flex min-h-[5.25rem] w-full flex-col items-center justify-center text-center" data-testid={`status-${vessel.id}`}>
+        <div className={`flex ${textBlock} w-full flex-col items-center justify-center text-center`} data-testid={`status-${vessel.id}`}>
           {vessel.status === "starter" ? (
-            <div className="max-w-full truncate text-base font-semibold leading-tight" style={{ color: starterColor ?? undefined }}>{status}</div>
+            // A small tile lets "Hummingbrew starter" run onto a second line rather than cut it off.
+            <div className={`max-w-full font-semibold leading-tight ${small ? "text-sm" : "truncate text-base"}`} style={{ color: starterColor ?? undefined }}>{status}</div>
           ) : vessel.status === "clean" ? (
             <div className="text-sm font-semibold text-emerald-700 dark:text-emerald-400">{status}</div>
           ) : vessel.status === "needs_cleaning" ? (
@@ -179,11 +190,19 @@ export function TankCard({ vessel, onOpen }: { vessel: TankMapVessel; onOpen: ()
           ) : (
             <div className="text-sm font-medium text-muted-foreground">Empty</div>
           )}
-          <div className="max-w-full truncate text-xs text-muted-foreground">
-            {vessel.status && vessel.statusAt
-              ? `${vessel.status === "starter" && vessel.starterGal ? `${gal(vessel.starterGal)} · ` : ""}${sinceWord(vessel.statusAt)}`
-              : vessel.status ? "" : "No status yet"}
-          </div>
+          {small && vessel.status && vessel.statusAt ? (
+            // On a small tile the amount and the date each get a line, so neither is cut short.
+            <div className="max-w-full text-xs text-muted-foreground">
+              {vessel.status === "starter" && vessel.starterGal ? <div>{gal(vessel.starterGal)}</div> : null}
+              <div className="truncate">{sinceWord(vessel.statusAt)}</div>
+            </div>
+          ) : (
+            <div className="max-w-full truncate text-xs text-muted-foreground">
+              {vessel.status && vessel.statusAt
+                ? `${vessel.status === "starter" && vessel.starterGal ? `${gal(vessel.starterGal)} · ` : ""}${sinceWord(vessel.statusAt)}`
+                : vessel.status ? "" : "No status yet"}
+            </div>
+          )}
         </div>
       )}
     </button>
@@ -412,16 +431,20 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
   onCancel: () => void;
 }) {
   const options = vessels.filter((v) => v.id !== vessel.id && (v.kind === "fridge" || v.fills.length === 0));
-  const preferred = options.find((v) => (vessel.kind === "fermenter" ? v.kind === "brite" : v.kind === "fridge")) ?? options[0];
+  // A fermenter's batch most likely goes on to a brite; a small pot's, like a brite's, into kegs in the fridge.
+  const preferred = options.find((v) => (vessel.kind === "fermenter" && !isSmallPot(vessel) ? v.kind === "brite" : v.kind === "fridge")) ?? options[0];
   const [toId, setToId] = useState(preferred?.id ?? "");
   const to = options.find((v) => v.id === toId);
   const toFridge = to?.kind === "fridge";
   const have = fill.volumeGal ?? (fill.kegs ?? 0) * kegGallons(fill.kegSize);
   const defaultAmount = (dest: TankMapVessel | undefined) => (!dest || dest.kind === "fridge" ? "" : String(Math.min(have, dest.capacityGal ?? have)));
   const [amount, setAmount] = useState(defaultAmount(preferred));
-  // Into the fridge it goes as half-barrels, sixtels, or both.
-  const [halves, setHalves] = useState(String(Math.max(1, Math.floor(have / KEG_GALLONS.half + 1e-9))));
-  const [sixths, setSixths] = useState("0");
+  // Into the fridge it goes as half-barrels, sixtels, or both. A small pot's batch is offered
+  // in sixtels (owner, 2026-12-10: the pots brew "Hummingbrew for 1/6 barrels").
+  const inSixtels = isSmallPot(vessel);
+  const kegsThatFit = (size: number) => String(Math.max(1, Math.floor(have / size + 1e-9)));
+  const [halves, setHalves] = useState(inSixtels ? "0" : kegsThatFit(KEG_GALLONS.half));
+  const [sixths, setSixths] = useState(inSixtels ? kegsThatFit(KEG_GALLONS.sixth) : "0");
   const [date, setDate] = useState(todayInput());
   const [notes, setNotes] = useState("");
   const n = Number(amount);
@@ -451,7 +474,7 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
           <SelectTrigger className={TOUCH} data-testid="select-destination"><SelectValue placeholder="Where it went" /></SelectTrigger>
           <SelectContent>
             {options.map((v) => (
-              <SelectItem key={v.id} value={v.id}>{v.name} · {VESSEL_KIND_LABELS[v.kind]}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>
+              <SelectItem key={v.id} value={v.id}>{v.name} · {vesselKindWord(v)}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>
             ))}
           </SelectContent>
         </Select>
@@ -688,6 +711,11 @@ function VesselSettings({ vessel, pending, onSubmit, onCancel }: {
           </Select>
         </div>
       )}
+      {vessel.kind === "fermenter" && (
+        <p className="text-xs text-muted-foreground" data-testid="text-small-pot-rule">
+          A fermenter under {SMALL_POT_GALLONS} gal is a small pot: it stands in its own row, and the production plan leaves it out.
+        </p>
+      )}
       <div className="flex justify-end gap-2">
         <Button type="button" variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
         <Button type="submit" size="sm" disabled={!ok || pending}>Save vessel</Button>
@@ -820,7 +848,7 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
             )}
           </DialogTitle>
           <DialogDescription>
-            {VESSEL_KIND_LABELS[vessel.kind]}{vessel.shape ? `, ${SHAPE_WORDS[vessel.shape]}` : ""}{vessel.capacityGal ? `, ${gal(vessel.capacityGal)}` : ""}{vessel.notes ? ` · ${vessel.notes}` : ""}
+            {isSmallPot(vessel) ? "Small pot" : `${VESSEL_KIND_LABELS[vessel.kind]}${vessel.shape ? `, ${SHAPE_WORDS[vessel.shape]}` : ""}`}{vessel.capacityGal ? `, ${gal(vessel.capacityGal)}` : ""}{vessel.notes ? ` · ${vessel.notes}` : ""}
           </DialogDescription>
         </DialogHeader>
 

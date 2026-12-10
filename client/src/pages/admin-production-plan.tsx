@@ -253,6 +253,9 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
   const flavorName = (id: string) => inputs.flavors.find((f) => f.id === id)?.name ?? null;
   // What the next cycle keeps each tank for, on these settings.
   const keptNow = keptTanks(upcomingBrewDays(inputs.today, s, 1)[0], inputs, s, []);
+  // The small pots the plan leaves out (owner, 2026-12-10), named so their absence above is explained.
+  const pots = inputs.smallPots ?? [];
+  const potList = pots.length <= 2 ? pots.join(" and ") : `${pots.slice(0, -1).join(", ")} and ${pots[pots.length - 1]}`;
   const keep = (vesselId: string, flavorId: string) => {
     const tankFlavors = { ...s.tankFlavors };
     if (flavorId === "any") delete tankFlavors[vesselId];
@@ -362,6 +365,12 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
               );
             })}
           </div>
+          {pots.length > 0 && (
+            <p className="max-w-3xl text-sm text-muted-foreground" data-testid="text-plan-small-pots">
+              {potList} {pots.length === 1 ? "is a small pot and is" : "are small pots and are"} left out of the plan: a batch that size has no brite or canning day of its own.
+              Add {pots.length === 1 ? "its" : "their"} brews on the tank map.
+            </p>
+          )}
         </div>
       </CardContent>
     </Card>

@@ -32,31 +32,34 @@ import { FLOOR_TASKS_URL, FlavorDot, TANK_MAP_KEY, amountInWord, amountWord, cal
 import { FridgeCard, TankCard, VesselDialog, Zone, lPosition } from "@/components/floor/tanks";
 import { WeekAhead } from "@/components/floor/week-ahead";
 import { TASK_AREA_LABELS, planWeek, type FloorTasksData, type TaskArea } from "@shared/floor-tasks";
-import type { FillOutcome, TankMapData, TankMapFill, VesselKind } from "@shared/tank-map";
+import { isSmallPot, type FillOutcome, type TankMapData, type TankMapFill, type VesselKind } from "@shared/tank-map";
 
 type Width = "narrow" | "four" | "wide";
 
 /**
  * How much room the page has: the tanks beside the list want about 900px, four tiles in
  * a row about 740. Measured on the page itself, because the sidebar beside it may be open
- * or closed.
+ * or closed. `roomy` says whether three small tiles fit across a single column (a phone's
+ * width doesn't take them).
  */
 function usePageWidth() {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<Width>("four");
+  const [roomy, setRoomy] = useState(true);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const read = () => {
       const w = el.offsetWidth;
       setWidth(w >= 900 ? "wide" : w >= 740 ? "four" : "narrow");
+      setRoomy(w >= 520);
     };
     read();
     const observer = new ResizeObserver(read);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  return [ref, width] as const;
+  return [ref, width, roomy] as const;
 }
 
 const tabFromUrl = (): TaskArea => (new URLSearchParams(window.location.search).get("tab") === "production" ? "production" : "brewing");
@@ -114,7 +117,7 @@ export default function TankMapPage() {
   const [tab, setTab] = useState<TaskArea>(tabFromUrl);
   const [weekOffset, setWeekOffset] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [pageRef, width] = usePageWidth();
+  const [pageRef, width, roomy] = usePageWidth();
 
   const map = useQuery<TankMapData>({ queryKey: TANK_MAP_KEY, refetchInterval: 60_000 });
   // Left open on the wall, the page pulls the lists on its own, like the orders board.
@@ -140,7 +143,13 @@ export default function TankMapPage() {
   const following = followingLists.data;
   const vessels = data?.vessels ?? [];
   const byKind = (kind: VesselKind) => vessels.filter((v) => v.kind === kind);
-  const fermenters = byKind("fermenter");
+  // The small pots stand in their own row under the fermenters (owner, 2026-12-10: "3 45
+  // gallon pots used mostly for brewing Hummingbrew for 1/6 barrels and used as starter for
+  // other flavors"). They are fermenters in every other way.
+  const allFermenters = byKind("fermenter");
+  const fermenters = allFermenters.filter((v) => !isSmallPot(v));
+  const pots = allFermenters.filter((v) => isSmallPot(v));
+  const potIds = new Set(pots.map((v) => v.id));
   const brites = byKind("brite");
   const fridges = byKind("fridge");
   const selected = vessels.find((v) => v.id === selectedId) ?? null;
@@ -233,21 +242,32 @@ export default function TankMapPage() {
 
             <TabsContent value="brewing" className="mt-4 space-y-6">
               <div className={columns}>
-                <Zone title="Fermenters" className={wide ? "col-start-1 row-start-1" : ""}>
-                  {/* Beside the list, or on a phone, the fermenters stand in their square; in between, in a row. */}
-                  <div className={`grid gap-4 ${four ? "grid-cols-4" : "grid-cols-2"}`} data-testid="tank-map">
-                    {fermenters.map((v) => <TankCard key={v.id} vessel={v} onOpen={() => setSelectedId(v.id)} />)}
-                    {!fermenters.length && <p className="col-span-2 text-sm text-muted-foreground">No fermenters set up.</p>}
-                  </div>
-                </Zone>
+                <div className={`space-y-5 ${wide ? "col-start-1 row-start-1" : ""}`}>
+                  <Zone title="Fermenters">
+                    {/* Beside the list, or on a phone, the fermenters stand in their square; in between, in a row. */}
+                    <div className={`grid gap-4 ${four ? "grid-cols-4" : "grid-cols-2"}`} data-testid="tank-map">
+                      {fermenters.map((v) => <TankCard key={v.id} vessel={v} onOpen={() => setSelectedId(v.id)} />)}
+                      {!allFermenters.length && <p className="col-span-2 text-sm text-muted-foreground">No fermenters set up.</p>}
+                    </div>
+                  </Zone>
+                  {pots.length > 0 && (
+                    <Zone title="Small pots">
+                      {/* Three to a row where they fit; in a row of four they keep the fermenters' columns. */}
+                      <div className={`grid gap-4 ${four ? "grid-cols-4" : wide || roomy ? "grid-cols-3" : "grid-cols-2"}`} data-testid="small-pots">
+                        {pots.map((v) => <TankCard key={v.id} vessel={v} small onOpen={() => setSelectedId(v.id)} />)}
+                      </div>
+                    </Zone>
+                  )}
+                </div>
                 <div className={wide ? "col-start-2 row-span-2 row-start-1" : ""}>{checklist("brewing")}</div>
-                <div className={wide ? "col-start-1 row-start-2" : ""}><ReadingsCard vessels={fermenters} /></div>
+                <div className={wide ? "col-start-1 row-start-2" : ""}><ReadingsCard vessels={allFermenters} /></div>
               </div>
               {plan && week && (
                 <WeekAhead
                   title="The week ahead in the tanks"
                   groups={[
-                    { label: "Fermenters", lanes: plan.lanes.filter((l) => l.kind === "fermenter") },
+                    { label: "Fermenters", lanes: plan.lanes.filter((l) => l.kind === "fermenter" && !potIds.has(l.vesselId)) },
+                    { label: "Small pots", lanes: plan.lanes.filter((l) => potIds.has(l.vesselId)) },
                     { label: "Brites", lanes: plan.lanes.filter((l) => l.kind === "brite") },
                   ]}
                   days={week.days}
