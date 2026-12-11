@@ -4,8 +4,8 @@
  *
  * Top to bottom: the weekly rhythm and the limits it plans within; the forecast, flavor by
  * flavor, each typical week open to change; what a week can make against the forecast; the
- * stock it projects week by week; and the next few cycles, each a list of brew, drain, can
- * and keg lines the page proposes and the admin can change, save, and deploy as tasks on
+ * stock it projects week by week; and the next few cycles, each a list of brew, clean, drain,
+ * can and keg lines the page proposes and the admin can change, save, and deploy as tasks on
  * the tank map's checklists. Changing a brew redoes the lines that follow from it. Nothing
  * reaches the floor until a cycle is deployed. The arithmetic is shared/production-plan.ts.
  */
@@ -20,12 +20,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { GALLONS_PER_CASE } from "@shared/profitability";
-import { KEG_GALLONS } from "@shared/tank-map";
+import { KEG_GALLONS, cleanCountWord } from "@shared/tank-map";
 import {
   WEEKDAY_NAMES,
   cycleCapacity,
@@ -45,6 +45,7 @@ import {
   upcomingBrewDays,
   weekDemand,
   weekdayOf,
+  withCleaning,
   type CapacityLimit,
   type PlanInputs,
   type PlanLine,
@@ -63,7 +64,7 @@ type TaskCounts = Record<string, { total: number; done: number }>;
 const dayWord = (d: string, pattern = "EEE MMM d") => formatInTimeZone(new Date(`${d}T12:00:00Z`), "UTC", pattern);
 const galWord = (n: number) => `${Math.round(n).toLocaleString()} gal`;
 const one = (n: number) => (Math.abs(n) >= 10 ? Math.round(n) : Number(n.toFixed(1)));
-const KIND_WORDS: Record<PlanLineKind, string> = { brew: "Brew", drain: "Drain", can: "Can", keg: "Keg" };
+const KIND_WORDS: Record<PlanLineKind, string> = { brew: "Brew", drain: "Drain", can: "Can", keg: "Keg", clean: "Clean" };
 /** "Tuesday and Wednesday", or "Monday, Tuesday and Wednesday". */
 const listWords = (xs: string[]) => (xs.length <= 2 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const newLineId = () => crypto.randomUUID();
@@ -256,11 +257,15 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
   // The small pots the plan leaves out (owner, 2026-12-10), named so their absence above is explained.
   const pots = inputs.smallPots ?? [];
   const potList = pots.length <= 2 ? pots.join(" and ") : `${pots.slice(0, -1).join(", ")} and ${pots[pots.length - 1]}`;
-  const keep = (vesselId: string, flavorId: string) => {
+  // A tank's flavor: any, one only, or (a fermenter) mostly one (owner, 2026-12-11).
+  const keep = (vesselId: string, choice: string) => {
     const tankFlavors = { ...s.tankFlavors };
-    if (flavorId === "any") delete tankFlavors[vesselId];
-    else tankFlavors[vesselId] = flavorId;
-    set({ tankFlavors });
+    const tankUsual = { ...s.tankUsual };
+    delete tankFlavors[vesselId];
+    delete tankUsual[vesselId];
+    if (choice.startsWith("only:")) tankFlavors[vesselId] = choice.slice(5);
+    if (choice.startsWith("usual:")) tankUsual[vesselId] = choice.slice(6);
+    set({ tankFlavors, tankUsual });
   };
   const weekdaySelect = (id: string, value: number, pick: (n: number) => void) => (
     <Select value={String(value)} onValueChange={(v) => pick(Number(v))}>
@@ -330,37 +335,63 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
         {s.maxWeeks < s.minWeeks && <p className="text-sm text-destructive">The most weeks of stock can't be below the least.</p>}
 
         {/* Owner, 2026-12-09: "we've limited FV1 and BT3 to just Sunbreak", and "We strongly prefer
-            using a fermenter or brite at least 2x in a row for a consistent flavor." */}
+            using a fermenter or brite at least 2x in a row for a consistent flavor." 2026-12-11:
+            "the other 3 mostly dedicated to Mist, Island Hop, and Wildberry", and of cleaning a
+            fermenter, "We should do it anyway every 4th batch or so." */}
         <div className="space-y-3 border-t pt-4" data-testid="plan-tanks">
           <div className="max-w-3xl">
             <h3 className="text-sm font-semibold">Tanks and flavors</h3>
             <p className="text-sm text-muted-foreground">
-              A tank kept for one flavor is planned for nothing else. Any other fermenter or brite is saved for its flavor until it has had it this many times in a row,
-              while more of that flavor is due within two weeks. One whose flavor has plenty of stock can change sooner, and the cycle says why.
+              A tank kept for one flavor only is planned for nothing else. A fermenter that is mostly one flavor brews that flavor whenever it is due. Another flavor goes into it
+              only in a week its own flavor isn't due, and then into the tank that is cleaned anyway or is nearest its cleaning, since a change of flavor means a cleaning.
+              Any other fermenter or brite is saved for its flavor until it has had it a set number of times in a row, while more of that flavor is due within two weeks.
+              A fermenter is cleaned before a change of flavor and after the number of batches set here. The cycles list each cleaning and say why.
             </p>
           </div>
-          <NumberField id="batches-in-a-row" label="Keep a tank on its flavor for" value={s.batchesInARow} step="1" width="w-20" suffix="batches in a row"
-            onChange={(n) => set({ batchesInARow: Math.min(6, Math.max(1, Math.round(n))) })} />
+          <div className="flex flex-wrap gap-x-8 gap-y-4">
+            <NumberField id="batches-in-a-row" label="Keep a tank on its flavor for" value={s.batchesInARow} step="1" width="w-20" suffix="batches in a row"
+              onChange={(n) => set({ batchesInARow: Math.min(6, Math.max(1, Math.round(n))) })} />
+            <NumberField id="clean-every" label="Clean a fermenter after" value={s.cleanEvery} step="1" width="w-20" suffix="batches"
+              onChange={(n) => set({ cleanEvery: Math.min(12, Math.max(1, Math.round(n))) })} />
+          </div>
           <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
             {tanks.map((v) => {
-              const kept = s.tankFlavors[v.id] ?? "any";
+              const only = s.tankFlavors[v.id];
+              const usual = v.kind === "fermenter" && !only ? s.tankUsual[v.id] : undefined;
+              const choice = only ? `only:${only}` : usual ? `usual:${usual}` : "any";
               const lastName = v.run ? flavorName(v.run.flavorId) ?? "a flavor not planned now" : null;
               const saved = keptNow.get(v.id);
+              const count = v.kind === "fermenter" ? v.cleaning : null;
+              const cleanNext = !!count && (count.batches >= s.cleanEvery || v.needsCleaning);
               return (
                 <div key={v.id} className="space-y-1" data-testid={`tank-${v.name}`}>
                   <Label htmlFor={`kept-${v.id}`} className="text-sm">{v.name}</Label>
-                  <Select value={kept} onValueChange={(f) => keep(v.id, f)}>
+                  <Select value={choice} onValueChange={(f) => keep(v.id, f)}>
                     <SelectTrigger id={`kept-${v.id}`} className="h-9 w-48" data-testid={`select-kept-${v.name}`}><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="any">Any flavor</SelectItem>
-                      {inputs.flavors.map((f) => <SelectItem key={f.id} value={f.id}>{f.name} only</SelectItem>)}
-                      {kept !== "any" && flavorName(kept) === null && <SelectItem value={kept}>A flavor not planned now</SelectItem>}
+                      {v.kind === "fermenter" && (
+                        <SelectGroup>
+                          <SelectLabel>Mostly, another mixed in now and then</SelectLabel>
+                          {inputs.flavors.map((f) => <SelectItem key={f.id} value={`usual:${f.id}`}>Mostly {f.name}</SelectItem>)}
+                        </SelectGroup>
+                      )}
+                      <SelectGroup>
+                        {v.kind === "fermenter" && <SelectLabel>Only, nothing else</SelectLabel>}
+                        {inputs.flavors.map((f) => <SelectItem key={f.id} value={`only:${f.id}`}>{f.name} only</SelectItem>)}
+                      </SelectGroup>
+                      {choice !== "any" && flavorName(only ?? usual ?? "") === null && <SelectItem value={choice}>A flavor not planned now</SelectItem>}
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground" data-testid={`text-run-${v.name}`}>
                     {v.run ? `Last ${v.run.count === 1 ? "batch" : `${v.run.count} batches`}: ${lastName}` : "No batches yet"}
                     {saved && !saved.own && <><br />Saved for {nextInRow(saved, flavorName(saved.flavorId) ?? "it")}</>}
                   </p>
+                  {count && (
+                    <p className={`text-xs ${cleanNext ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`} data-testid={`text-cleaning-${v.name}`}>
+                      {cleanCountWord(count)}{cleanNext ? ": cleaned before its next brew" : ""}
+                    </p>
+                  )}
                 </div>
               );
             })}
@@ -650,14 +681,17 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
     else if (saved) reset.mutate();
     else onDiscard();
   };
-  // A change to the brews redoes the drains, canning and kegging that follow from them.
+  // A change to the brews redoes the cleaning they need, and the drains, canning and kegging that follow from them.
   const rework = (next: PlanLine[]) => {
     const brews = next.filter((l) => l.kind === "brew");
-    onEdit([...brews, ...followThrough(brewDay, brews, inputs, settings, earlier, newLineId)]);
+    onEdit([...withCleaning(brewDay, brews, inputs, settings, earlier, newLineId), ...followThrough(brewDay, brews, inputs, settings, earlier, newLineId)]);
   };
   const change = (id: string, patch: Partial<PlanLine>) => {
-    const next = lines.map((l) => (l.id === id ? { ...l, ...patch } : l));
-    if (lines.find((l) => l.id === id)?.kind === "brew") rework(next);
+    const was = lines.find((l) => l.id === id);
+    // A cleaning moved to another tank is for that tank's brew.
+    const forBrew = was?.kind === "clean" && patch.vesselId ? lines.find((l) => l.kind === "brew" && l.vesselId === patch.vesselId)?.flavorId : undefined;
+    const next = lines.map((l) => (l.id === id ? { ...l, ...patch, ...(forBrew ? { flavorId: forBrew } : {}) } : l));
+    if (was?.kind === "brew") rework(next);
     else onEdit(next);
   };
   const remove = (id: string) => {
@@ -669,19 +703,24 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
     const brewedInto = new Set(lines.filter((l) => l.kind === "brew").map((l) => l.vesselId));
     const fermenter = vessels.find((v) => v.kind === "fermenter" && !brewedInto.has(v.id)) ?? vessels.find((v) => v.kind === "fermenter");
     const brite = vessels.find((v) => v.kind === "brite");
+    // A cleaning added by hand: a fermenter this cycle brews into and doesn't clean yet, on the brew day.
+    const cleaned = new Set(lines.filter((l) => l.kind === "clean").map((l) => l.vesselId));
+    const toClean = lines.find((l) => l.kind === "brew" && !cleaned.has(l.vesselId)) ?? lines.find((l) => l.kind === "brew");
     const line: PlanLine = {
       id: newLineId(),
-      day: kind === "brew" ? days.brew : kind === "drain" ? days.drain : days.cans[0],
+      day: kind === "brew" || kind === "clean" ? days.brew : kind === "drain" ? days.drain : days.cans[0],
       kind,
-      vesselId: (kind === "brew" || kind === "drain" ? fermenter : brite)?.id ?? "",
+      vesselId: (kind === "clean" ? vessels.find((v) => v.id === toClean?.vesselId) ?? fermenter : kind === "brew" || kind === "drain" ? fermenter : brite)?.id ?? "",
       toVesselId: kind === "drain" ? brite?.id ?? null : null,
-      flavorId: inputs.flavors[0]?.id ?? "",
+      flavorId: (kind === "clean" ? toClean?.flavorId : undefined) ?? inputs.flavors[0]?.id ?? "",
       gallons: kind === "brew" ? Math.round((fermenter?.capacityGal ?? 0) * settings.fillShare * (1 - settings.starterShare)) : kind === "drain" ? 0 : null,
       cases: kind === "can" ? 0 : null,
       sixtels: kind === "keg" ? 0 : null,
       halfBarrels: kind === "keg" ? 0 : null,
     };
     if (kind === "brew") rework([...lines, line]);
+    // A cleaning goes ahead of the brews, as the floor does it.
+    else if (kind === "clean") onEdit([line, ...lines]);
     else onEdit([...lines, line]);
   };
 
@@ -724,7 +763,7 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
               <div key={d} className="space-y-1.5">
                 <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{role} · {dayWord(d)}</div>
                 {here.map((l) => (
-                  <LineRow key={l.id} line={l} canDays={days.cans} inputs={inputs} onChange={(p) => change(l.id, p)} onRemove={() => remove(l.id)} />
+                  <LineRow key={l.id} line={l} canDays={days.cans} cycleDays={allDays} inputs={inputs} onChange={(p) => change(l.id, p)} onRemove={() => remove(l.id)} />
                 ))}
               </div>
             );
@@ -732,12 +771,12 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          {(["brew", "drain", "can", "keg"] as const).map((k) => (
+          {(["brew", "clean", "drain", "can", "keg"] as const).map((k) => (
             <Button key={k} size="sm" variant="outline" onClick={() => add(k)} data-testid={`button-add-${k}-${brewDay}`}>
               <Plus className="mr-1 h-3.5 w-3.5" />{KIND_WORDS[k]}
             </Button>
           ))}
-          <span className="text-xs text-muted-foreground">Changing a brew redoes the drains, canning and kegging after it.</span>
+          <span className="text-xs text-muted-foreground">Changing a brew redoes its cleaning and the drains, canning and kegging after it.</span>
         </div>
 
         {(checks.problems.length > 0 || checks.notes.length > 0 || notes.length > 0 || onTheseDays.length > 0) && (
@@ -771,10 +810,10 @@ function CycleCard({ brewDay, lines, notes, proposed, edited, saved, tasks, inpu
   );
 }
 
-function LineRow({ line: l, canDays, inputs, onChange, onRemove }: {
-  line: PlanLine; canDays: string[]; inputs: PlanInputs; onChange: (p: Partial<PlanLine>) => void; onRemove: () => void;
+function LineRow({ line: l, canDays, cycleDays: allDays, inputs, onChange, onRemove }: {
+  line: PlanLine; canDays: string[]; cycleDays: string[]; inputs: PlanInputs; onChange: (p: Partial<PlanLine>) => void; onRemove: () => void;
 }) {
-  const fromKinds = l.kind === "brew" || l.kind === "drain" ? ["fermenter"] : l.kind === "can" ? ["brite", "fridge"] : ["brite", "fermenter", "fridge"];
+  const fromKinds = l.kind === "brew" || l.kind === "drain" ? ["fermenter"] : l.kind === "can" ? ["brite", "fridge"] : l.kind === "clean" ? ["fermenter", "brite"] : ["brite", "fermenter", "fridge"];
   const from = inputs.vessels.filter((v) => fromKinds.includes(v.kind));
   // A drain goes into a brite, or into kegs in the fridge (owner, 2026-12-04), counted in kegs.
   const drainTo = [...inputs.vessels.filter((v) => v.kind === "brite"), ...inputs.vessels.filter((v) => v.kind === "fridge")];
@@ -809,10 +848,21 @@ function LineRow({ line: l, canDays, inputs, onChange, onRemove }: {
           </Select>
         </>
       )}
+      {/* A cleaning is for the brew it comes before: a tank holding that flavor's starter keeps
+          it through the cleaning. It can go on any day of the cycle its tank is free. */}
+      {l.kind === "clean" && <span className="text-sm text-muted-foreground">for</span>}
       <Select value={l.flavorId} onValueChange={(v) => onChange({ flavorId: v })}>
         <SelectTrigger className="h-8 w-36" aria-label="Flavor" data-testid={`select-line-flavor-${l.id}`}><SelectValue placeholder="Flavor" /></SelectTrigger>
         <SelectContent>{inputs.flavors.map((f) => <SelectItem key={f.id} value={f.id}>{f.name}</SelectItem>)}</SelectContent>
       </Select>
+      {l.kind === "clean" && (
+        <Select value={l.day} onValueChange={(v) => onChange({ day: v })}>
+          <SelectTrigger className="h-8 w-32" aria-label="Day" data-testid={`select-line-day-${l.id}`}><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {Array.from(new Set([...allDays, l.day])).sort().map((d) => <SelectItem key={d} value={d}>{dayWord(d)}</SelectItem>)}
+          </SelectContent>
+        </Select>
+      )}
       {l.kind === "brew" && amount("gallons", "gal of fresh tea")}
       {l.kind === "drain" && !intoKegs && amount("gallons", "gal")}
       {intoKegs && <>{amount("halfBarrels", "half-barrels")}{amount("sixtels", "sixtels")}</>}

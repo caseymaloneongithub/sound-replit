@@ -1498,6 +1498,9 @@ export const vessels = pgTable("vessels", {
   starterFlavorId: varchar("starter_flavor_id").references(() => flavors.id), // the starter it holds, when status is 'starter'
   starterGal: decimal("starter_gal", { precision: 6, scale: 2 }), // how much starter, when a batch left a known amount behind
   statusAt: timestamp("status_at", { withTimezone: true }),
+  // The last time it was marked clean (owner, 2026-12-11: "display how many batches have gone in
+  // since cleaning"). The status above is overwritten by the next one; this stays.
+  cleanedAt: timestamp("cleaned_at", { withTimezone: true }),
   displayOrder: integer("display_order").notNull().default(0),
   isActive: boolean("is_active").notNull().default(true),
   notes: text("notes"),

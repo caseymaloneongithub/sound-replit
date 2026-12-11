@@ -32,12 +32,14 @@ import {
   VESSEL_SHAPES,
   VESSEL_SHAPE_LABELS,
   VESSEL_STATUS_LABELS,
+  cleanCountWord,
   defaultVesselShape,
   isSmallPot,
   kegCountWord,
   kegGallons,
   packagesFromGallons,
   vesselKindWord,
+  type CleanCount,
   type FillOutcome,
   type KegSize,
   type Leaves,
@@ -134,9 +136,17 @@ function TankFigure({ shape, ratio, color, faint, small }: { shape: VesselShape;
  * A tank as it stands. `small` is for the small pots' row (owner, 2026-12-10; pages/tank-map.tsx):
  * they stand three to a row under the fermenters, so the figure and the type are a size down
  * and the lines are kept short enough to read at that width.
+ *
+ * A fermenter says how many batches it has had since it was cleaned (owner, 2026-12-11:
+ * "cleaning a fermenter probably takes an hour, maybe 90 minutes ... We should do it anyway
+ * every 4th batch or so. We might want to display how many batches have gone in since
+ * cleaning"), in amber once it has had `cleanEvery`. The small pots and the brites don't:
+ * "Cleaning a brite tank isn't a lot of time".
  */
-export function TankCard({ vessel, onOpen, small = false }: { vessel: TankMapVessel; onOpen: () => void; small?: boolean }) {
+export function TankCard({ vessel, onOpen, small = false, cleanEvery }: { vessel: TankMapVessel; onOpen: () => void; small?: boolean; cleanEvery?: number }) {
   const fill = vessel.fills[0];
+  const cleaning = cleaningShown(vessel);
+  const cleanDue = !!cleaning && cleanEvery !== undefined && cleaning.batches >= cleanEvery;
   // Room for the longest case, so every tile in a row is the same height whatever is in it.
   const textBlock = small ? "min-h-[4.75rem]" : "min-h-[5.25rem]";
   const color = fill ? accentFor(fill.flavorName) : null;
@@ -205,8 +215,29 @@ export function TankCard({ vessel, onOpen, small = false }: { vessel: TankMapVes
           )}
         </div>
       )}
+      {cleaning && (
+        <div className={`mt-1 w-full truncate border-t pt-1 text-center text-xs ${cleanDue ? "font-medium text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`} data-testid={`cleaning-${vessel.id}`}>
+          {cleanCountWord(cleaning)}
+        </div>
+      )}
     </button>
   );
+}
+
+/** The count a tank shows: the fermenters', not the small pots' or the brites'. */
+const cleaningShown = (vessel: TankMapVessel): CleanCount | null => (vessel.kind === "fermenter" && !isSmallPot(vessel) ? vessel.sinceCleaning : null);
+
+/** The count in a sentence, with what it is counted from, for the tank's dialog. */
+function cleaningSentence(c: CleanCount, cleanEvery: number): string {
+  const n = c.batches;
+  const batches = n === 1 ? "1 batch" : `${n} batches`;
+  const on = c.since ? ` on ${dateWord(c.since)}` : "";
+  const counted = c.from === "cleaned"
+    ? n === 0 ? `Cleaned${on}, and no batch since.` : `${batches} since it was cleaned${on}.`
+    : c.from === "flavor"
+      ? `${batches} since it changed flavor${on}, which counts as its last cleaning.`
+      : n === 0 ? "No batches on the map yet." : `At least ${batches} since it was cleaned. No cleaning is on record: an admin can set the day in this tank's settings.`;
+  return n >= cleanEvery ? `${counted} It is due a cleaning: fermenters are cleaned after ${cleanEvery}.` : counted;
 }
 
 /** Kegs of one size across the fridge's groups. */
@@ -678,6 +709,10 @@ function VesselSettings({ vessel, pending, onSubmit, onCancel }: {
   const [name, setName] = useState(vessel.name);
   const [capacity, setCapacity] = useState(vessel.capacityGal === null ? "" : String(vessel.capacityGal));
   const [shape, setShape] = useState<VesselShape>(vessel.shape ?? defaultVesselShape(vessel.kind, vessel.capacityGal));
+  // The day a fermenter was last cleaned, for a cleaning the map never heard of. Sent only when changed.
+  const cleanedWas = inputDate(vessel.cleanedAt);
+  const [cleaned, setCleaned] = useState(cleanedWas);
+  const showCleaned = !!cleaningShown(vessel);
   const ok = name.trim().length > 0 && (vessel.kind === "fridge" || Number(capacity) > 0);
   return (
     <form
@@ -685,7 +720,11 @@ function VesselSettings({ vessel, pending, onSubmit, onCancel }: {
       onSubmit={(e) => {
         e.preventDefault();
         if (!ok) return;
-        onSubmit({ name: name.trim(), ...(vessel.kind === "fridge" ? {} : { capacityGal: Number(capacity), shape }) });
+        onSubmit({
+          name: name.trim(),
+          ...(vessel.kind === "fridge" ? {} : { capacityGal: Number(capacity), shape }),
+          ...(showCleaned && cleaned !== cleanedWas ? { cleanedOn: cleaned || null } : {}),
+        });
       }}
     >
       <div className="grid grid-cols-2 gap-3">
@@ -709,6 +748,15 @@ function VesselSettings({ vessel, pending, onSubmit, onCancel }: {
               {VESSEL_SHAPES.map((s) => <SelectItem key={s} value={s}>{VESSEL_SHAPE_LABELS[s]}</SelectItem>)}
             </SelectContent>
           </Select>
+        </div>
+      )}
+      {showCleaned && (
+        <div className="space-y-1">
+          <Label htmlFor="vessel-cleaned">Last cleaned</Label>
+          <Input id="vessel-cleaned" type="date" max={todayInput()} value={cleaned} onChange={(e) => setCleaned(e.target.value)} data-testid="input-vessel-cleaned" />
+          <p className="text-xs text-muted-foreground">
+            Its batches since cleaning are counted from this day. Marking it clean, or checking off a Clean task for it, sets the day.
+          </p>
         </div>
       )}
       {vessel.kind === "fermenter" && (
@@ -842,7 +890,7 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
           <DialogTitle className="flex items-center justify-between gap-2">
             <span>{vessel.name}</span>
             {isElevated && (
-              <Button variant="ghost" size="icon" className="h-9 w-9 text-muted-foreground" title="Rename or resize" aria-label="Rename or resize" onClick={() => setSettings((s) => !s)} data-testid="button-vessel-settings">
+              <Button variant="ghost" size="icon" className="h-9 w-9 text-muted-foreground" title={cleaningShown(vessel) ? "Name, size and last cleaning" : "Rename or resize"} aria-label={cleaningShown(vessel) ? "Name, size and last cleaning" : "Rename or resize"} onClick={() => setSettings((s) => !s)} data-testid="button-vessel-settings">
                 <Settings2 className="h-4 w-4" />
               </Button>
             )}
@@ -851,6 +899,12 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
             {isSmallPot(vessel) ? "Small pot" : `${VESSEL_KIND_LABELS[vessel.kind]}${vessel.shape ? `, ${SHAPE_WORDS[vessel.shape]}` : ""}`}{vessel.capacityGal ? `, ${gal(vessel.capacityGal)}` : ""}{vessel.notes ? ` · ${vessel.notes}` : ""}
           </DialogDescription>
         </DialogHeader>
+
+        {cleaningShown(vessel) && (
+          <p className={`text-sm ${cleaningShown(vessel)!.batches >= data.cleanEvery ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`} data-testid="text-since-cleaning">
+            {cleaningSentence(cleaningShown(vessel)!, data.cleanEvery)}
+          </p>
+        )}
 
         {settings && (
           <VesselSettings vessel={vessel} pending={pending} onCancel={() => setSettings(false)}

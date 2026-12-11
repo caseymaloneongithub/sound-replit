@@ -17,7 +17,7 @@ import { db } from "./db";
 import { flavors, floorTasks, productionPlanCycles, productionPlanSettings, vesselFills, vessels } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { taskFieldsSchema, taskProblem, type TaskArea } from "@shared/floor-tasks";
-import { isSmallPot, type VesselKind } from "@shared/tank-map";
+import { isSmallPot, tankCleanCount, type VesselKind } from "@shared/tank-map";
 import {
   addDays,
   cycleDays,
@@ -114,12 +114,16 @@ async function loadInputs(): Promise<PlanInputs> {
       where v.is_active and v.kind in ('fermenter', 'brite')
       order by f.vessel_id, f.filled_at, f.id`),
   ]);
-  const runs = tankRunsFromFills((fillRows.rows as any[]).map((r) => ({
-    vesselId: r.vessel_id,
-    flavorId: r.flavor_id,
+  const fills = (fillRows.rows as any[]).map((r) => ({
+    vesselId: r.vessel_id as string,
+    flavorId: r.flavor_id as string,
     filledMs: Number(r.filled_ms),
     emptiedMs: r.emptied_ms === null ? null : Number(r.emptied_ms),
-  })));
+  }));
+  const runs = tankRunsFromFills(fills);
+  // Batches since each tank was last cleaned (owner, 2026-12-11), from the same fills.
+  const fillsOf = new Map<string, typeof fills>();
+  for (const f of fills) fillsOf.set(f.vesselId, [...(fillsOf.get(f.vesselId) ?? []), f]);
 
   // The small pots are left out (owner, 2026-12-10: "3 45 gallon pots used mostly for brewing
   // Hummingbrew for 1/6 barrels and used as starter for other flavors"). Counted as three more
@@ -139,6 +143,13 @@ async function loadInputs(): Promise<PlanInputs> {
       holding: fill ? { flavorId: fill.flavorId, gallons: num(fill.volumeGal) ?? 0, since: iso(fill.filledAt)! } : null,
       starter: !fill && kind !== "fridge" && v.status === "starter" && v.starterFlavorId ? { flavorId: v.starterFlavorId, gallons: num(v.starterGal) } : null,
       run: runs.get(v.id) ?? null,
+      cleaning: kind === "fridge" ? null : tankCleanCount({
+        status: v.status,
+        cleanedMs: v.cleanedAt ? +new Date(v.cleanedAt) : null,
+        statusMs: v.statusAt ? +new Date(v.statusAt) : null,
+        holding: !!fill,
+      }, fillsOf.get(v.id) ?? []),
+      needsCleaning: kind !== "fridge" && !fill && v.status === "needs_cleaning",
     };
   });
 
@@ -185,10 +196,10 @@ async function loadInputs(): Promise<PlanInputs> {
   };
 }
 
-/** The checklist a line goes on. Kegging is on Brewing when it comes straight out of a fermenter. */
+/** The checklist a line goes on. Kegging is on Brewing when it comes straight out of a fermenter, and so is cleaning one. */
 function areaFor(line: PlanLine, kind: string | undefined): TaskArea {
   if (line.kind === "brew" || line.kind === "drain") return "brewing";
-  if (line.kind === "keg" && kind === "fermenter") return "brewing";
+  if ((line.kind === "keg" || line.kind === "clean") && kind === "fermenter") return "brewing";
   return "production";
 }
 
@@ -290,6 +301,9 @@ export function registerProductionPlanRoutes(app: Express, deps: { isAuthenticat
         if (!flavor) throw new HttpError(400, "A line names a flavor that doesn't exist.");
         if (!flavor.isActive) throw new HttpError(400, `${flavor.name} is retired. Change or take out its lines before putting the cycle on the tank map.`);
         if (l.kind === "brew" && from.kind !== "fermenter") throw new HttpError(400, `${from.name} isn't a fermenter.`);
+        // A cleaning (owner, 2026-12-11) is a Clean task listed for the flavor of the brew it
+        // comes before: checked off on a tank holding that flavor's starter, the starter stays.
+        if (l.kind === "clean" && from.kind !== "fermenter" && from.kind !== "brite") throw new HttpError(400, `${from.name} isn't a tank that is cleaned.`);
         // A drain goes into a brite, or into kegs in the fridge (owner, 2026-12-04).
         const to = l.kind === "drain" && l.toVesselId ? vesselById.get(l.toVesselId) ?? null : null;
         const intoKegs = to?.kind === "fridge";

@@ -4,6 +4,7 @@
  * listed by day; tapping one's circle checks it off, and for a brew, a drain, a canning
  * or a kegging that opens a short confirmation of the amounts, because checking it off
  * records the tank event and logs the production in the inventory (server/floor-tasks.ts).
+ * A cleaning asks one thing, and only of a tank holding starter: whether it goes back in.
  * Where the week as planned can't work, the task says why (shared/floor-tasks.ts planWeek).
  */
 import { useState } from "react";
@@ -25,7 +26,11 @@ import {
   AREA_CHECKLIST_TITLES,
   AREA_KINDS,
   TASK_KIND_LABELS,
+  breweryDay,
   brewStartsNewBatch,
+  cleanHolds,
+  cleanKeepsByDefault,
+  cleanedBeforeBatch,
   halfBarrelsForCases,
   kegsWord,
   taskGallonsOut,
@@ -72,8 +77,20 @@ const casesGoalLine = (cases: number, goal: number | null) =>
 const halfBarrelsIn = (fridge: TankMapVessel | null | undefined, flavorId: string | null | undefined) =>
   (fridge?.fills ?? []).filter((f) => f.flavorId === flavorId && (f.kegSize ?? "half") === "half").reduce((sum, f) => sum + (f.kegs ?? 0), 0);
 
-/** What checking a task off will record, in a line. */
-function recordsLine(t: FloorTask, recipes: Recipes): string | null {
+/**
+ * What a tank to be cleaned holds that can go back in afterwards, as the map has it: its
+ * starter, or what a drained batch left (shared/floor-tasks.ts cleanHolds), and its flavor.
+ */
+function heldThroughCleaning(v: TankMapVessel | null | undefined) {
+  if (!v || v.kind === "fridge") return null;
+  const f = v.fills[0] ?? null;
+  const holds = cleanHolds({ kind: v.kind, status: v.status, starterFlavorId: v.starterFlavorId, batch: f ? { flavorId: f.flavorId, gallons: f.volumeGal ?? 0, gallonsIn: f.volumeGalIn } : null });
+  if (!holds) return null;
+  return { ...holds, flavorName: (holds.as === "starter" ? v.starterFlavorName : f?.flavorName) ?? "the", gallons: holds.as === "starter" ? v.starterGal : f?.volumeGal ?? null };
+}
+
+/** What checking a task off will record, in a line. `vessel` is the task's tank on the map. */
+function recordsLine(t: FloorTask, recipes: Recipes, vessel?: TankMapVessel | null): string | null {
   const r = t.flavorId ? recipes[t.flavorId] ?? {} : {};
   switch (t.kind) {
     case "brew":
@@ -103,8 +120,19 @@ function recordsLine(t: FloorTask, recipes: Recipes): string | null {
         : t.sixtels ? "sixtels go to sale stock" : "half-barrels go to the fridge";
       return out > 0 ? `Takes ${gal(one(out))}; ${where}` : where.charAt(0).toUpperCase() + where.slice(1);
     }
-    case "clean":
-      return `Marks ${t.vesselName} clean`;
+    case "clean": {
+      // A tank holding starter is asked about it at check-off; a cleaning listed for that flavor expects it back in.
+      const held = heldThroughCleaning(vessel);
+      // The brew it came before is already checked off: it is recorded as done before that batch.
+      const full = !held && vessel && vessel.kind !== "fridge" ? vessel.fills[0] : null;
+      if (vessel && full && cleanedBeforeBatch(vessel.kind, { since: breweryDay(full.filledAt), gallons: full.volumeGal ?? 0, gallonsIn: full.volumeGalIn }, t.dueDate, breweryDay(new Date()))) {
+        return `Records the cleaning, done before the batch now in ${t.vesselName}`;
+      }
+      if (!held) return `Marks ${t.vesselName} clean`;
+      return cleanKeepsByDefault(t.flavorId, held)
+        ? `Records the cleaning; the ${held.flavorName} starter goes back in`
+        : `Records the cleaning, and asks about the ${held.flavorName} starter in it`;
+    }
     case "other":
       return null;
   }
@@ -134,6 +162,7 @@ function doneLine(t: FloorTask): string {
       ? `${kegCountWord(r.sixtels ?? 0, "sixth")} to sale stock${r.halfBarrels ? ` from ${kegCountWord(r.halfBarrels, "half")}` : ""}`
       : `${kegsWord(r.halfBarrels, r.sixtels)}${r.kegsTo === "fridge" ? " to the fridge" : r.kegsTo === "sale" ? " to sale stock" : r.kegsTo === "both" ? ": sixtels to sale stock, half-barrels to the fridge" : ""}`;
   }
+  else if (t.kind === "clean") what = r.starterKept ? "the starter went back in" : r.beforeBatch ? "before the batch in it" : r.emptied ? "what was left came off the map" : "";
   const logged = r.recipeTitle ? ` · ${r.recipeTitle} logged` : r.noRecipe ? " · nothing logged in the inventory" : "";
   return [who, what].filter(Boolean).join(" · ") + logged;
 }
@@ -468,6 +497,11 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   const fridgeSize: KegSize = task.halfBarrels ? "half" : "sixth";
   const [halves, setHalves] = useState(String(task.halfBarrels ?? 0));
   const [sixths, setSixths] = useState(String(task.sixtels ?? (fromFridge && task.halfBarrels ? task.halfBarrels * SIXTELS_PER_HALF_BARREL : 0)));
+  // Clean: whether the starter in the tank goes back in afterwards. A cleaning listed for
+  // that flavor expects it to; any other is asked.
+  const held = task.kind === "clean" ? heldThroughCleaning(vessel) : null;
+  const [keepPicked, setKeepPicked] = useState<boolean | null>(null);
+  const keep = keepPicked ?? (held && cleanKeepsByDefault(task.flavorId, held) ? true : null);
 
   const recipes = (flavorId: string | null | undefined) => (flavorId ? data.recipes[flavorId] ?? {} : {});
   let problem: string | null = null;
@@ -500,6 +534,11 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     }
     const brewRecipe = recipes(task.flavorId).brew;
     lines.push(brewRecipe ? `Logs ${brewRecipe} for ${Number.isFinite(freshN) ? gal(freshN) : "the gallons"} of fresh tea, which draws the ingredients.` : `${task.flavorName} has no Brew recipe, so nothing is logged in the inventory.`);
+  } else if (task.kind === "clean" && vessel && held) {
+    if (keep === null) problem = `Say whether the ${held.flavorName} ${held.as === "starter" ? "starter" : "left in it"} goes back in.`;
+    body = keep === null ? {} : { keepStarter: keep };
+    if (keep) lines.push(`${vessel.name} stays as the map has it, holding its ${held.flavorName} starter. The cleaning is recorded, and its batches are counted from here.`);
+    else if (keep === false) lines.push(`Marks ${vessel.name} clean and empty: the ${held.flavorName} ${held.as === "starter" ? "starter" : "left in it"} comes off the map, dumped or removed.`);
   } else if (task.kind === "drain" && vessel && fridges.some((f) => f.id === toId)) {
     // Into kegs in the fridge, to chill and carbonate there: counted in kegs.
     const h = Number(halves) || 0;
@@ -609,9 +648,11 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   // was made, and that is what gets recorded (owner, 2026-11-30: "ask to confirm or edit
   // the total. Those won't always come in as nice round numbers like the goals").
   const made = task.kind === "can" ? "canned" : fromFridge ? "moved to sale stock" : "filled";
-  const asks = task.kind === "can" || task.kind === "keg"
-    ? `Enter what was actually ${made}. The task's numbers are the goal. The tank map and the inventory record what you enter here.`
-    : "Check the amounts as they turned out. Recording updates the tank map and the inventory together.";
+  const asks = task.kind === "clean"
+    ? "A tank that stays on its flavor keeps its starter through a cleaning: it is set aside and put back. Say which this was."
+    : task.kind === "can" || task.kind === "keg"
+      ? `Enter what was actually ${made}. The task's numbers are the goal. The tank map and the inventory record what you enter here.`
+      : "Check the amounts as they turned out. Recording updates the tank map and the inventory together.";
 
   return (
     <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="complete-dialog">
@@ -727,6 +768,23 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
             </div>
           </div>
         )}
+        {task.kind === "clean" && vessel && held && (
+          <div className="space-y-1" data-testid="clean-starter-picker">
+            <Label>
+              {held.as === "starter"
+                ? `The ${held.flavorName} starter in ${vessel.name}${held.gallons ? `, ${gal(held.gallons)}` : ""}`
+                : `The ${held.gallons ? `${gal(held.gallons)} of ` : ""}${held.flavorName} left in ${vessel.name}`}
+            </Label>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant={keep === true ? "default" : "outline"} onClick={() => setKeepPicked(true)} data-testid="clean-keep-starter">
+                Goes back in
+              </Button>
+              <Button type="button" variant={keep === false ? "default" : "outline"} onClick={() => setKeepPicked(false)} data-testid="clean-drop-starter">
+                Is gone
+              </Button>
+            </div>
+          </div>
+        )}
         {goalLine && <p className="text-xs text-muted-foreground" data-testid="text-done-goal">{goalLine}</p>}
         {needsLeaves && vessel && batch && <LeavesPicker vessel={vessel} options={leavesList} value={leaves ?? null} onPick={setPicked} />}
         <ul className="space-y-0.5 text-sm text-muted-foreground" data-testid="text-done-lines">
@@ -745,10 +803,13 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
         {problem && <p className="text-sm text-amber-700 dark:text-amber-400" data-testid="text-done-problem">{problem}</p>}
         <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" variant="ghost" className={TOUCH} onClick={onClose}>Cancel</Button>
-          <Button type="button" variant="outline" className={TOUCH} disabled={pending} title="It was already entered another way: check it off and record nothing"
-            onClick={() => onRecord({ markOnly: true })} data-testid="button-mark-only">
-            Just mark done
-          </Button>
+          {/* Not for a cleaning: marking it done without recording it would leave the tank's count of batches running. */}
+          {task.kind !== "clean" && (
+            <Button type="button" variant="outline" className={TOUCH} disabled={pending} title="It was already entered another way: check it off and record nothing"
+              onClick={() => onRecord({ markOnly: true })} data-testid="button-mark-only">
+              Just mark done
+            </Button>
+          )}
           <Button type="submit" className={TOUCH} disabled={!!problem || pending} data-testid="button-record">
             {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Record
           </Button>
@@ -809,9 +870,14 @@ export function WeekChecklist({ area, data, map, plan, isAdmin, following }: {
 
   const tap = (t: FloorTask) => {
     if (t.doneAt || pending) return;
-    // Cleaning and plain to-dos have nothing to confirm; the rest record amounts.
-    if (t.kind === "other" || t.kind === "clean") {
-      run.mutate({ method: "POST", url: `${FLOOR_TASKS_URL}/${t.id}/complete`, body: {}, done: t.kind === "clean" ? `${t.vesselName} is clean` : "Checked off" });
+    // Plain to-dos have nothing to confirm, nor has cleaning an empty tank; the rest record
+    // amounts. A cleaning of a tank holding starter asks whether the starter goes back in.
+    const tank = t.kind === "clean" ? map.vessels.find((v) => v.id === t.vesselId) : undefined;
+    const asksAboutStarter = !!heldThroughCleaning(tank);
+    if (t.kind === "other" || (t.kind === "clean" && !asksAboutStarter)) {
+      // A tank holding a batch was cleaned before it went in: the cleaning is recorded, the tank left as it is.
+      const done = t.kind !== "clean" ? "Checked off" : tank && tank.kind === "fermenter" && tank.fills.length ? `${t.vesselName}: cleaning recorded` : `${t.vesselName} is clean`;
+      run.mutate({ method: "POST", url: `${FLOOR_TASKS_URL}/${t.id}/complete`, body: {}, done });
     } else setCompleting(t);
   };
 
@@ -841,7 +907,7 @@ export function WeekChecklist({ area, data, map, plan, isAdmin, following }: {
                 const dueNote = t.dueDate < data.mondayISO
                   ? late ? `was due ${calendarDayWord(t.dueDate, "EEE, MMM d")}` : t.dueDate === data.today ? "due today" : `due ${calendarDayWord(t.dueDate, "EEE, MMM d")}`
                   : late ? "overdue" : null;
-                const records = [recordsLine(t, data.recipes), dueNote].filter(Boolean).join(" · ");
+                const records = [recordsLine(t, data.recipes, map.vessels.find((v) => v.id === t.vesselId)), dueNote].filter(Boolean).join(" · ");
                 const canReopen = isAdmin && done && taskRecordedNothing(t.kind, t.result);
                 return (
                   <li key={t.id} className="flex items-start gap-3 py-2.5" data-testid={`task-${t.id}`}>

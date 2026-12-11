@@ -20,17 +20,19 @@
  */
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { formatInTimeZone } from "date-fns-tz";
+import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import type { z } from "zod";
 import { db } from "./db";
 import { storage } from "./storage";
 import { checkMaterialStockAlerts } from "./material-alerts";
-import { flavors, processes, products, users, vesselFillReadings, vesselFills, vessels, type VesselFill } from "@shared/schema";
+import { flavors, processes, productionPlanSettings, products, users, vesselFillReadings, vesselFills, vessels, type VesselFill } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { withDefaults } from "@shared/production-plan";
 import {
   KEG_GALLONS,
   REMAINDER_GALLONS,
   SIXTELS_PER_HALF_BARREL,
+  tankCleanCount,
   emptyInputSchema,
   fillInputSchema,
   fillUpdateSchema,
@@ -112,8 +114,28 @@ async function leaveTank(q: Updater, vesselId: string, leaves: Leaves | undefine
   const status: VesselStatus = leaves === "starter" || leaves === "clean" ? leaves : "needs_cleaning";
   const starterGal = status === "starter" && leftGal != null && leftGal > REMAINDER_GALLONS ? galText(leftGal) : null;
   await q.update(vessels)
-    .set({ status, starterFlavorId: status === "starter" ? flavorId : null, starterGal, statusAt: at })
+    .set({ status, starterFlavorId: status === "starter" ? flavorId : null, starterGal, statusAt: at, ...cleanedNow(status, at) })
     .where(eq(vessels.id, vesselId));
+}
+
+/**
+ * A tank marked clean was cleaned then (owner, 2026-12-11: "display how many batches have
+ * gone in since cleaning"): every way of marking one clean records it, here, in the tank's
+ * dialog, and on the checklist (server/floor-tasks.ts).
+ */
+export const cleanedNow = (status: VesselStatus, at: Date) => (status === "clean" ? { cleanedAt: at } : {});
+
+/** A tank's fills as tankCleanCount takes them, oldest first. */
+export type FillSpan = { flavorId: string; filledMs: number; emptiedMs: number | null };
+export function fillSpansByVessel(rows: { vesselId: string; flavorId: string; filledAt: Date | string; emptiedAt: Date | string | null }[]) {
+  const out = new Map<string, FillSpan[]>();
+  for (const r of rows) {
+    const list = out.get(r.vesselId) ?? [];
+    list.push({ flavorId: r.flavorId, filledMs: +new Date(r.filledAt), emptiedMs: r.emptiedAt ? +new Date(r.emptiedAt) : null });
+    out.set(r.vesselId, list);
+  }
+  for (const list of Array.from(out.values())) list.sort((a, b) => a.filledMs - b.filledMs);
+  return out;
 }
 
 /** Something goes into a vessel: a batch into an empty tank, or kegs into the fridge. */
@@ -389,7 +411,7 @@ export function registerTankMapRoutes(
 
   app.get("/api/tank-map", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
-      const [allVessels, flavorRows, openFills, recentFills, links] = await Promise.all([
+      const [allVessels, flavorRows, openFills, recentFills, links, planSettings] = await Promise.all([
         db.select().from(vessels).orderBy(asc(vessels.displayOrder), asc(vessels.name)),
         db.select({ id: flavors.id, name: flavors.name, isActive: flavors.isActive }).from(flavors).orderBy(asc(flavors.displayOrder), asc(flavors.name)),
         db.select().from(vesselFills).where(isNull(vesselFills.emptiedAt)).orderBy(asc(vesselFills.filledAt)),
@@ -397,9 +419,16 @@ export function registerTankMapRoutes(
         db.select().from(vesselFills)
           .orderBy(desc(sql`greatest(${vesselFills.filledAt}, coalesce(${vesselFills.emptiedAt}, ${vesselFills.filledAt}))`))
           .limit(120),
-        // Where every fill came from: a batch's readings follow it from tank to tank.
-        db.select({ id: vesselFills.id, fromFillId: vesselFills.fromFillId, vesselId: vesselFills.vesselId }).from(vesselFills),
+        // Where every fill came from: a batch's readings follow it from tank to tank. And what
+        // each tank has held, for its batches since it was cleaned.
+        db.select({
+          id: vesselFills.id, fromFillId: vesselFills.fromFillId, vesselId: vesselFills.vesselId,
+          flavorId: vesselFills.flavorId, filledAt: vesselFills.filledAt, emptiedAt: vesselFills.emptiedAt,
+        }).from(vesselFills),
+        // How often a fermenter is cleaned is one of the production plan's settings.
+        db.select({ settings: productionPlanSettings.settings }).from(productionPlanSettings).limit(1),
       ]);
+      const spans = fillSpansByVessel(links);
       const vesselName = new Map(allVessels.map((v) => [v.id, v.name]));
       const flavorName = new Map(flavorRows.map((f) => [f.id, f.name]));
       const link = new Map(links.map((l) => [l.id, l]));
@@ -477,8 +506,16 @@ export function registerTankMapRoutes(
             starterFlavorName: v.kind !== "fridge" && v.status === "starter" && v.starterFlavorId ? flavorName.get(v.starterFlavorId) ?? null : null,
             starterGal: v.kind !== "fridge" && v.status === "starter" ? num(v.starterGal) : null,
             statusAt: v.kind === "fridge" ? null : iso(v.statusAt),
+            cleanedAt: v.kind === "fridge" ? null : iso(v.cleanedAt),
+            sinceCleaning: v.kind === "fridge" ? null : tankCleanCount({
+              status: v.status,
+              cleanedMs: v.cleanedAt ? +new Date(v.cleanedAt) : null,
+              statusMs: v.statusAt ? +new Date(v.statusAt) : null,
+              holding: openFills.some((f) => f.vesselId === v.id),
+            }, spans.get(v.id) ?? []),
             fills: openFills.filter((f) => f.vesselId === v.id).map((f) => shape(f, true)),
           })),
+        cleanEvery: withDefaults(planSettings[0]?.settings).cleanEvery,
         flavors: flavorRows,
         recent: recentFills.map((f) => shape(f, false)),
       };
@@ -684,11 +721,13 @@ export function registerTankMapRoutes(
           if (!flavor) throw new HttpError(400, "Pick the starter's flavor");
           starterFlavorId = flavor.id;
         }
+        const now = new Date();
         await tx.update(vessels).set({
           status: body.status,
           starterFlavorId,
           starterGal: body.status === "starter" && body.starterGal ? galText(body.starterGal) : null,
-          statusAt: new Date(),
+          statusAt: now,
+          ...cleanedNow(body.status, now),
         }).where(eq(vessels.id, vessel.id));
       });
       res.json({ ok: true });
@@ -711,6 +750,13 @@ export function registerTankMapRoutes(
       if (body.shape !== undefined) patch.shape = vessel.kind === "fridge" ? null : body.shape;
       if (body.notes !== undefined) patch.notes = body.notes;
       if (body.isActive !== undefined) patch.isActive = body.isActive;
+      if (body.cleanedOn !== undefined && vessel.kind !== "fridge") {
+        // The start of that day at the brewery, so a batch brewed the same day comes after it.
+        const at = body.cleanedOn === null ? null : fromZonedTime(`${body.cleanedOn}T00:00:00`, PICKUP_POLICY.timezone);
+        if (at && Number.isNaN(+at)) throw new HttpError(400, "Pick a day");
+        if (at && at > new Date()) throw new HttpError(400, "That day hasn't come yet.");
+        patch.cleanedAt = at;
+      }
       if (Object.keys(patch).length) await db.update(vessels).set(patch).where(eq(vessels.id, vessel.id));
       res.json({ ok: true });
     } catch (e) {

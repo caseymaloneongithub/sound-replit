@@ -21,7 +21,10 @@
  *          ("Sometimes we keg 1/2 and 1/6 from the fermenters, chill in fridge and
  *          carbonate separately"). From the fridge: sixtels to sale stock, as they are
  *          or filled from half-barrels ("take 1/6 from the 1/2 in the fridge for sale").
- *   clean  marks the tank clean.
+ *   clean  marks the tank clean and records when (owner, 2026-12-11: "display how many
+ *          batches have gone in since cleaning"). A fermenter's starter can be set aside
+ *          and go back in: then only the cleaning is recorded and the tank stays as it is.
+ *          What a drained batch left comes off the map when the staff say it is gone.
  * A flavor without a recipe for that stage still records on the map; the task says that
  * nothing was logged in the inventory. "Just mark done" records nothing at all, for
  * work already entered another way.
@@ -39,6 +42,9 @@ import {
   TASK_FIELD_NAMES,
   breweryDay,
   brewStartsNewBatch,
+  cleanHolds,
+  cleanKeepsByDefault,
+  cleanedBeforeBatch,
   completeInputSchema,
   halfBarrelsForCases,
   taskFieldsSchema,
@@ -123,9 +129,35 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
   switch (kind) {
     case "clean": {
       if (vesselKind === "fridge") throw new HttpError(400, "The fridge has no status.");
-      if (batch) throw new HttpError(409, `${vessel.name} still holds a batch.`);
-      await tx.update(vessels).set({ status: "clean", starterFlavorId: null, starterGal: null, statusAt: at }).where(eq(vessels.id, vessel.id));
-      return { result: {}, ...nothing };
+      // The starter in the tank, or what a drained batch left, can be set aside and go back
+      // in (owner, 2026-12-11: a fermenter is cleaned "every 4th batch or so" whatever it
+      // holds). Then the tank stays as the map has it and only the cleaning is recorded.
+      const inTank = batch ? { flavorId: batch.flavorId, gallons: num(batch.volumeGal) ?? 0, gallonsIn: num(batch.volumeGalIn) } : null;
+      const holds = cleanHolds({ kind: vesselKind, status: vessel.status, starterFlavorId: vessel.starterFlavorId, batch: inTank });
+      const keeps = !!holds && (body.keepStarter ?? cleanKeepsByDefault(task.flavorId, holds));
+      // The cleaning this one replaces on the record, so unchecking the task puts it back.
+      const cleanedBefore = vessel.cleanedAt ? new Date(vessel.cleanedAt).toISOString() : null;
+      if (batch && inTank && !holds) {
+        // A batch that is no leftover. Either the fermenter was cleaned and then brewed into,
+        // and the two were checked off the other way round: the cleaning goes on record just
+        // before that batch. Or the tank is simply holding its batch, and can't be cleaned.
+        if (!cleanedBeforeBatch(vesselKind, { since: breweryDay(batch.filledAt), gallons: inTank.gallons, gallonsIn: inTank.gallonsIn }, task.dueDate, breweryDay(at))) {
+          throw new HttpError(409, `${vessel.name} still holds a batch.`);
+        }
+        const cleanedAt = new Date(Math.min(+at, +new Date(batch.filledAt)));
+        await tx.update(vessels).set({ cleanedAt }).where(eq(vessels.id, vessel.id));
+        return { result: { cleanedAt: cleanedAt.toISOString(), cleanedBefore, beforeBatch: true }, ...nothing };
+      }
+      if (batch && !keeps) {
+        // What the last batch left is gone, "dumped or removed" (owner, 2026-12-02): it comes
+        // off the map and the tank is clean. Only when the staff said so; nothing is assumed.
+        if (body.keepStarter !== false) throw new HttpError(409, `${vessel.name} still holds what its last batch left. Say whether that goes back in.`);
+        await emptyFill(tx, batch.id, { outcome: "other", emptiedAt: at, leaves: "clean", notes: notes ?? "Gone when the tank was cleaned" }, by);
+        return { result: { cleanedAt: at.toISOString(), cleanedBefore, emptied: true }, ...nothing };
+      }
+      if (keeps) await tx.update(vessels).set({ cleanedAt: at }).where(eq(vessels.id, vessel.id));
+      else await tx.update(vessels).set({ status: "clean", starterFlavorId: null, starterGal: null, statusAt: at, cleanedAt: at }).where(eq(vessels.id, vessel.id));
+      return { result: { cleanedAt: at.toISOString(), cleanedBefore, ...(keeps ? { starterKept: true } : {}) }, ...nothing };
     }
 
     case "brew": {
@@ -549,6 +581,17 @@ export function registerFloorTaskRoutes(
         // would not put the kegs back (review, 2026-11-30).
         if (!taskRecordedNothing(task.kind as TaskKind, task.result as TaskResult | null)) {
           throw new HttpError(409, "Checking this off recorded what was done. Correct it on the tank or in Productions.");
+        }
+        // A cleaning checked off by mistake comes off the record again, while it is still the
+        // tank's latest: the count of batches since cleaning goes back to what it was. The
+        // tank's status stays as it is, as it always has; the staff set it on the tank.
+        const was = task.result as TaskResult | null;
+        if (task.kind === "clean" && task.vesselId && was?.cleanedAt) {
+          await lockTankMap(tx);
+          const [vessel] = await tx.select({ cleanedAt: vessels.cleanedAt }).from(vessels).where(eq(vessels.id, task.vesselId));
+          if (vessel?.cleanedAt && +new Date(vessel.cleanedAt) === +new Date(was.cleanedAt)) {
+            await tx.update(vessels).set({ cleanedAt: was.cleanedBefore ? new Date(was.cleanedBefore) : null }).where(eq(vessels.id, task.vesselId));
+          }
         }
         await tx.update(floorTasks).set({ doneAt: null, doneByUserId: null, result: null, fillId: null, productionId: null }).where(eq(floorTasks.id, task.id));
       });

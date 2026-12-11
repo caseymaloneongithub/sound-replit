@@ -246,7 +246,7 @@ export default function TankMapPage() {
                   <Zone title="Fermenters">
                     {/* Beside the list, or on a phone, the fermenters stand in their square; in between, in a row. */}
                     <div className={`grid gap-4 ${four ? "grid-cols-4" : "grid-cols-2"}`} data-testid="tank-map">
-                      {fermenters.map((v) => <TankCard key={v.id} vessel={v} onOpen={() => setSelectedId(v.id)} />)}
+                      {fermenters.map((v) => <TankCard key={v.id} vessel={v} cleanEvery={data.cleanEvery} onOpen={() => setSelectedId(v.id)} />)}
                       {!allFermenters.length && <p className="col-span-2 text-sm text-muted-foreground">No fermenters set up.</p>}
                     </div>
                   </Zone>

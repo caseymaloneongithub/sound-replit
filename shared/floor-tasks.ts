@@ -17,7 +17,7 @@ import { z } from "zod";
 import { formatInTimeZone } from "date-fns-tz";
 import { PICKUP_POLICY } from "./pickup-policy";
 import { GALLONS_PER_CASE } from "./profitability";
-import { KEG_GALLONS, LEAVES, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type Leaves, type TankMapVessel, type VesselKind } from "./tank-map";
+import { CLEANED_GRACE_DAYS, KEG_GALLONS, LEAVES, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type Leaves, type TankMapVessel, type VesselKind } from "./tank-map";
 
 export const TASK_KINDS = ["brew", "drain", "can", "keg", "clean", "other"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -105,12 +105,69 @@ export function taskProblem(t: TaskFields, toKind?: VesselKind | null): string |
   }
 }
 
+/** A batch nothing has been taken from. */
+const untouched = (gallons: number, gallonsIn: number | null) => gallonsIn === null || gallons > gallonsIn - REMAINDER_GALLONS;
+/**
+ * What a drained batch left behind: something was taken, and no more than this share of
+ * what went in is left. More than that is a batch still being drained.
+ */
+const LEFTOVER_SHARE = 1 / 3;
+export const isLeftover = (gallons: number, gallonsIn: number | null) =>
+  gallonsIn !== null && !untouched(gallons, gallonsIn) && gallons <= gallonsIn * LEFTOVER_SHARE;
+
+/**
+ * What a fermenter being cleaned holds that can go back in afterwards (owner, 2026-12-11: a
+ * fermenter is cleaned "every 4th batch or so", which on a tank that stays on one flavor
+ * means its starter is set aside and put back): the starter it is marked as holding, or
+ * what a drained batch left behind. A batch nothing has been taken from, or still being
+ * drained, is no starter, and its tank can't be cleaned yet. Nor is anything in a brite:
+ * starter lives in the fermenters, and a brite holding kombucha is waiting to be canned.
+ */
+export type CleanHolds = { flavorId: string; as: "starter" | "batch" };
+export function cleanHolds(tank: {
+  kind: VesselKind;
+  status: string | null;
+  starterFlavorId: string | null;
+  batch: { flavorId: string; gallons: number; gallonsIn: number | null } | null;
+}): CleanHolds | null {
+  if (tank.kind !== "fermenter") return null;
+  if (tank.batch) return isLeftover(tank.batch.gallons, tank.batch.gallonsIn) ? { flavorId: tank.batch.flavorId, as: "batch" } : null;
+  return tank.status === "starter" && tank.starterFlavorId ? { flavorId: tank.starterFlavorId, as: "starter" } : null;
+}
+/**
+ * Whether a cleaning keeps that starter when the staff don't say. A cleaning listed for a
+ * flavor, as the production plan lists them ahead of a brew, keeps the starter of that
+ * flavor and no other: a change of flavor dumps it (owner, 2026-12-02). One listed for no
+ * flavor leaves the tank clean and empty, as cleaning always has.
+ */
+export const cleanKeepsByDefault = (taskFlavorId: string | null, holds: CleanHolds | null) => !!holds && !!taskFlavorId && holds.flavorId === taskFlavorId;
+
 /** The brewery's calendar day, YYYY-MM-DD, that a moment falls on. */
 export const breweryDay = (at: Date | string) => formatInTimeZone(new Date(at), PICKUP_POLICY.timezone, "yyyy-MM-dd");
 const dayNumber = (day: string) => {
   const [y, m, d] = day.split("-").map(Number);
   return Date.UTC(y, m - 1, d) / 86_400_000;
 };
+
+/**
+ * A cleaning checked off after the brew it came before: the floor checks a day's tasks off
+ * in any order. The batch in the fermenter went in no more than CLEANED_GRACE_DAYS days
+ * before the cleaning was due or checked off, whichever is earlier, and nothing has been
+ * taken from it. The cleaning then goes on record as done just before that batch, and the
+ * tank is left as it is. Only a fermenter: a batch is in one for a week or more, so one
+ * that went in a day or two ago went in after the cleaning, while a brite is filled and
+ * emptied within days and a full one simply hasn't been canned yet. Days are the brewery's
+ * calendar days, YYYY-MM-DD.
+ */
+export const cleanedBeforeBatch = (
+  kind: VesselKind,
+  batch: { since: string; gallons: number; gallonsIn: number | null },
+  cleanDue: string,
+  checkedOff: string,
+): boolean =>
+  kind === "fermenter"
+  && untouched(batch.gallons, batch.gallonsIn)
+  && dayNumber(batch.since) >= Math.min(dayNumber(cleanDue), dayNumber(checkedOff)) - CLEANED_GRACE_DAYS;
 
 /**
  * A brew into a tank that already holds that flavor. What is there is either the new
@@ -163,6 +220,8 @@ export const completeInputSchema = z.object({
   toVesselId: z.string().min(1).optional(),
   /** What the tank is left as (shared/tank-map.ts LEAVES). */
   leaves: z.enum(LEAVES).optional(),
+  /** Clean: the starter in the tank was set aside and went back in. Left out, cleanKeepsByDefault decides. */
+  keepStarter: z.boolean().optional(),
   notes: words(500),
 });
 export type CompleteInput = z.infer<typeof completeInputSchema>;
@@ -188,15 +247,25 @@ export type TaskResult = {
   /** A production was due, but the flavor has no recipe for that stage: nothing was logged in the inventory. */
   noRecipe?: boolean;
   leaves?: Leaves;
+  /** Clean: when the tank was cleaned, and the cleaning on record before it, which unchecking puts back. */
+  cleanedAt?: string;
+  cleanedBefore?: string | null;
+  /** Clean: the tank's starter was set aside and went back in, so the map still shows it. */
+  starterKept?: boolean;
+  /** Clean: checked off after the brew that followed it; recorded as done just before that batch. */
+  beforeBatch?: boolean;
+  /** Clean: what the last batch left was gone, and came off the map with this check-off. */
+  emptied?: boolean;
 };
 
 /**
  * Whether a checked-off task moved no kombucha, no kegs and no stock, which is what makes
- * it safe to uncheck: one that was only marked done, a plain to-do, or a cleaning. Every
- * other kind did the work it names when it was checked off.
+ * it safe to uncheck: one that was only marked done, a plain to-do, or a cleaning, unless
+ * the cleaning took what a batch had left off the map. Every other kind did the work it
+ * names when it was checked off.
  */
 export const taskRecordedNothing = (kind: TaskKind, result: TaskResult | null | undefined): boolean =>
-  !!result?.markOnly || kind === "other" || kind === "clean";
+  !!result?.markOnly || kind === "other" || (kind === "clean" && !result?.emptied);
 
 export type FloorTask = {
   id: string;
@@ -281,7 +350,8 @@ export function taskText(t: FloorTask): string {
       }
       return `Keg ${flavor ? `${flavor}, ` : ""}${kegsWord(t.halfBarrels, t.sixtels) || "kegs"} from ${t.vesselName ?? "a tank"}`;
     case "clean":
-      return `Clean ${t.vesselName ?? "a tank"}`;
+      // Listed for a flavor, it comes ahead of that flavor's brew (the production plan's cleanings).
+      return `Clean ${t.vesselName ?? "a tank"}${flavor ? ` for ${flavor}` : ""}`;
     case "other":
       return t.title ?? "Task";
   }
@@ -434,6 +504,13 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
         return;
       }
       case "clean": {
+        // Listed for the flavor the tank holds, the starter is set aside and goes back in:
+        // the tank is as it was, cleaned. Any other cleaning leaves it clean and empty.
+        const sameFlavor = !!t.flavorName && s.flavorName === t.flavorName;
+        const leftover = s.state === "batch" && isLeftover(s.gallons, s.gallonsIn ?? null);
+        if (v.kind === "fermenter" && sameFlavor && (s.state === "starter" || leftover)) return;
+        // The brew that followed it is already checked off: the cleaning was before that batch.
+        if (s.state === "batch" && !s.planned && !!s.since && cleanedBeforeBatch(v.kind, { since: s.since, gallons: s.gallons, gallonsIn: s.gallonsIn ?? null }, t.dueDate, on)) return;
         if (s.state === "batch") warn(t, `${v.name} still holds ${s.flavorName ?? "a batch"}.`);
         else sim.set(v.id, { state: "clean", flavorName: null, gallons: 0, planned: true });
         return;

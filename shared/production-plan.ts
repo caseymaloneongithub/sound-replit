@@ -10,6 +10,11 @@
  * its batch as the next batch's starter, so a tank stays on its flavor from week to week
  * and only the rest is drained.
  *
+ * A fermenter changes flavor only by being cleaned, which takes an hour or more, and is
+ * cleaned every few batches whatever it holds (owner, 2026-12-11). So a tank can be given a
+ * usual flavor, another flavor goes into it when it is due for cleaning anyway, and each
+ * cycle lists the cleaning its brews need.
+ *
  * The forecast is each flavor's average week of orders lately (or the week typed in its
  * place), scaled by the season and a growth ramp. The projection runs stock forward day by
  * day: what is on the shelf and in the tanks, plus what the plan cans and kegs, less the
@@ -20,7 +25,7 @@
  */
 import { z } from "zod";
 import { GALLONS_PER_CASE, GALLONS_PER_KEG } from "./profitability";
-import { KEG_GALLONS, REMAINDER_GALLONS } from "./tank-map";
+import { KEG_GALLONS, REMAINDER_GALLONS, type CleanCount } from "./tank-map";
 
 const CASE = GALLONS_PER_CASE; // 1.125
 const SIXTEL = GALLONS_PER_KEG; // 5.16
@@ -68,6 +73,21 @@ export const planSettingsSchema = z.object({
    * a row for a consistent flavor"). 1 lets a tank change after any batch.
    */
   batchesInARow: z.number().int().min(1).max(6),
+  /**
+   * A fermenter's usual flavor, by tank (owner, 2026-12-11: "have the one dedicated to
+   * Sunbreak, the other 3 mostly dedicated to Mist, Island Hop, and Wildberry. Then maybe
+   * every 3rd or 4th week on those 3, we mix in a Northzest or Bonfire"). Its usual flavor
+   * is brewed in it whenever that is due. Another flavor goes in only in a cycle the usual
+   * one isn't due, and into the tank nearest its cleaning. A tank in tankFlavors is kept for
+   * its flavor outright and has no usual one.
+   */
+  tankUsual: z.record(z.string().min(1), z.string().min(1)),
+  /**
+   * Batches a fermenter takes between cleanings (owner, 2026-12-11: "cleaning a fermenter
+   * probably takes an hour, maybe 90 minutes, so we want to minimize that. We should do it
+   * anyway every 4th batch or so").
+   */
+  cleanEvery: z.number().int().min(1).max(12),
 });
 export type PlanSettings = z.infer<typeof planSettingsSchema>;
 
@@ -88,6 +108,8 @@ export const DEFAULT_PLAN_SETTINGS: PlanSettings = {
   baseline: {},
   tankFlavors: {},
   batchesInARow: 2,
+  tankUsual: {},
+  cleanEvery: 4,
 };
 
 /** Saved settings over the defaults, so a setting added later still has a value. */
@@ -99,7 +121,7 @@ export function withDefaults(saved: unknown): PlanSettings {
 
 // ---- A plan's lines ----------------------------------------------------------------
 
-export const PLAN_LINE_KINDS = ["brew", "drain", "can", "keg"] as const;
+export const PLAN_LINE_KINDS = ["brew", "drain", "can", "keg", "clean"] as const;
 export type PlanLineKind = (typeof PLAN_LINE_KINDS)[number];
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const count = z.number().int().min(0).max(10_000).nullable();
@@ -107,10 +129,11 @@ export const planLineSchema = z.object({
   id: z.string().min(1).max(64),
   day,
   kind: z.enum(PLAN_LINE_KINDS),
-  /** Brew: the fermenter filled. Drain, can, keg: the tank it comes from. */
+  /** Brew: the fermenter filled. Drain, can, keg: the tank it comes from. Clean: the tank cleaned. */
   vesselId: z.string().min(1),
   /** Drain: the brite it goes to. */
   toVesselId: z.string().min(1).nullable(),
+  /** Clean: the flavor of the brew it comes before. A tank holding that flavor's starter keeps it through the cleaning. */
   flavorId: z.string().min(1),
   /** Brew: gallons of fresh tea. Drain: gallons moved. */
   gallons: z.number().min(0).max(9999).nullable(),
@@ -143,6 +166,10 @@ export type PlanVessel = {
   starter: { flavorId: string; gallons: number | null } | null;
   /** Fermenters and brites: the flavor of its last batch, and how many batches of it in a row. */
   run: TankRun | null;
+  /** Fermenters and brites: batches since it was last cleaned, counting one in it now (shared/tank-map.ts). */
+  cleaning: CleanCount | null;
+  /** Empty, and marked as needing cleaning. */
+  needsCleaning: boolean;
 };
 
 export type TankRun = { flavorId: string; count: number };
@@ -510,6 +537,60 @@ function tankRuns(dayAt: string, inputs: PlanInputs, lines: PlanLine[]) {
   return runs;
 }
 
+/**
+ * How a fermenter stands for cleaning: batches since it was last cleaned, the flavor in it
+ * (none once it is clean and empty), and whether it is marked as needing cleaning.
+ */
+export type Cleaning = {
+  since: number;
+  flavorId: string | null;
+  dirty: boolean;
+  /** No cleaning is on record for the tank: `since` counts every batch on record, so it is at least that. */
+  atLeast?: boolean;
+};
+
+/**
+ * Each fermenter's cleaning as of a day (owner, 2026-12-11): what the map has on record, then
+ * the plan's lines before that day. A cleaning line starts the count again. So does a brew
+ * that changes the tank's flavor, listed or not, since the floor cleans a tank to change it
+ * ("When we change flavors, the starter will get dumped or removed", 2026-12-02). A second
+ * brew into a tank the same day is more of one batch.
+ */
+export function cleaningOn(dayAt: string, inputs: PlanInputs, lines: PlanLine[]) {
+  const out = new Map<string, Cleaning>();
+  for (const v of inputs.vessels) {
+    if (v.kind !== "fermenter") continue;
+    const since = v.cleaning?.batches ?? 0;
+    const inTank = v.holding?.flavorId ?? v.starter?.flavorId ?? null;
+    out.set(v.id, { since, flavorId: inTank ?? (since > 0 ? v.run?.flavorId ?? null : null), dirty: !!v.needsCleaning, atLeast: since > 0 && v.cleaning?.from === "record" });
+  }
+  const first = (l: PlanLine) => (l.kind === "clean" ? 0 : 1);
+  const brewed = new Set<string>();
+  for (const l of lines.filter((x) => x.day < dayAt && (x.kind === "clean" || x.kind === "brew")).sort((a, b) => a.day.localeCompare(b.day) || first(a) - first(b))) {
+    const c = out.get(l.vesselId);
+    if (!c) continue;
+    if (l.kind === "clean") {
+      out.set(l.vesselId, { since: 0, flavorId: null, dirty: false });
+      continue;
+    }
+    if (brewed.has(`${l.day}|${l.vesselId}`)) continue;
+    brewed.add(`${l.day}|${l.vesselId}`);
+    const changed = c.flavorId !== null && c.flavorId !== l.flavorId;
+    const fresh = changed || c.dirty;
+    out.set(l.vesselId, { since: fresh ? 1 : c.since + 1, flavorId: l.flavorId, dirty: false, atLeast: !fresh && c.atLeast });
+  }
+  return out;
+}
+
+/** Due for cleaning whatever goes in next: its batches are up, or it is marked as needing it. */
+export const cleaningDue = (c: Cleaning, s: PlanSettings) => c.dirty || c.since >= s.cleanEvery;
+/** Whether a fermenter is cleaned before a brew of a flavor: when it is due, and when the brew changes its flavor. */
+export const cleanBefore = (c: Cleaning, flavorId: string, s: PlanSettings) => cleaningDue(c, s) || (c.flavorId !== null && c.flavorId !== flavorId);
+
+/** A fermenter's usual flavor (settings.tankUsual); none for a tank kept for one flavor outright. */
+export const usualFlavor = (v: Pick<PlanVessel, "id" | "kind">, s: PlanSettings): string | null =>
+  v.kind === "fermenter" && !s.tankFlavors[v.id] ? s.tankUsual[v.id] ?? null : null;
+
 /** A tank kept for a flavor: set aside for it in the settings (own), or saved for more of it after a short run. */
 export type Kept = { flavorId: string; own: boolean; count: number };
 
@@ -517,11 +598,14 @@ export type Kept = { flavorId: string; own: boolean; count: number };
  * The flavor a tank is kept for, if any: the one it is set aside for; or else the one it has
  * had fewer times in a row than the settings ask, while more of that flavor is coming. A
  * fermenter holding another flavor's starter has been moved on by hand and isn't held to its run.
+ * Nor is one standing on a flavor other than its usual one: that one goes back to its own.
  */
 function keptFor(v: PlanVessel, run: TankRun | undefined, s: PlanSettings, coming: (flavorId: string) => boolean, starterOf: string | null = null): Kept | null {
   const own = s.tankFlavors[v.id];
   if (own) return { flavorId: own, own: true, count: 0 };
   if (!run || run.count >= s.batchesInARow || !coming(run.flavorId)) return null;
+  const usual = usualFlavor(v, s);
+  if (usual && usual !== run.flavorId) return null;
   if (starterOf && starterOf !== run.flavorId) return null;
   return { flavorId: run.flavorId, own: false, count: run.count };
 }
@@ -585,6 +669,16 @@ export function keptTanks(brewDay: string, inputs: PlanInputs, s: PlanSettings, 
  * short of its batches of it in a row while more of it is coming. A batch keeps its
  * starter's share, so a tank short of starter brews a smaller batch. Notes say why a flavor
  * that is due got nothing, and why a batch is held.
+ *
+ * A fermenter with a usual flavor (owner, 2026-12-11) is that flavor's first tank, and waits
+ * for it in a cycle it is due. Another flavor goes into it only in a cycle its own isn't
+ * due. Changing a fermenter's flavor means cleaning it, an hour or more, so of such tanks
+ * the other flavor takes one that is cleaned before its next brew anyway (its batches since
+ * the last cleaning are up, or it is clean, or it stands on another flavor already), then
+ * the one with the most batches since its cleaning, then the one whose usual flavor has the
+ * most stock. Making the other flavor wait for a tank's cleaning saved no cleaning over
+ * twenty weeks of prod's forecast (2026-12-11) and ran the small flavors short, and brewing
+ * it early to meet one changed nothing, so neither is done.
  */
 function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[], newId: () => string): Proposal {
   const days = cycleDays(brewDay, s);
@@ -616,6 +710,20 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   const keptOf = (v: PlanVessel) => {
     const t = tanks.get(v.id);
     return keptFor(v, brewRuns.get(v.id), s, coming, t && t.starter > 0 ? t.flavorId : null);
+  };
+  // Cleaning, and each tank's usual flavor (owner, 2026-12-11). A usual flavor no longer
+  // planned, retired or without a Brew recipe, holds no tank.
+  const cleaning = cleaningOn(brewDay, inputs, earlier);
+  const usualOf = (v: PlanVessel) => {
+    const u = usualFlavor(v, s);
+    return u && name.has(u) ? u : null;
+  };
+  const sinceOf = (v: PlanVessel) => cleaning.get(v.id)?.since ?? 0;
+  // Cleaned before its next brew whatever goes in, so another flavor costs no cleaning now:
+  // due for it, or clean and empty, or standing on a flavor other than its usual one.
+  const openTo = (v: PlanVessel) => {
+    const c = cleaning.get(v.id);
+    return !c || cleaningDue(c, s) || c.flavorId === null || c.flavorId !== usualOf(v);
   };
   const takes = (v: PlanVessel, flavorId: string) => {
     const k = keptOf(v);
@@ -705,7 +813,12 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
   // the tank to neither (review, 2026-12-10: FV1 set aside for Sunbreak and still holding
   // Bonfire starter brewed nothing with both due).
   const keptForIt = (v: PlanVessel, flavorId: string) => (keptOf(v)?.flavorId === flavorId ? 0 : 1);
+  // A tank's usual flavor always comes home to it, and in a cycle that flavor is due the
+  // tank waits for it, whatever starter it holds.
   const savedForAnother = (v: PlanVessel, flavorId: string) => {
+    const u = usualOf(v);
+    if (u === flavorId) return false;
+    if (u && due(u, v) && takes(v, u)) return true;
     const t = tanks.get(v.id)!;
     return t.starter > 0 && !!t.flavorId && t.flavorId !== flavorId && due(t.flavorId, v) && takes(v, t.flavorId);
   };
@@ -713,6 +826,19 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
     const t = tanks.get(v.id)!;
     return t.starter <= 0 ? 1 : t.flavorId === flavorId ? 0 : 2;
   };
+  // A flavor's own tank first; then one already holding its starter, which changes nothing;
+  // then a tank with no usual flavor; and last another flavor's tank.
+  const mine = (v: PlanVessel, flavorId: string) => (usualOf(v) === flavorId ? 0 : 1);
+  const onIt = (v: PlanVessel, flavorId: string) => (rank(v, flavorId) === 0 ? 0 : 1);
+  const anothers = (v: PlanVessel, flavorId: string) => {
+    const u = usualOf(v);
+    return u && u !== flavorId ? 1 : 0;
+  };
+  // Of other flavors' tanks: one cleaned anyway before one that isn't, then the one with the
+  // most batches since its cleaning, then the one whose usual flavor has the most weeks of stock.
+  const nearestCleaning = (a: PlanVessel, b: PlanVessel, flavorId: string) =>
+    !anothers(a, flavorId) || !anothers(b, flavorId) ? 0
+      : (openTo(a) ? 0 : 1) - (openTo(b) ? 0 : 1) || sinceOf(b) - sinceOf(a) || mostFirst(coverOf(usualOf(a) ?? ""), coverOf(usualOf(b) ?? ""));
   // A starter that would be dumped: the one whose flavor has the most weeks of stock goes first.
   const starterCover = (v: PlanVessel) => {
     const t = tanks.get(v.id)!;
@@ -737,6 +863,10 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
         .filter((t) => takes(t, id) && !savedForAnother(t, id) && due(id, t))
         .sort((a, b) =>
           keptForIt(a, id) - keptForIt(b, id)
+          || mine(a, id) - mine(b, id)
+          || onIt(a, id) - onIt(b, id)
+          || anothers(a, id) - anothers(b, id)
+          || nearestCleaning(a, b, id)
           || rank(a, id) - rank(b, id)
           || (rank(a, id) === 2 ? mostFirst(starterCover(a), starterCover(b)) : 0)
           || early(a, id) - early(b, id)
@@ -766,6 +896,9 @@ function chooseBrews(brewDay: string, inputs: PlanInputs, s: PlanSettings, earli
         : `${f.name} is due, but the canning days and the fridge's half-barrels are full this cycle.`);
     } else if (open.length > 0 && !open.some((v) => takes(v, f.id))) {
       notes.push(`${f.name} is due, but the free fermenters are kept, ${listWords(open.map((v) => keptWords(v, keptOf(v)!, name)))}.`);
+    } else if (open.length > 0 && open.every((v) => !takes(v, f.id) || savedForAnother(v, f.id))) {
+      // Each free tank is kept, or waits for its own flavor, which is due and got no batch itself.
+      notes.push(`${f.name} is due, but each free fermenter waits for its own flavor.`);
     } else {
       notes.push(`${f.name} is due, but no fermenter is free on ${WEEKDAY_NAMES[weekdayOf(brewDay)]}.`);
     }
@@ -892,10 +1025,36 @@ export function followThrough(brewDay: string, brews: PlanLine[], inputs: PlanIn
   return lines;
 }
 
-/** A cycle's proposal: its brews, and the drains, canning and kegging that follow from them. */
+/**
+ * A cycle's brews with the cleaning each needs listed just ahead of it (owner, 2026-12-11:
+ * "We should do it anyway every 4th batch or so"): a fermenter is cleaned on the brew day
+ * before a brew that changes its flavor, when its batches since the last cleaning are up,
+ * and when it is marked as needing it. The floor drains a tank, cleans it and brews into it
+ * in one day, so the cleaning goes on the brew's own day.
+ */
+export function withCleaning(brewDay: string, brews: PlanLine[], inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[], newId: () => string): PlanLine[] {
+  const cleaning = cleaningOn(brewDay, inputs, earlier);
+  const seen = new Set<string>();
+  const out: PlanLine[] = [];
+  for (const b of brews) {
+    if (b.kind !== "brew") continue;
+    const c = cleaning.get(b.vesselId);
+    if (c && !seen.has(b.vesselId) && cleanBefore(c, b.flavorId, s)) {
+      out.push({ id: newId(), day: b.day, kind: "clean", vesselId: b.vesselId, toVesselId: null, flavorId: b.flavorId, gallons: null, cases: null, sixtels: null, halfBarrels: null });
+    }
+    seen.add(b.vesselId);
+    out.push(b);
+  }
+  return out;
+}
+
+/** A cycle's proposal: its brews with their cleaning, and the drains, canning and kegging that follow from them. */
 export function proposeCycle(brewDay: string, inputs: PlanInputs, s: PlanSettings, earlier: PlanLine[], newId: () => string): Proposal {
   const brews = chooseBrews(brewDay, inputs, s, earlier, newId);
-  return { lines: [...brews.lines, ...followThrough(brewDay, brews.lines, inputs, s, earlier, newId)], notes: brews.notes };
+  return {
+    lines: [...withCleaning(brewDay, brews.lines, inputs, s, earlier, newId), ...followThrough(brewDay, brews.lines, inputs, s, earlier, newId)],
+    notes: brews.notes,
+  };
 }
 
 /** Proposals for the cycles in order, each seeing the lines before it; saved lines stand where there are any. */
@@ -969,6 +1128,32 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
     }
   }
 
+  // Cleaning (owner, 2026-12-11): each brew that needs its fermenter cleaned first, and why;
+  // and one that needs it with no cleaning listed.
+  const cleaning = cleaningOn(brewDay, inputs, earlier);
+  const cleanedFirst = new Set(lines.filter((l) => l.kind === "clean" && l.day <= days.brew).map((l) => l.vesselId));
+  for (const [id, b] of Array.from(batches.entries())) {
+    const tank = v.get(id)!;
+    const c = cleaning.get(id);
+    if (!c || !cleanBefore(c, b.flavorId, s)) continue;
+    const now = flavor.get(b.flavorId) ?? "this flavor";
+    const changes = c.flavorId !== null && c.flavorId !== b.flavorId;
+    const count = c.atLeast
+      ? `at least ${COUNT_WORDS[c.since] ?? c.since} ${c.since === 1 ? "batch" : "batches"}, with no cleaning on record`
+      : `${COUNT_WORDS[c.since] ?? c.since} ${c.since === 1 ? "batch" : "batches"} since its last cleaning`;
+    const why = changes ? `it changes from ${flavor.get(c.flavorId ?? "") ?? "another flavor"} to ${now}${c.since > 0 ? `, ${count}` : ""}`
+      : c.dirty ? "it is marked as needing cleaning"
+        : `it has had ${count}`;
+    if (!cleanedFirst.has(id)) {
+      notes.push(`${tank.name} isn't cleaned before this brew, though ${why}.`);
+      continue;
+    }
+    // On its own flavor the plan counts on the starter still being there for the batch.
+    const t = tanks.get(id);
+    const aside = !changes && t && t.starter > 1 ? ` Its ${now} starter, about ${gal(t.starter)} gal, is set aside for the cleaning and goes back in.` : "";
+    notes.push(`${tank.name} is cleaned before this brew: ${why}.${aside}`);
+  }
+
   // Tanks kept for a flavor (owner, 2026-12-09): one set aside for a flavor takes no other,
   // and one cut short of its batches in a row says so, and why when the plan does it.
   const standing = standings(brewDay, inputs, s, earlier);
@@ -989,6 +1174,8 @@ export function cycleChecks(brewDay: string, lines: PlanLine[], inputs: PlanInpu
     }
     const run = runsOn[l.kind].get(into.id);
     if (own || !run || run.flavorId === l.flavorId || run.count >= s.batchesInARow) continue;
+    // A fermenter going back to its usual flavor after another's batch is doing what it is set to.
+    if (usualFlavor(into, s) === l.flavorId) continue;
     // A fermenter holding another flavor's starter was moved on by hand already.
     const t = l.kind === "brew" ? tanks.get(into.id) : undefined;
     if (t && t.starter > 0 && t.flavorId !== run.flavorId) continue;
@@ -1077,6 +1264,7 @@ function cycleProblems(brewDay: string, lines: PlanLine[], inputs: PlanInputs, s
       }
     }
     if (l.kind === "can" && from?.kind !== "brite" && from?.kind !== "fridge") out.push(`Canning from ${name(l.vesselId)}, which is neither a brite nor the fridge.`);
+    if (l.kind === "clean" && from?.kind !== "fermenter" && from?.kind !== "brite") out.push(`A cleaning of ${name(l.vesselId)}, which is neither a fermenter nor a brite.`);
   }
   for (const [id, u] of Array.from(intoBrite.entries())) {
     const t = v.get(id)!;

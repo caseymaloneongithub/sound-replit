@@ -102,6 +102,87 @@ export const VESSEL_STATUS_LABELS: Record<VesselStatus, string> = {
 };
 
 /**
+ * Batches since a tank was last cleaned (owner, 2026-12-11: "cleaning a fermenter probably
+ * takes an hour, maybe 90 minutes, so we want to minimize that. We should do it anyway every
+ * 4th batch or so. We might want to display how many batches have gone in since cleaning").
+ *
+ * A cleaning is on record from the day a tank is marked clean (vessels.cleaned_at). A tank
+ * changes flavor only by being cleaned ("When we change flavors, the starter will get dumped
+ * or removed", 2026-12-02), so where the flavor has changed since the last cleaning on record,
+ * or none is on record, the count runs from that change; and with neither, from the first
+ * batch the map has.
+ */
+export type CleanCount = {
+  /** Batches since the tank was last cleaned, counting one in it now. */
+  batches: number;
+  /** What they are counted from: a cleaning on record, a change of flavor, or the first batch on record. */
+  from: "cleaned" | "flavor" | "record";
+  /** When that was, as an ISO time; null with nothing on record. */
+  since: string | null;
+};
+
+/**
+ * One tank's count, from the batches it has held, oldest first, and its last cleaning on
+ * record. A fill that starts while one of the same flavor is still in the tank is part of
+ * that batch; one that starts as the last ends, as a brew on its starter does, is the next
+ * (the rule tankRunsFromFills uses, shared/production-plan.ts). Times are milliseconds.
+ *
+ * A batch dated up to CLEANED_GRACE_DAYS before the cleaning, and still in the tank after
+ * it, counts as brewed after it. A tank can't be brewed into, drained and cleaned that fast,
+ * so the two were recorded out of order: the brew checked off for the day before, or the
+ * cleaning's day typed. What a drained batch left in the tank through a cleaning began well
+ * before that, and isn't counted; nor is a batch that had left the tank when it was cleaned.
+ */
+export const CLEANED_GRACE_DAYS = 2;
+export function countSinceCleaning(fills: { flavorId: string; filledMs: number; emptiedMs: number | null }[], cleanedMs: number | null): CleanCount {
+  const batches: { flavorId: string; startMs: number; endMs: number }[] = [];
+  for (const f of fills) {
+    const last = batches[batches.length - 1];
+    const until = f.emptiedMs ?? Infinity;
+    if (last && last.flavorId === f.flavorId && f.filledMs < last.endMs) {
+      last.endMs = Math.max(last.endMs, until);
+      continue;
+    }
+    batches.push({ flavorId: f.flavorId, startMs: f.filledMs, endMs: until });
+  }
+  const iso = (ms: number) => new Date(ms).toISOString();
+  if (cleanedMs !== null) {
+    const graceFrom = cleanedMs - CLEANED_GRACE_DAYS * 86_400_000;
+    const after = batches.filter((b) => b.startMs >= cleanedMs || (b.startMs >= graceFrom && b.endMs > cleanedMs));
+    if (after.every((b) => b.flavorId === after[0].flavorId)) return { batches: after.length, from: "cleaned", since: iso(cleanedMs) };
+  }
+  if (!batches.length) return { batches: 0, from: "record", since: null };
+  let first = batches.length - 1;
+  while (first > 0 && batches[first - 1].flavorId === batches[first].flavorId) first--;
+  return { batches: batches.length - first, from: first > 0 ? "flavor" : "record", since: iso(batches[first].startMs) };
+}
+
+/**
+ * A tank's count as the map and the production plan show it. An empty tank marked clean
+ * has had no batch since, whatever its dates say.
+ */
+export function tankCleanCount(
+  tank: { status: string | null; cleanedMs: number | null; statusMs: number | null; holding: boolean },
+  fills: { flavorId: string; filledMs: number; emptiedMs: number | null }[],
+): CleanCount {
+  if (!tank.holding && tank.status === "clean") {
+    const at = tank.cleanedMs ?? tank.statusMs;
+    return { batches: 0, from: "cleaned", since: at === null ? null : new Date(at).toISOString() };
+  }
+  return countSinceCleaning(fills, tank.cleanedMs);
+}
+
+/**
+ * "No batches since cleaning", "1 batch since cleaning", "3 batches since cleaning". With
+ * no cleaning on record the count is of every batch on record, so it is at least that many:
+ * "3+ batches since cleaning".
+ */
+export const cleanCountWord = (c: CleanCount) =>
+  c.from === "record"
+    ? c.batches === 0 ? "No batches yet" : `${c.batches}+ batches since cleaning`
+    : `${c.batches === 0 ? "No batches" : c.batches === 1 ? "1 batch" : `${c.batches} batches`} since cleaning`;
+
+/**
  * What a tank is left as when a batch moves on or comes out. "batch" keeps what remains as
  * the batch it was; the others end the batch and set the tank's status. Left out, what
  * remains stays a batch, and a tank left with nothing needs cleaning.
@@ -217,6 +298,12 @@ export const vesselUpdateSchema = z.object({
   shape: z.enum(VESSEL_SHAPES).nullable().optional(),
   notes: note.optional(),
   isActive: z.boolean().optional(),
+  /**
+   * The brewery's calendar day, YYYY-MM-DD, the tank was last cleaned: a cleaning the map never
+   * saw, put on record. It counts from the start of that day, so a batch brewed the same day
+   * comes after it. Null takes the cleaning off the record.
+   */
+  cleanedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a day").nullable().optional(),
 });
 export type VesselUpdate = z.infer<typeof vesselUpdateSchema>;
 
@@ -279,12 +366,18 @@ export type TankMapVessel = {
   starterGal: number | null;
   /** When the status was set. */
   statusAt: string | null;
+  /** The last cleaning on record, as an ISO time; null with none, and for the fridge. */
+  cleanedAt: string | null;
+  /** Batches since it was cleaned; null for the fridge. */
+  sinceCleaning: CleanCount | null;
   /** What is in it now: at most one fill in a tank, any number in the fridge. */
   fills: TankMapFill[];
 };
 
 export type TankMapData = {
   vessels: TankMapVessel[];
+  /** Batches a fermenter takes between cleanings, from the production plan's settings. */
+  cleanEvery: number;
   flavors: { id: string; name: string; isActive: boolean }[];
   /** The latest fills, open and closed, newest activity first. */
   recent: TankMapFill[];
