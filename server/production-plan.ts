@@ -129,8 +129,14 @@ async function loadInputs(): Promise<PlanInputs> {
   // Hummingbrew for 1/6 barrels and used as starter for other flavors"). Counted as three more
   // fermenters, the plan would brew 45 gal batches of whatever is due and book a brite for
   // each. What is in one isn't counted as stock on its way either: it may be kegged, or it
-  // may be poured into another tank as starter, where that batch already counts it.
+  // may be poured into another tank as starter, where that batch already counts it. The one
+  // exception is a flavor set as brewed in the pots (settings.potFlavors), whose fermenters
+  // they are: what the pots hold goes along as potBatches, and the page counts those.
   const isPot = (v: (typeof vesselRows)[number]) => isSmallPot({ kind: v.kind, capacityGal: num(v.capacityGal) });
+  const potBatches = vesselRows.filter(isPot).flatMap((v) => {
+    const fill = openFills.find((f) => f.vesselId === v.id);
+    return fill ? [{ pot: v.name, capacityGal: num(v.capacityGal), flavorId: fill.flavorId, gallons: num(fill.volumeGal) ?? 0 }] : [];
+  });
   const planVessels: PlanVessel[] = vesselRows.filter((v) => !isPot(v)).map((v) => {
     const open = openFills.filter((f) => f.vesselId === v.id);
     const kind = v.kind as PlanVessel["kind"];
@@ -153,11 +159,15 @@ async function loadInputs(): Promise<PlanInputs> {
     };
   });
 
+  // The kegs in the fridge, by size. Half-barrels take its room and become cases or sixtels;
+  // sixtels, kegged from a fermenter or a pot, wait there to go on sale. Both count as stock.
   const fridgeIds = new Set(vesselRows.filter((v) => v.kind === "fridge").map((v) => v.id));
   const fridgeHalfBarrels: Record<string, number> = {};
+  const fridgeSixtels: Record<string, number> = {};
   for (const f of openFills) {
-    if (!fridgeIds.has(f.vesselId) || f.kegSize === "sixth") continue;
-    fridgeHalfBarrels[f.flavorId] = (fridgeHalfBarrels[f.flavorId] ?? 0) + (f.kegs ?? 0);
+    if (!fridgeIds.has(f.vesselId)) continue;
+    const kegs = f.kegSize === "sixth" ? fridgeSixtels : fridgeHalfBarrels;
+    kegs[f.flavorId] = (kegs[f.flavorId] ?? 0) + (f.kegs ?? 0);
   }
 
   const stock: PlanInputs["stock"] = {};
@@ -184,7 +194,9 @@ async function loadInputs(): Promise<PlanInputs> {
     flavors: (flavorRows.rows as any[]).map((r) => ({ id: r.id, name: r.name })),
     vessels: planVessels,
     smallPots: vesselRows.filter(isPot).map((v) => v.name),
+    potBatches,
     fridgeHalfBarrels,
+    fridgeSixtels,
     stock,
     history,
     historyFrom,

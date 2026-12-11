@@ -8,6 +8,9 @@
  * can and keg lines the page proposes and the admin can change, save, and deploy as tasks on
  * the tank map's checklists. Changing a brew redoes the lines that follow from it. Nothing
  * reaches the floor until a cycle is deployed. The arithmetic is shared/production-plan.ts.
+ *
+ * A flavor set as brewed in the small pots (under Tanks and flavors) gets no brew from the
+ * plan; its forecast and stock rows stay, marked "Small pots".
  */
 import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -68,6 +71,10 @@ const KIND_WORDS: Record<PlanLineKind, string> = { brew: "Brew", drain: "Drain",
 /** "Tuesday and Wednesday", or "Monday, Tuesday and Wednesday". */
 const listWords = (xs: string[]) => (xs.length <= 2 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const newLineId = () => crypto.randomUUID();
+/** The flavors set as brewed in the small pots (owner, 2026-12-10), by name: the plan proposes no brew of them. */
+const potFlavorNames = (inputs: PlanInputs, s: PlanSettings) => inputs.flavors.filter((f) => s.potFlavors.includes(f.id)).map((f) => f.name);
+/** Under a flavor's name in a table, when it is one brewed in the small pots. */
+const PotTag = ({ on }: { on: boolean }) => (on ? <div className="text-xs font-normal text-muted-foreground">Small pots</div> : null);
 
 export default function AdminProductionPlan() {
   const { toast } = useToast();
@@ -267,6 +274,9 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
     if (choice.startsWith("usual:")) tankUsual[vesselId] = choice.slice(6);
     set({ tankFlavors, tankUsual });
   };
+  // A flavor brewed in the small pots, or not (owner, 2026-12-10: the pots are "used mostly for brewing Hummingbrew").
+  const togglePot = (flavorId: string) =>
+    set({ potFlavors: s.potFlavors.includes(flavorId) ? s.potFlavors.filter((x) => x !== flavorId) : [...s.potFlavors, flavorId] });
   const weekdaySelect = (id: string, value: number, pick: (n: number) => void) => (
     <Select value={String(value)} onValueChange={(v) => pick(Number(v))}>
       <SelectTrigger id={id} className="h-9 w-40" data-testid={`select-${id}`}><SelectValue /></SelectTrigger>
@@ -363,6 +373,8 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
               const saved = keptNow.get(v.id);
               const count = v.kind === "fermenter" ? v.cleaning : null;
               const cleanNext = !!count && (count.batches >= s.cleanEvery || v.needsCleaning);
+              // Set to a flavor the plan leaves to the small pots: nothing is planned for a tank kept for it.
+              const potSet = [only, usual].find((id) => !!id && s.potFlavors.includes(id));
               return (
                 <div key={v.id} className="space-y-1" data-testid={`tank-${v.name}`}>
                   <Label htmlFor={`kept-${v.id}`} className="text-sm">{v.name}</Label>
@@ -392,6 +404,11 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
                       {cleanCountWord(count)}{cleanNext ? ": cleaned before its next brew" : ""}
                     </p>
                   )}
+                  {potSet && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400" data-testid={`text-pot-tank-${v.name}`}>
+                      {flavorName(potSet) ?? "Its flavor"} is brewed in the small pots, so the plan {only ? "puts nothing in this tank" : "gives this tank to any flavor"}.
+                    </p>
+                  )}
                 </div>
               );
             })}
@@ -401,6 +418,24 @@ function SettingsCard({ settings: s, inputs, onChange, ...buttons }: SettingsBut
               {potList} {pots.length === 1 ? "is a small pot and is" : "are small pots and are"} left out of the plan: a batch that size has no brite or canning day of its own.
               Add {pots.length === 1 ? "its" : "their"} brews on the tank map.
             </p>
+          )}
+          {(pots.length > 0 || s.potFlavors.length > 0) && (
+            <div className="max-w-3xl space-y-1.5" data-testid="plan-pot-flavors">
+              <Label className="text-sm">Flavors brewed in the small pots</Label>
+              <div className="flex flex-wrap gap-1.5">
+                {inputs.flavors.map((f) => {
+                  const on = s.potFlavors.includes(f.id);
+                  return (
+                    <Button key={f.id} type="button" size="sm" variant={on ? "default" : "outline"} className="h-9 px-2.5" aria-pressed={on} onClick={() => togglePot(f.id)} data-testid={`pot-flavor-${f.name}`}>
+                      {f.name}
+                    </Button>
+                  );
+                })}
+              </div>
+              <p className="text-sm text-muted-foreground">
+                A flavor picked here gets no brew in the fermenters from the plan. Its forecast and its stock still show, counting what the pots hold of it, and a cycle says when it is due.
+              </p>
+            </div>
           )}
         </div>
       </CardContent>
@@ -454,7 +489,7 @@ function ForecastCard({ inputs, settings: s, onChange, ...buttons }: SettingsBut
                 const then = later ? weekDemand(f.id, later, inputs, s) : null;
                 return (
                   <tr key={f.id} className="border-b last:border-0" data-testid={`forecast-row-${f.id}`}>
-                    <td className="py-2 pr-3 font-medium">{f.name}</td>
+                    <td className="py-2 pr-3 font-medium">{f.name}<PotTag on={s.potFlavors.includes(f.id)} /></td>
                     <td className="py-2 pr-3 tabular-nums text-muted-foreground">{one(hist.cases)} cases, {one(hist.sixtels)} sixtels</td>
                     <td className="py-2 pr-3">
                       <div className="flex items-center gap-1.5">
@@ -491,6 +526,8 @@ function CapacityCard({ inputs, settings: s }: { inputs: PlanInputs; settings: P
   const passes = weeks.find((w) => w.gallons > cap.least.gallons) ?? null;
   const fermenters = inputs.vessels.filter((v) => v.kind === "fermenter").length;
   const brites = inputs.vessels.filter((v) => v.kind === "brite").length;
+  // Brewed in the small pots, so no part of what the fermenters' week has to make.
+  const inPots = potFlavorNames(inputs, s);
   const from: Record<CapacityLimit["by"], string> = {
     fermenters: `${fermenters} fermenters filled to ${Math.round(s.fillShare * 100)}%, ${Math.round(s.starterShare * 100)}% kept back as starter`,
     tea: "the most tea a brew day brews",
@@ -508,6 +545,7 @@ function CapacityCard({ inputs, settings: s }: { inputs: PlanInputs; settings: P
             {passes
               ? `It passes what a week can make in the week of ${dayWord(passes.monday, "MMM d, yyyy")}.`
               : "It stays under what a week can make for the next year."}
+            {inPots.length > 0 && ` ${listWords(inPots)} ${inPots.length === 1 ? "is" : "are"} brewed in the small pots and ${inPots.length === 1 ? "isn't" : "aren't"} counted here.`}
           </p>
         </div>
         <div className="overflow-x-auto">
@@ -539,6 +577,7 @@ const STATUS_STYLE: Record<string, string> = {
 
 function ProjectionCard({ inputs, settings: s, projection }: { inputs: PlanInputs; settings: PlanSettings; projection: ReturnType<typeof projectStock> }) {
   const weeks = projection[0]?.weeks ?? [];
+  const inPots = potFlavorNames(inputs, s);
   return (
     <Card data-testid="card-plan-projection">
       <CardContent className="space-y-3 p-5">
@@ -546,6 +585,7 @@ function ProjectionCard({ inputs, settings: s, projection }: { inputs: PlanInput
           <h2 className="text-lg font-semibold">Stock, week by week</h2>
           <p className="text-sm text-muted-foreground">
             Weeks of stock at the end of each week: what's packaged and in the fridge, plus what's in the tanks and the cycles below once canned or kegged, less the forecast.
+            {inPots.length > 0 && ` ${listWords(inPots)} ${inPots.length === 1 ? "is" : "are"} brewed in the small pots: the plan adds no brews, so ${inPots.length === 1 ? "its" : "their"} stock runs down from what's on hand and what the pots hold now.`}
           </p>
           <div className="mt-2 flex flex-wrap gap-2 text-xs">
             <span className={`rounded px-2 py-0.5 ${STATUS_STYLE.out}`}>Out</span>
@@ -566,7 +606,7 @@ function ProjectionCard({ inputs, settings: s, projection }: { inputs: PlanInput
             <tbody>
               {projection.map((f) => (
                 <tr key={f.flavorId} className="border-b last:border-0" data-testid={`projection-row-${f.flavorId}`}>
-                  <td className="py-1.5 pr-3 font-medium">{f.name}</td>
+                  <td className="py-1.5 pr-3 font-medium">{f.name}<PotTag on={s.potFlavors.includes(f.flavorId)} /></td>
                   <td className="py-1.5 pr-3 tabular-nums text-muted-foreground">{galWord(Math.max(0, f.weeks[0]?.start ?? 0))}</td>
                   {f.weeks.map((w) => (
                     <td key={w.monday} className="px-0.5 py-1">
