@@ -354,6 +354,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   //    cancelling, returning a deposit, an order's items and buying labels stay isAdmin.
   // The same day a wholesale invoice came back to read and print (owner: "Let's allow staff
   // to view and print wholesale invoices"): only its GET, by isStaffOrOwningWholesaleCustomer.
+  // And the tank map's vessels (owner: "let's let staff modify what is in the tanks and
+  // fridge on tank map"): filling one, correcting, moving and emptying what it holds, kegs
+  // to sale stock, removing a mistaken entry and an empty tank's status are isStaffOrAdmin
+  // again (server/tank-map.ts). Adding a task, a batch's readings and a vessel's name, size
+  // and cleaning day stay isAdmin.
   // Every other staff page and action is isAdmin. An admin impersonating keeps an admin's
   // reach.
   const isStaffLogin = (req: any) => (req.originalUser || req.user)?.role === 'staff';

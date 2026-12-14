@@ -462,7 +462,9 @@ export function registerFloorTaskRoutes(
     }
   });
 
-  // A task goes on a checklist. Staff can add one for work that wasn't planned.
+  // A task goes on a checklist: the owner's plan, so admin and up. (A staff login could add
+  // one for work that wasn't planned until 2026-12-10. On 2026-12-14 the owner gave staff
+  // back what is in the vessels, server/tank-map.ts, and not this.)
   app.post("/api/floor/tasks", isAuthenticated, isAdmin, async (req: any, res) => {
     const parsed = taskFieldsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Check the task" });

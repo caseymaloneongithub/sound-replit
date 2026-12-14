@@ -1,7 +1,15 @@
 /**
  * The tank map (owner, 2026-11-16; the words are in shared/tank-map.ts). Staff and
- * admins read it and record what went in, what moved on and what came out; renaming a
- * vessel or changing its size is admin-and-up.
+ * admins read it and record what is in a vessel: what went in, what moved on, what came
+ * out, and what an empty tank is good for. Renaming a vessel or changing its size is
+ * admin-and-up.
+ *
+ * A staff login had only the checklist from 2026-12-10 (owner: "Staff should really only
+ * be able to check off tasks on the tank map") until the owner gave the vessels back on
+ * 2026-12-14: "let's let staff modify what is in the tanks and fridge on tank map." So
+ * the routes that change a fill or an empty tank's status are isStaffOrAdmin again. A
+ * batch's readings are not what is in a tank, and with a vessel's settings they stay an
+ * admin's, as does adding a task to a checklist (server/floor-tasks.ts).
  *
  * One rule keeps the map honest: a fermenter or brite tank holds one fill at a time,
  * while the fridge holds any number, each a count of kegs of one size. A move closes
@@ -526,7 +534,7 @@ export function registerTankMapRoutes(
   });
 
   // Something went into a vessel.
-  app.post("/api/tank-map/vessels/:id/fills", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.post("/api/tank-map/vessels/:id/fills", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     const parsed = fillInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     try {
@@ -538,7 +546,7 @@ export function registerTankMapRoutes(
   });
 
   // Correct what was typed about something still in its vessel.
-  app.patch("/api/tank-map/fills/:id", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.patch("/api/tank-map/fills/:id", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     const parsed = fillUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     const body = parsed.data;
@@ -584,7 +592,7 @@ export function registerTankMapRoutes(
   });
 
   // Fermenter to brite, tank to fridge: the batch moves on.
-  app.post("/api/tank-map/fills/:id/move", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.post("/api/tank-map/fills/:id/move", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     const parsed = moveInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     try {
@@ -596,7 +604,7 @@ export function registerTankMapRoutes(
   });
 
   // Packaged, kegs out, dumped: the batch (or part of it) is gone.
-  app.post("/api/tank-map/fills/:id/empty", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.post("/api/tank-map/fills/:id/empty", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     const parsed = emptyInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     try {
@@ -608,7 +616,7 @@ export function registerTankMapRoutes(
   });
 
   // Kegs leave the fridge for sale stock, as sixtels; the inventory gains them.
-  app.post("/api/tank-map/fills/:id/to-sale", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.post("/api/tank-map/fills/:id/to-sale", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     const parsed = toSaleInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     try {
@@ -622,7 +630,7 @@ export function registerTankMapRoutes(
 
   // Entered by mistake: take an open fill off the map. If it came from a move, the
   // batch goes back where it was.
-  app.delete("/api/tank-map/fills/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.delete("/api/tank-map/fills/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       await db.transaction(async (tx) => {
         await lockTankMap(tx);
@@ -669,7 +677,8 @@ export function registerTankMapRoutes(
     }
   });
 
-  // A reading on a batch: pH, sugar, or both.
+  // A reading on a batch: pH, sugar, or both. An admin takes and removes them: a reading
+  // is not what is in a tank, which is what the owner gave back to staff on 2026-12-14.
   app.post("/api/tank-map/fills/:id/readings", isAuthenticated, isAdmin, async (req: any, res) => {
     const parsed = readingInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
@@ -703,7 +712,7 @@ export function registerTankMapRoutes(
   });
 
   // What an empty tank is good for: clean, holding a flavor's starter, or to be cleaned.
-  app.patch("/api/tank-map/vessels/:id/status", isAuthenticated, isAdmin, async (req, res) => {
+  app.patch("/api/tank-map/vessels/:id/status", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     const parsed = vesselStatusSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ message: firstIssue(parsed.error) });
     const body = parsed.data;

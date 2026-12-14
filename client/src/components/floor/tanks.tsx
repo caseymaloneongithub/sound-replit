@@ -799,6 +799,10 @@ function FillDetails({ fill, vessel }: { fill: TankMapFill; vessel: TankMapVesse
 export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel | null; data: TankMapData; onClose: () => void }) {
   const { toast } = useToast();
   const { user } = useAuth();
+  // What a vessel holds is the staff's to record as well as an admin's (owner, 2026-12-14:
+  // "let's let staff modify what is in the tanks and fridge on tank map"; from 2026-12-10
+  // until then a staff login only looked). A vessel's settings and a batch's readings stay
+  // an admin's.
   const isElevated = user?.role === "admin" || user?.role === "super_admin";
   const [mode, setMode] = useState<Mode>("view");
   const [target, setTarget] = useState<TankMapFill | null>(null);
@@ -911,12 +915,8 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
             onSubmit={(body) => act.mutate({ method: "PATCH", url: `/api/tank-map/vessels/${vessel.id}`, body, done: "Vessel saved" })} />
         )}
 
-        {/* A staff login only looks: its part is the checklist (owner, 2026-12-10). */}
-        {!isFridge && !tankFill && !isElevated && (
-          <p className="text-sm text-muted-foreground" data-testid="text-staff-empty">{vessel.name} is empty. Its tasks are on the checklist.</p>
-        )}
         {/* A tank: one thing at a time. Empty, it says what it is good for, and can be filled. */}
-        {!isFridge && !tankFill && mode !== "fill" && isElevated && (
+        {!isFridge && !tankFill && mode !== "fill" && (
           <div className="space-y-4">
             <StatusControl key={`${vessel.id}-${vessel.status ?? "none"}-${vessel.starterFlavorId ?? ""}`} vessel={vessel} flavors={data.flavors} pending={pending}
               onSet={(body, done) => act.mutate({ method: "PATCH", url: `/api/tank-map/vessels/${vessel.id}/status`, body, done })} />
@@ -934,7 +934,7 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
         {!isFridge && tankFill && mode === "view" && (
           <div className="space-y-3">
             <FillDetails fill={tankFill} vessel={vessel} />
-            {isElevated && fillActions(tankFill)}
+            {fillActions(tankFill)}
             <div className="space-y-2 rounded-lg border p-3" data-testid="batch-readings">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Readings</div>
@@ -955,10 +955,10 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
             {vessel.fills.map((f) => (
               <div key={f.id} className="space-y-2">
                 <FillDetails fill={f} vessel={vessel} />
-                {isElevated && fillActions(f)}
+                {fillActions(f)}
               </div>
             ))}
-            {isElevated && <Button variant="outline" className={TOUCH} onClick={() => start("fill", null)} data-testid="button-add-kegs"><Plus className="mr-1.5 h-4 w-4" />Add kegs</Button>}
+            <Button variant="outline" className={TOUCH} onClick={() => start("fill", null)} data-testid="button-add-kegs"><Plus className="mr-1.5 h-4 w-4" />Add kegs</Button>
           </div>
         )}
         {isFridge && mode === "fill" && (
