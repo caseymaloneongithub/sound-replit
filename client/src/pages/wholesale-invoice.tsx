@@ -37,7 +37,11 @@ export default function WholesaleInvoice() {
   // the shared link would otherwise get the staff controls: the mode decides.
   const isAdmin = !isSharedLink && (user?.role === "admin" || user?.role === "super_admin");
 
-  const isStaff = !isSharedLink && (user?.role === "staff" || user?.role === "admin" || user?.role === "super_admin");
+  // A staff login views an invoice and prints it (owner, 2026-12-14: "Let's allow staff to
+  // view and print wholesale invoices"), and nothing else here. Its lines, the adjustments,
+  // the link to hand a customer, sending it and paying it are an admin's (owner,
+  // 2026-12-10: "I don't want staff doing anything with money"), and the server refuses them.
+  const isStaffLogin = !isSharedLink && user?.role === "staff";
 
   const invoiceKey = isSharedLink
     ? ["/api/invoice-link", orderId, linkParams.signature]
@@ -264,10 +268,11 @@ export default function WholesaleInvoice() {
   // Adjustments lock the moment money starts moving: paid, or an ACH debit in flight.
   const adjustmentsLocked = !!order.paidAt || (!!order.paymentInitiatedAt && !order.paymentFailedAt);
   // A shared link's server answer already says whether paying is on (paymentUrl);
-  // the logged-in views decide from the account and the order.
+  // the logged-in views decide from the account and the order. A staff login never
+  // starts a payment.
   const canPayNow = isSharedLink
     ? !!invoiceData.paymentUrl
-    : !!customer.allowOnlinePayment && !order.paidAt && !order.paymentInitiatedAt;
+    : !isStaffLogin && !!customer.allowOnlinePayment && !order.paidAt && !order.paymentInitiatedAt;
 
   return (
     <div className="min-h-screen bg-background">
@@ -280,13 +285,18 @@ export default function WholesaleInvoice() {
               onClick={() => {
                 // A real back button: return to wherever the invoice was opened from
                 // (Invoices list, Orders, delivery packet…). Role-based fallback only
-                // for direct links with no history.
+                // for direct links with no history, which is also a new tab: Wholesale
+                // Orders opens an invoice in one. A staff login has no Invoices list, so
+                // it goes back to Wholesale Orders.
                 if (window.history.length > 1) {
                   window.history.back();
                   return;
                 }
-                const isStaffOrAdmin = user?.role === 'admin' || user?.role === 'super_admin' || user?.role === 'staff';
-                setLocation(isStaffOrAdmin ? "/staff-portal/wholesale/invoices" : "/wholesale-customer/orders");
+                setLocation(
+                  isAdmin ? "/staff-portal/wholesale/invoices"
+                    : isStaffLogin ? "/staff-portal/wholesale/orders"
+                    : "/wholesale-customer/orders",
+                );
               }}
               data-testid="button-back"
             >
@@ -320,7 +330,7 @@ export default function WholesaleInvoice() {
                 )}
               </Button>
             )}
-            {isStaff && invoiceData.invoiceLink && (
+            {isAdmin && invoiceData.invoiceLink && (
               <Button onClick={copyInvoiceLink} variant="outline" data-testid="button-copy-link">
                 <Link2 className="mr-2 h-4 w-4" />
                 Copy link
@@ -480,7 +490,7 @@ export default function WholesaleInvoice() {
                       <td className="py-4">
                         <div className="font-medium flex items-center gap-1.5">
                           {item.product.name}
-                          {isStaff && !adjustmentsLocked && !isEditing && (
+                          {isAdmin && !adjustmentsLocked && !isEditing && (
                             <button
                               type="button"
                               className="print:hidden text-muted-foreground hover:text-foreground"
@@ -563,12 +573,12 @@ export default function WholesaleInvoice() {
                   <span>${subtotal.toFixed(2)}</span>
                 </div>
 
-                {/* Signed adjustments: pallet fees, damage credits. Customers see them
-                    read-only; staff can edit until payment starts. */}
+                {/* Signed adjustments: pallet fees, damage credits. Customers and a staff
+                    login see them read-only; an admin can edit until payment starts. */}
                 {(invoiceData.adjustments ?? []).map((a) => (
                   <div key={a.id} className="flex justify-between items-center text-muted-foreground" data-testid={`adjustment-${a.id}`}>
                     <span className="flex items-center gap-1">
-                      {isStaff && !adjustmentsLocked && (
+                      {isAdmin && !adjustmentsLocked && (
                         <button
                           type="button"
                           onClick={() => removeAdjustment.mutate(a.id)}
@@ -587,7 +597,7 @@ export default function WholesaleInvoice() {
                   </div>
                 ))}
 
-                {isStaff && !adjustmentsLocked && (
+                {isAdmin && !adjustmentsLocked && (
                   <div className="print:hidden flex items-center gap-2 pt-1">
                     <Input
                       value={adjLabel}

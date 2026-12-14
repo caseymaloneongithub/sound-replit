@@ -153,9 +153,10 @@ function Router() {
       {/* A shared invoice link (owner, 2026-10-29): the signature in the URL is the key, no login. */}
       <Route path="/invoice/:orderId/:signature/payment-success" component={WholesalePaymentSuccess} />
       <Route path="/invoice/:orderId/:signature" component={WholesaleInvoice} />
-      {/* Invoice pages remain accessible outside main navigation */}
+      {/* Invoice pages remain accessible outside main navigation. A staff login opens an
+          invoice to view and print it (owner, 2026-12-14); paying one is not a staff login's. */}
       <AdminProtectedRoute path="/wholesale/invoice/:id/payment-success" component={WholesalePaymentSuccess} />
-      <AdminProtectedRoute path="/wholesale/invoice/:id" component={WholesaleInvoice} />
+      <StaffProtectedRoute path="/wholesale/invoice/:id" component={WholesaleInvoice} />
       {/* A staff login has Retail Orders, Materials, Purchase Orders and Productions (owner,
           2026-12-14); what moves money on Retail Orders is an admin's, on the page and the server. */}
       <StaffProtectedRoute path="/retail/orders" component={RetailOrders} />

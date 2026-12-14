@@ -352,6 +352,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   //  - Retail Orders: the list, its counts, the keg deposits list and emailing a receipt.
   //    Nothing there that moves money or changes what an order is worth: refunds,
   //    cancelling, returning a deposit, an order's items and buying labels stay isAdmin.
+  // The same day a wholesale invoice came back to read and print (owner: "Let's allow staff
+  // to view and print wholesale invoices"): only its GET, by isStaffOrOwningWholesaleCustomer.
   // Every other staff page and action is isAdmin. An admin impersonating keeps an admin's
   // reach.
   const isStaffLogin = (req: any) => (req.originalUser || req.user)?.role === 'staff';
@@ -380,7 +382,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
    * `:id`. Invoice viewing and paying were staff-only, so a customer clicking "Pay Now"
    * on their own invoice got Access Denied — they could see an amount owed but had no
    * way to look at or settle it. Staff logins lost both on 2026-12-10 (owner: no money
-   * for staff).
+   * for staff); reading an invoice came back for them on 2026-12-14, through
+   * isStaffOrOwningWholesaleCustomer below. Paying one is still guarded here.
    */
   const isAdminOrOwningWholesaleCustomer = async (req: any, res: any, next: any) => {
     try {
@@ -407,6 +410,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Error verifying wholesale order ownership:", error);
       res.status(500).json({ message: "Error verifying access" });
     }
+  };
+
+  /**
+   * Reading one invoice: a staff login as well (owner, 2026-12-14: "Let's allow staff to
+   * view and print wholesale invoices"), besides an admin and the customer who owns the
+   * order. Only the read uses this. What changes an invoice or collects on it (its lines,
+   * adjustments, due date, sending it, marking it paid, paying it) stays isAdmin, or the
+   * guard above for paying.
+   */
+  const isStaffOrOwningWholesaleCustomer = async (req: any, res: any, next: any) => {
+    if (req.user?.role === 'staff') return next();
+    return isAdminOrOwningWholesaleCustomer(req, res, next);
   };
 
   /**
@@ -10262,7 +10277,7 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.get("/api/wholesale/orders/:id/invoice", isAuthenticated, isAdminOrOwningWholesaleCustomer, async (req, res) => {
+  app.get("/api/wholesale/orders/:id/invoice", isAuthenticated, isStaffOrOwningWholesaleCustomer, async (req, res) => {
     try {
       const orderDetails = await storage.getWholesaleOrderWithDetails(req.params.id);
       if (!orderDetails) {
@@ -10270,7 +10285,7 @@ If you have any questions, please don't hesitate to reach out!`,
       }
       const adjustments = await storage.getWholesaleOrderAdjustments(req.params.id);
       // Admins also get the link to hand to the customer (owner, 2026-10-29); the
-      // customer's own view has no use for it.
+      // customer's own view has no use for it, and a staff login views and prints only.
       const adminViewing = ['admin', 'super_admin'].includes((req as any).user?.role);
       res.json({ ...orderDetails, adjustments, ...(adminViewing ? { invoiceLink: wholesaleInvoiceLink(req.params.id) } : {}) });
     } catch (error: any) {

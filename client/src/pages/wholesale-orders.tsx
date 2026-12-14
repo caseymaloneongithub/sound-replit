@@ -93,8 +93,9 @@ export default function WholesaleOrders() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
   const showsRevenue = isAdmin;
-  // A staff login sets delivery days and moves an order forward, nothing else (owner,
-  // 2026-12-10): editing, invoices and deleting are an admin's.
+  // A staff login sets delivery days and moves an order forward (owner, 2026-12-10), and
+  // opens an order's invoice to view and print it (owner, 2026-12-14). Editing and
+  // deleting are an admin's.
   // Deleting an order is admin-only on the server (DELETE /api/wholesale/orders/:id),
   // so staff don't see a Delete button that could only fail (owner, 2026-10-20).
 
@@ -755,7 +756,6 @@ export default function WholesaleOrders() {
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1">
-                          {isAdmin && (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -765,7 +765,6 @@ export default function WholesaleOrders() {
                           >
                             <FileText className="w-4 h-4" />
                           </Button>
-                          )}
                           {isAdmin && (
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
