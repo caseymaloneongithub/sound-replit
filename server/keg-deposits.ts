@@ -298,15 +298,21 @@ export async function handedBackOutsideStripe(orderId: string): Promise<number> 
   return order.depositRefundedAt && wayReturned(ops) === "other" ? money(Number(order.depositAmount ?? 0)) : 0;
 }
 
-export function registerKegDepositRoutes(app: Express, deps: { isAuthenticated: RequestHandler; isAdmin: RequestHandler }) {
-  const { isAuthenticated, isAdmin } = deps;
+export function registerKegDepositRoutes(
+  app: Express,
+  deps: { isAuthenticated: RequestHandler; isStaffOrAdmin: RequestHandler; isAdmin: RequestHandler },
+) {
+  const { isAuthenticated, isStaffOrAdmin, isAdmin } = deps;
   const listQuery = z.object({
     which: z.enum(["held", "returned"]).default("held"),
     limit: z.coerce.number().int().min(1).max(500).default(500),
     offset: z.coerce.number().int().min(0).default(0),
   });
 
-  app.get("/api/retail/orders/deposits", isAuthenticated, isAdmin, async (req, res) => {
+  // The list is read by a staff login too, with the rest of Retail Orders (owner,
+  // 2026-12-14): whose keg is out, and which order one that comes back belongs to.
+  // Returning a deposit, to the card or recorded as handed back, is money: an admin's.
+  app.get("/api/retail/orders/deposits", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const q = listQuery.parse(req.query);
       res.json(await listKegDeposits(q.which, { limit: q.limit, offset: q.offset }));

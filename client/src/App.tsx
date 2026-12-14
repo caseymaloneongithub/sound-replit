@@ -156,7 +156,9 @@ function Router() {
       {/* Invoice pages remain accessible outside main navigation */}
       <AdminProtectedRoute path="/wholesale/invoice/:id/payment-success" component={WholesalePaymentSuccess} />
       <AdminProtectedRoute path="/wholesale/invoice/:id" component={WholesaleInvoice} />
-      <AdminProtectedRoute path="/retail/orders" component={RetailOrders} />
+      {/* A staff login has Retail Orders, Materials, Purchase Orders and Productions (owner,
+          2026-12-14); what moves money on Retail Orders is an admin's, on the page and the server. */}
+      <StaffProtectedRoute path="/retail/orders" component={RetailOrders} />
       <AdminProtectedRoute path="/retail/subscriptions" component={RetailSubscriptions} />
       <AdminProtectedRoute path="/retail/customers" component={RetailCustomers} />
       {/* Catalog admin: every save on these pages is admin-only on the server and the
@@ -183,13 +185,13 @@ function Router() {
       {/* The old /inventory hub duplicated the sidebar; the dashboard is the real front door. */}
       <Route path="/inventory" component={() => <Redirect to="/inventory/dashboard" />} />
       <AdminProtectedRoute path="/inventory/dashboard" component={InventoryDashboard} />
-      <AdminProtectedRoute path="/inventory/materials" component={Materials} />
+      <StaffProtectedRoute path="/inventory/materials" component={Materials} />
       <StaffProtectedRoute path="/inventory/materials/count-sheet" component={MaterialCountSheet} />
       <StaffProtectedRoute path="/inventory/materials/count" component={MaterialCountEntry} />
       <AdminProtectedRoute path="/inventory/suppliers" component={Suppliers} />
       <AdminProtectedRoute path="/inventory/recipes" component={Recipes} />
-      <AdminProtectedRoute path="/inventory/productions" component={Productions} />
-      <AdminProtectedRoute path="/inventory/purchase-orders" component={PurchaseOrders} />
+      <StaffProtectedRoute path="/inventory/productions" component={Productions} />
+      <StaffProtectedRoute path="/inventory/purchase-orders" component={PurchaseOrders} />
       <AdminProtectedRoute path="/reports" component={Reports} />
       <Route path="/account" component={Account} />
       

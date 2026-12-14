@@ -14,6 +14,7 @@ import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, P
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
 import { KegDepositsPanel } from "@/components/staff/keg-deposits-panel";
 import type { RetailOrder } from "@shared/schema";
 
@@ -73,6 +74,29 @@ function getStatusLabel(status: string): string {
   }
 }
 
+/** A status as the status box words it: an order that ships is Shipped, not Fulfilled. */
+function statusOptionLabel(status: string, ships: boolean): string {
+  switch (status) {
+    case 'pending': return 'Pending';
+    case 'ready_for_pickup': return 'Ready for Pickup';
+    case 'packed': return 'Packed';
+    case 'fulfilled': return ships ? 'Shipped' : 'Fulfilled';
+    case 'cancelled': return 'Cancelled';
+    default: return status;
+  }
+}
+
+/**
+ * Where a staff login may move an order: on to ready for pickup, or packed when it ships,
+ * and then to fulfilled. Never back and never cancelled (owner, 2026-12-10; the server
+ * refuses the rest). Shipped is an admin's as well, since it buys the label.
+ */
+const STAFF_STEP: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
+function staffMoves(status: string, ships: boolean): string[] {
+  if (!(status in STAFF_STEP)) return [];
+  return (ships ? ['packed'] : ['ready_for_pickup', 'fulfilled']).filter((to) => STAFF_STEP[to] > STAFF_STEP[status]);
+}
+
 function getPageNumbers(currentPage: number, totalPages: number): (number | 'ellipsis')[] {
   if (totalPages <= 7) {
     return Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -101,6 +125,12 @@ function getPageNumbers(currentPage: number, totalPages: number): (number | 'ell
 
 export default function RetailOrders() {
   const { toast } = useToast();
+  // A staff login has this page too (owner, 2026-12-14): it sees every order and the keg
+  // deposits, moves an order forward and emails a receipt. What moves money or changes
+  // what an order is worth is an admin's (owner, 2026-12-10: "I don't want staff doing
+  // anything with money"): refunds, cancelling, returning a deposit, the items, the label.
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const [activeTab, setActiveTab] = useState('pending');
   const [expandedOrders, setExpandedOrders] = useState<Set<string>>(new Set());
   const [tabPages, setTabPages] = useState<Record<string, number>>({
@@ -132,9 +162,10 @@ export default function RetailOrders() {
     enabled: !isDepositsTab,
   });
 
-  // Product catalog for the open-order item editor (flavor/split pickers).
+  // Product catalog for the open-order item editor (flavor/split pickers), an admin's.
   const { data: editorProducts = [] } = useQuery<EditorProduct[]>({
     queryKey: ['/api/retail-products'],
+    enabled: isAdmin,
   });
 
   const orders = ordersData?.orders ?? [];
@@ -479,29 +510,41 @@ export default function RetailOrders() {
                             )}
                           </TableCell>
                           <TableCell>
-                            <Select
-                              value={order.status}
-                              onValueChange={(newStatus) =>
-                                updateOrderStatusMutation.mutate({ orderId: order.id, status: newStatus, ship: order.fulfillmentMethod === 'ship' })
+                            {(() => {
+                              const ships = order.fulfillmentMethod === 'ship';
+                              // For an admin any status can move to any other (owner, 2026-10-22).
+                              // Leaving Fulfilled gives the stock back and re-fulfilling takes it
+                              // again, by the ledger, so nothing here needs to be final. A staff
+                              // login is offered only the moves it may make (staffMoves).
+                              const options = isAdmin
+                                ? ['pending', ships ? 'packed' : 'ready_for_pickup', 'fulfilled', 'cancelled']
+                                : [order.status, ...staffMoves(order.status, ships)];
+                              if (!isAdmin && options.length === 1) {
+                                return (
+                                  <span className="inline-flex h-8 items-center text-sm text-muted-foreground" data-testid={`text-retail-order-status-${order.id}`}>
+                                    {statusOptionLabel(order.status, ships)}
+                                  </span>
+                                );
                               }
-                              // Any status can move to any other (owner, 2026-10-22: "Even staff should be
-                              // able to move these order statuses around"). Leaving Fulfilled gives the
-                              // stock back and re-fulfilling takes it again, by the ledger, so nothing
-                              // here needs to be final.
-                              disabled={updateOrderStatusMutation.isPending}
-                            >
-                              <SelectTrigger className="w-[140px] h-8" data-testid={`select-retail-order-status-${order.id}`}>
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="pending" data-testid="status-pending">Pending</SelectItem>
-                                {order.fulfillmentMethod === 'ship'
-                                  ? <SelectItem value="packed" data-testid="status-packed">Packed</SelectItem>
-                                  : <SelectItem value="ready_for_pickup" data-testid="status-ready-for-pickup">Ready for Pickup</SelectItem>}
-                                <SelectItem value="fulfilled" data-testid="status-fulfilled">{order.fulfillmentMethod === 'ship' ? 'Shipped' : 'Fulfilled'}</SelectItem>
-                                <SelectItem value="cancelled" data-testid="status-cancelled">Cancelled</SelectItem>
-                              </SelectContent>
-                            </Select>
+                              return (
+                                <Select
+                                  value={order.status}
+                                  onValueChange={(newStatus) =>
+                                    updateOrderStatusMutation.mutate({ orderId: order.id, status: newStatus, ship: ships })
+                                  }
+                                  disabled={updateOrderStatusMutation.isPending}
+                                >
+                                  <SelectTrigger className="w-[140px] h-8" data-testid={`select-retail-order-status-${order.id}`}>
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {options.map((s) => (
+                                      <SelectItem key={s} value={s} data-testid={`status-${s.replace(/_/g, '-')}`}>{statusOptionLabel(s, ships)}</SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                              );
+                            })()}
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex gap-1 justify-end flex-wrap">
@@ -519,7 +562,7 @@ export default function RetailOrders() {
                               >
                                 <Mail className="w-3 h-3" />
                               </Button>
-                              {Number(order.depositAmount || 0) > 0 && !order.depositRefundedAt && order.stripePaymentIntentId && (
+                              {isAdmin && Number(order.depositAmount || 0) > 0 && !order.depositRefundedAt && order.stripePaymentIntentId && (
                                 <AlertDialog>
                                   <AlertDialogTrigger asChild>
                                     <Button
@@ -551,7 +594,7 @@ export default function RetailOrders() {
                                   </AlertDialogContent>
                                 </AlertDialog>
                               )}
-                              {order.status !== 'cancelled' && order.status !== 'fulfilled' && order.stripePaymentIntentId && (
+                              {isAdmin && order.status !== 'cancelled' && order.status !== 'fulfilled' && order.stripePaymentIntentId && (
                                 <AlertDialog>
                                   <AlertDialogTrigger asChild>
                                     <Button
@@ -610,6 +653,7 @@ export default function RetailOrders() {
                                             orderId={order.id}
                                             orderStatus={order.status}
                                             orderPaid={!!order.stripePaymentIntentId}
+                                            mayEdit={isAdmin}
                                             canDelete={(order.lineCount ?? order.items.length) > 1}
                                             item={item}
                                             // Pre-consolidation lines (old per-flavor products,
@@ -627,7 +671,7 @@ export default function RetailOrders() {
                                     ) : (
                                       <p className="text-sm text-muted-foreground">No items</p>
                                     )}
-                                    {isOpenStatus(order.status) && (
+                                    {isAdmin && isOpenStatus(order.status) && (
                                       <AddItemRow orderId={order.id} products={editorProducts} />
                                     )}
                                   </div>
@@ -669,7 +713,7 @@ export default function RetailOrders() {
                                         <span>Total:</span>
                                         <span>${Number(order.totalAmount).toFixed(2)}</span>
                                       </div>
-                                      <PaymentBalance order={order} />
+                                      <PaymentBalance order={order} canRefund={isAdmin} />
                                       {order.fulfilledAt && (
                                         <div className="text-xs text-muted-foreground pt-2 border-t mt-2">
                                           Fulfilled: {new Date(order.fulfilledAt).toLocaleString()}
@@ -803,7 +847,7 @@ export default function RetailOrders() {
 
           {isDepositsTab ? (
             <TabsContent value="keg_deposits">
-              <KegDepositsPanel />
+              <KegDepositsPanel canReturn={isAdmin} />
             </TabsContent>
           ) : isLoading ? (
             <div className="flex items-center justify-center py-12 gap-2">
@@ -841,10 +885,12 @@ export default function RetailOrders() {
  * removal on paid orders too — the order tracks what was paid and the summary
  * shows the balance or overpayment (see PaymentBalance).
  */
-function OrderItemRow({ orderId, orderStatus, orderPaid, canDelete, item, product }: {
+function OrderItemRow({ orderId, orderStatus, orderPaid, mayEdit, canDelete, item, product }: {
   orderId: string;
   orderStatus: string;
   orderPaid: boolean;
+  /** An order's items are an admin's to change: a staff login sees them. */
+  mayEdit: boolean;
   canDelete: boolean;
   item: OrderItem;
   product?: EditorProduct;
@@ -861,7 +907,7 @@ function OrderItemRow({ orderId, orderStatus, orderPaid, canDelete, item, produc
   const isMulti = product?.productType === 'multi-flavor';
   const isSplitProduct = !!product?.allowSplit;
   const activeFlavors = (product?.flavors ?? []).filter(f => f.isActive);
-  const canEdit = isOpen;
+  const canEdit = isOpen && mayEdit;
 
   const splitMatch = /^Split: 6 (.+) \/ 6 (.+)$/.exec(item.notes ?? '');
 
@@ -1200,7 +1246,7 @@ function AddItemRow({ orderId, products }: { orderId: string; products: EditorPr
 /** Paid-so-far against the current total. After an edit on a paid order this
  *  is where the money question is answered: a balance the customer settles at
  *  pickup, or an overpayment staff refund with one explicit click. */
-function PaymentBalance({ order }: { order: RetailOrderWithItems }) {
+function PaymentBalance({ order, canRefund }: { order: RetailOrderWithItems; canRefund: boolean }) {
   const { toast } = useToast();
   const paid = Number(order.amountPaid ?? 0);
   // Against what's owed (a returned deposit comes off both sides), not the raw total.
@@ -1242,8 +1288,8 @@ function PaymentBalance({ order }: { order: RetailOrderWithItems }) {
         <span>${(-diff).toFixed(2)}</span>
       </div>
       {/* Stays available after fulfillment: an overpayment is owed back whether or
-          not the order has been picked up. */}
-      {order.stripePaymentIntentId && (
+          not the order has been picked up. The refund is an admin's to make. */}
+      {canRefund && order.stripePaymentIntentId && (
         <AlertDialog>
           <AlertDialogTrigger asChild>
             <Button size="sm" variant="outline" className="w-full" disabled={refundMutation.isPending} data-testid={`button-refund-difference-${order.id}`}>

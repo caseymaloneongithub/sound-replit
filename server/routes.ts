@@ -343,6 +343,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // map and its checklist, the orders board and its shelf counts, the materials count,
   // Driver Mode, delivery routes, the wholesale order list (read, and a delivery day set),
   // and the two order status changes, where a staff login may only move an order forward.
+  //
+  // Four pages came back on 2026-12-14 (owner: "Add the following pages for staff: Retail >
+  // Orders, Inventory > Materials, Inventory > Purchase Orders, Inventory > Productions"):
+  //  - Materials, Purchase Orders and Productions work for a staff login as they did before
+  //    the lockdown, so their routes are isStaffOrAdmin again, with the supplier and recipe
+  //    lists those pages read. Managing suppliers and recipes stays isAdmin.
+  //  - Retail Orders: the list, its counts, the keg deposits list and emailing a receipt.
+  //    Nothing there that moves money or changes what an order is worth: refunds,
+  //    cancelling, returning a deposit, an order's items and buying labels stay isAdmin.
   // Every other staff page and action is isAdmin. An admin impersonating keeps an admin's
   // reach.
   const isStaffLogin = (req: any) => (req.originalUser || req.user)?.role === 'staff';
@@ -2540,8 +2549,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // ===== Materials inventory module =====
 
-  // Suppliers
-  app.get("/api/suppliers", isAuthenticated, isAdmin, async (_req, res) => {
+  // Suppliers. The list is read by the Materials and Purchase Orders pages, which a staff
+  // login has (owner, 2026-12-14); adding, changing and deleting a supplier is an admin's.
+  app.get("/api/suppliers", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       res.json(await storage.getSuppliers());
     } catch (error: any) {
@@ -2586,21 +2596,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Materials. The list is the materials count's too, which a staff login takes (owner,
-  // 2026-12-10: "they should be able to do the inventory check"); a staff login gets it
-  // without what each material costs.
-  app.get("/api/materials", isAuthenticated, isStaffOrAdmin, async (req, res) => {
+  // Materials: a staff login has the page again (owner, 2026-12-14), as it was before the
+  // lockdown. The list carries each material's unit cost for everyone who can open it: the
+  // page shows it, and its edit form sends it back, so a list without it would save a cost
+  // of zero. The owner has twice left unit costs in front of staff: 2026-09-30, asked which
+  // money figures staff see, they hid two revenue totals and left "material unit costs,
+  // purchase order totals"; 2026-11-18, they hid a batch's cost on Productions only.
+  app.get("/api/materials", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       // Each row carries its stock level (Order now / Watch / Healthy / No recent
       // use), computed exactly as the dashboard and the stock emails compute it.
-      const levels = await storage.getMaterialLevels();
-      res.json(isStaffLogin(req) ? levels.map(({ cost: _cost, ...rest }) => rest) : levels);
+      res.json(await storage.getMaterialLevels());
     } catch (error: any) {
       res.status(500).json({ message: "Error fetching materials: " + error.message });
     }
   });
 
-  app.post("/api/materials", isAuthenticated, isAdmin, async (req, res) => {
+  app.post("/api/materials", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const data = insertMaterialSchema.parse(req.body);
       res.json(await storage.createMaterial(data));
@@ -2698,7 +2710,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
    * number and writes a ledger row with the delta vs what the system believed, who, when,
    * why. A monthly count is a series of these; the ledger is where drift gets diagnosed.
    */
-  app.post("/api/materials/:id/count", isAuthenticated, isAdmin, async (req: any, res) => {
+  app.post("/api/materials/:id/count", isAuthenticated, isStaffOrAdmin, async (req: any, res) => {
     try {
       const schema = z.object({
         counted: z.coerce.number().min(0, "Counted quantity cannot be negative").max(1e9),
@@ -2724,7 +2736,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/materials/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.patch("/api/materials/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const updates = insertMaterialSchema.partial().parse(req.body);
       // Stock is NOT editable here. Overwriting it silently is how a count drifts without
@@ -2746,7 +2758,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/materials/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.delete("/api/materials/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       await storage.deleteMaterial(req.params.id);
       res.json({ message: "Material deleted successfully" });
@@ -2757,7 +2769,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Recipes (processes)
-  app.get("/api/processes", isAuthenticated, isAdmin, async (_req, res) => {
+  app.get("/api/processes", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       res.json(await storage.getProcesses());
     } catch (error: any) {
@@ -2851,7 +2863,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // recipe. There is no route to log one here any more (owner, 2026-12-02: "It should
   // all be done on the tank map page"); the tank map and its checklists create them
   // (server/tank-map.ts logProduction). This page lists them and corrects them.
-  app.get("/api/productions", isAuthenticated, isAdmin, async (req, res) => {
+  app.get("/api/productions", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 200;
       res.json(await storage.getProductions(limit));
@@ -2863,12 +2875,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Refused, not just missing: with no route at all the request falls through to the
   // page itself and comes back 200, and a copy of the old Productions page still open on
   // a tablet would say "Production logged" over a batch that was never recorded.
-  app.post("/api/productions", isAuthenticated, isAdmin, (_req, res) => {
+  app.post("/api/productions", isAuthenticated, isStaffOrAdmin, (_req, res) => {
     res.status(410).json({ message: "Productions are recorded on the Tank Map now. Nothing was logged. Reload this page." });
   });
 
   // Correct a logged batch; stock follows the correction (owner, 2026-11-18; storage.updateProduction says how).
-  app.patch("/api/productions/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.patch("/api/productions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const body = { ...req.body };
       if (typeof body.date === 'string') body.date = new Date(body.date);
@@ -2885,7 +2897,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/productions/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.delete("/api/productions/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       await storage.deleteProduction(req.params.id);
       res.json({ message: "Production deleted successfully" });
@@ -2896,7 +2908,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Purchase orders (delivering a line replenishes material stock)
-  app.get("/api/material-orders", isAuthenticated, isAdmin, async (_req, res) => {
+  app.get("/api/material-orders", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       res.json(await storage.getMaterialOrders());
     } catch (error: any) {
@@ -2904,7 +2916,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/material-orders", isAuthenticated, isAdmin, async (req, res) => {
+  app.post("/api/material-orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const { lines, ...orderBody } = req.body ?? {};
       if (typeof orderBody.dateOrdered === 'string') orderBody.dateOrdered = new Date(orderBody.dateOrdered);
@@ -2928,7 +2940,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // The page's one switch per line from before receipts, for a page still open from then:
   // on receives whatever is left, off undoes every receipt on the line.
-  app.patch("/api/material-orders/lines/:lineId", isAuthenticated, isAdmin, async (req, res) => {
+  app.patch("/api/material-orders/lines/:lineId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const delivered = !!req.body?.delivered;
       await storage.setOrderMaterialDelivered(req.params.lineId, delivered, req.user?.id ?? null);
@@ -2942,7 +2954,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // What arrived against a line: all that's left of it, or part (owner, 2026-12-08: "need to
   // be able to mark purchase orders partially received"). seenReceived is the total received
   // the page showed, so a second tap or a second person can't receive one delivery twice.
-  app.post("/api/material-orders/lines/:lineId/receipts", isAuthenticated, isAdmin, async (req, res) => {
+  app.post("/api/material-orders/lines/:lineId/receipts", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const parsed = z.object({
         units: z.coerce.number().finite(),
@@ -2968,7 +2980,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/material-orders/receipts/:receiptId", isAuthenticated, isAdmin, async (req, res) => {
+  app.delete("/api/material-orders/receipts/:receiptId", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const undone = await storage.undoOrderReceipt(req.params.receiptId);
       if (!undone) return res.status(404).json({ message: "That delivery was already undone." });
@@ -2980,7 +2992,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // The rest of a line isn't coming (closedShort true), or is after all (false). Moves no stock.
-  app.post("/api/material-orders/lines/:lineId/closed-short", isAuthenticated, isAdmin, async (req, res) => {
+  app.post("/api/material-orders/lines/:lineId/closed-short", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const parsed = z.object({ closedShort: z.boolean() }).safeParse(req.body ?? {});
       if (!parsed.success) return res.status(400).json({ message: "Say whether the rest is coming." });
@@ -2996,7 +3008,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/material-orders/:id", isAuthenticated, isAdmin, async (req, res) => {
+  app.delete("/api/material-orders/:id", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       await storage.deleteMaterialOrder(req.params.id);
       res.json({ message: "Purchase order deleted successfully" });
@@ -11257,8 +11269,9 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  // Retail order counts by status
-  app.get("/api/retail/orders/counts", isAuthenticated, isAdmin, async (_req, res) => {
+  // Retail order counts by status. The Retail Orders page is a staff login's too (owner,
+  // 2026-12-14), so its counts, its list and the receipt email below are isStaffOrAdmin.
+  app.get("/api/retail/orders/counts", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
     try {
       const counts = await storage.getRetailOrderCounts();
       // The Keg Deposits tab's badge: deposits still held (server/keg-deposits.ts).
@@ -11271,7 +11284,7 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   // Retail orders routes (staff and admin access)
-  app.get("/api/retail/orders", isAuthenticated, isAdmin, async (req, res) => {
+  app.get("/api/retail/orders", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string) : undefined;
       const offset = req.query.offset ? parseInt(req.query.offset as string) : undefined;
@@ -11552,7 +11565,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   // Staff-triggered receipt email (owner, 2026-09-05): normally the payment webhook
   // sends this; when an order was created or repaired by hand, staff can send it here.
-  app.post("/api/retail/orders/:id/send-receipt", isAuthenticated, isAdmin, async (req, res) => {
+  app.post("/api/retail/orders/:id/send-receipt", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
       const order = await storage.getRetailOrder(req.params.id);
       if (!order || (order as any).deletedAt) return res.status(404).json({ message: "Order not found" });
@@ -14715,7 +14728,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerFloorTaskRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
-  registerKegDepositRoutes(app, { isAuthenticated, isAdmin });
+  registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

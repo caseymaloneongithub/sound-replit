@@ -4,7 +4,8 @@
  * returned ones follow, newest first. A keg coming back opens one dialog: the deposit
  * goes back to the card that paid the order, or is recorded as returned another way,
  * by a refund already made in Stripe once that has gone through, or in cash
- * (server/keg-deposits.ts).
+ * (server/keg-deposits.ts). A staff login reads the tab without the button: returning a
+ * deposit is money, an admin's (owner, 2026-12-10 and 2026-12-14).
  */
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -178,7 +179,7 @@ function PhoneRow({ d, children }: { d: KegDeposit; children: ReactNode }) {
   );
 }
 
-export function KegDepositsPanel() {
+export function KegDepositsPanel({ canReturn }: { canReturn: boolean }) {
   const [returnedPage, setReturnedPage] = useState(1);
   const [returning, setReturning] = useState<KegDeposit | null>(null);
 
@@ -229,6 +230,11 @@ export function KegDepositsPanel() {
 
       <section className="space-y-3">
         <h3 className="font-semibold text-lg">Deposits held</h3>
+        {!canReturn && heldList.length > 0 && (
+          <p className="text-sm text-muted-foreground" data-testid="text-keg-return-admin">
+            When a keg comes back, an admin returns its deposit.
+          </p>
+        )}
         {heldList.length === 0 ? (
           <Card>
             <CardContent className="py-10 text-center text-muted-foreground">No keg deposits are held right now.</CardContent>
@@ -243,7 +249,7 @@ export function KegDepositsPanel() {
                   <PhoneRow key={d.orderId} d={d}>
                     <div className="text-sm text-muted-foreground">{detail ? `${line} · ${detail}` : line}</div>
                     <DepositFlags d={d} />
-                    <div className="pt-1">{returnButton(d, "phone")}</div>
+                    {canReturn && <div className="pt-1">{returnButton(d, "phone")}</div>}
                   </PhoneRow>
                 );
               })}
@@ -257,7 +263,7 @@ export function KegDepositsPanel() {
                     <TableHead>Kegs</TableHead>
                     <TableHead>Picked up</TableHead>
                     <TableHead className="text-right">Deposit</TableHead>
-                    <TableHead className="text-right"><span className="sr-only">Return</span></TableHead>
+                    {canReturn && <TableHead className="text-right"><span className="sr-only">Return</span></TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -276,7 +282,7 @@ export function KegDepositsPanel() {
                           <div className="font-semibold tabular-nums">{dollars(d.depositAmount)}</div>
                           <DepositFlags d={d} className="whitespace-nowrap" />
                         </TableCell>
-                        <TableCell className="text-right">{returnButton(d, "table")}</TableCell>
+                        {canReturn && <TableCell className="text-right">{returnButton(d, "table")}</TableCell>}
                       </TableRow>
                     );
                   })}
@@ -352,7 +358,7 @@ export function KegDepositsPanel() {
         )}
       </section>
 
-      <ReturnDepositDialog deposit={returning} onClose={() => setReturning(null)} />
+      {canReturn && <ReturnDepositDialog deposit={returning} onClose={() => setReturning(null)} />}
     </div>
   );
 }

@@ -87,10 +87,12 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
 
   // Ordered by how often each page is touched: daily work first, setup and money last.
   // A staff login sees the Orders Board, the Tank Map, Deliveries & Routes, Driver Mode,
-  // the materials count and Wholesale Orders, and nothing else (owner, 2026-12-10: "Staff
-  // should really only be able to check off tasks on the tank map and mark orders ready
-  // and fulfilled", then stock, the count, deliveries, routes and delivery days); every
-  // other page is admins and up.
+  // the materials count and Wholesale Orders (owner, 2026-12-10: "Staff should really only
+  // be able to check off tasks on the tank map and mark orders ready and fulfilled", then
+  // stock, the count, deliveries, routes and delivery days), and since 2026-12-14 Retail
+  // Orders, Productions, Materials and Purchase Orders (owner: "Add the following pages
+  // for staff"). Every other page is admins and up: in a section staff can see, each of
+  // those items says adminOnly itself.
   const navSections: NavSection[] = [
     {
       // "This Week", with the Tank Map and Deliveries & Routes in it (owner, 2026-12-07: "Let's
@@ -124,26 +126,24 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
     },
     {
       title: "Retail",
-      adminOnly: true,
       items: [
         { title: "Orders", href: "/retail/orders", icon: ShoppingCart },
-        { title: "Customers", href: "/retail/customers", icon: Users },
-        { title: "Subscriptions", href: "/retail/subscriptions", icon: Repeat },
+        { title: "Customers", href: "/retail/customers", icon: Users, adminOnly: true },
+        { title: "Subscriptions", href: "/retail/subscriptions", icon: Repeat, adminOnly: true },
         // Codes for money off one-time web orders (owner, 2026-12-07): admins and up.
         { title: "Coupon Codes", href: "/admin/coupons", icon: TicketPercent, adminOnly: true },
       ],
     },
     {
       title: "Brewing & Inventory",
-      adminOnly: true,
       items: [
         { title: "Production Plan", href: "/admin/production-plan", icon: CalendarDays, adminOnly: true },
-        { title: "Dashboard", href: "/inventory/dashboard", icon: LayoutDashboard },
+        { title: "Dashboard", href: "/inventory/dashboard", icon: LayoutDashboard, adminOnly: true },
         { title: "Productions", href: "/inventory/productions", icon: Factory },
-        { title: "Recipes", href: "/inventory/recipes", icon: FlaskConical },
+        { title: "Recipes", href: "/inventory/recipes", icon: FlaskConical, adminOnly: true },
         { title: "Materials", href: "/inventory/materials", icon: Boxes },
         { title: "Purchase Orders", href: "/inventory/purchase-orders", icon: PackageCheck },
-        { title: "Suppliers", href: "/inventory/suppliers", icon: Building },
+        { title: "Suppliers", href: "/inventory/suppliers", icon: Building, adminOnly: true },
       ],
     },
     {
@@ -184,6 +184,19 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
     },
   ];
 
+  const isShown = (item: NavItem) =>
+    (!item.adminOnly || isElevated) && (!item.staffOnly || !isElevated) && (!item.superAdminOnly || user?.role === "super_admin");
+  const matches = (href: string) => location === href || location.startsWith(href + "/");
+  /** How closely an item fits the page: the length of its longest path the page is under, or 0. */
+  const reach = (item: NavItem) =>
+    Math.max(0, ...[item.href, ...(item.alsoMatch ?? [])].filter(matches).map((href) => href.length));
+  // One item lights up per page. Where two fit, the closer one does: a staff login on the
+  // materials count has both Materials Count and Materials, and the count is under Materials.
+  const closest = Math.max(
+    0,
+    ...navSections.filter((section) => !section.adminOnly || isElevated).flatMap((section) => section.items.filter(isShown)).map(reach),
+  );
+
   return (
     <aside className="w-64 border-r bg-card/50 min-h-screen">
       <div className="p-6 flex items-start justify-between gap-2">
@@ -197,9 +210,7 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
       <nav className="px-3 space-y-6 pb-8">
         {navSections.map((section) => {
           if (section.adminOnly && !isElevated) return null;
-          const visibleItems = section.items.filter(
-            (item) => (!item.adminOnly || isElevated) && (!item.staffOnly || !isElevated) && (!item.superAdminOnly || user?.role === "super_admin"),
-          );
+          const visibleItems = section.items.filter(isShown);
           if (visibleItems.length === 0) return null;
 
           return (
@@ -213,10 +224,9 @@ export function StaffSidebar({ onLinkClick, headerAction }: StaffSidebarProps) {
                   // /admin/accounting has child routes that are their own nav items, so it
                   // only highlights on exact match.
                   const isExactMatchRoute = item.href === "/admin/accounting";
-                  const matches = (href: string) => location === href || location.startsWith(href + "/");
                   const isActive = isExactMatchRoute
                     ? location === item.href
-                    : matches(item.href) || (item.alsoMatch ?? []).some(matches);
+                    : reach(item) > 0 && reach(item) === closest;
 
                   return (
                     <Button
