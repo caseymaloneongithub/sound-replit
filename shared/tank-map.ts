@@ -207,6 +207,110 @@ export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   sale: "To sale stock",
 };
 
+/**
+ * A fill that came out of a batch into another vessel: one tank's worth, or one group of
+ * kegs (kegSize null in a tank). Gallons as it arrived, with any correction made since.
+ */
+export type MovedPart = { id: string; vesselId: string; kegSize: KegSize | null; gallons: number };
+/**
+ * A closed batch's own figures, in gallons: what it held before the move that closed it
+ * (a closed fill keeps that), what went into it, and the parts taken from it where it
+ * stood (packaged, dumped). What went in, less what it held and less those parts, is what
+ * its EARLIER moves took. No later edit reaches any of it: a closed fill can't be edited,
+ * and those parts are closed too.
+ */
+export type BatchBooks = { heldGal: number; wentInGal: number; leftHereGal: number };
+const partGallons = (parts: MovedPart[]) => parts.reduce((s, p) => s + p.gallons, 0);
+
+/**
+ * Which of the fills that came out of a batch came from the move that closed it.
+ *
+ * Nothing on a fill says which move made it, and neither its date nor its gallons can be
+ * taken at their word. The tank's dialog dates a move at midday of the day typed, so two
+ * moves on one day carry the same time, and an Edit re-dates a fill the same way. A fill's
+ * gallons are corrected after it arrives: on the live site, 2026-12-14, two of the six
+ * batches drained into a brite had been, by about 15 gal each, and one had been re-dated.
+ *
+ * The batch's own books do say (BatchBooks). The fills of the earlier moves add up to what
+ * those moves took, and the closing move took no more than the tank held. And one move
+ * makes one fill in a tank, or in the fridge a group of half-barrels, a group of sixtels,
+ * or one of each. So the closing move's fills are the one, or the pair of keg groups, that
+ * fit both best: the fewest gallons left over that only a correction made since explains.
+ *
+ * Where two readings fit equally (two moves of the same size), the fill being removed is
+ * taken to be from the closing move: the last thing recorded is what gets undone, and with
+ * equal moves the tank ends up the same either way.
+ */
+function closingMoveParts(batch: BatchBooks, parts: MovedPart[], removingId: string): MovedPart[] {
+  const sets: MovedPart[][] = parts.map((p) => [p]);
+  parts.forEach((a, i) => parts.slice(i + 1).forEach((b) => {
+    if (a.kegSize && b.kegSize && a.kegSize !== b.kegSize && a.vesselId === b.vesselId) sets.push([a, b]);
+  }));
+  const total = partGallons(parts);
+  const earlierGal = batch.wentInGal - batch.heldGal - batch.leftHereGal;
+  // Gallons a reading leaves unexplained, in hundredths; then whether it holds the fill being removed; then the smaller.
+  const rank = (set: MovedPart[]) => {
+    const took = partGallons(set);
+    const unexplained = Math.abs(total - took - earlierGal) + Math.max(0, took - batch.heldGal - REMAINDER_GALLONS);
+    return [Math.round(unexplained * 100), set.some((p) => p.id === removingId) ? 0 : 1, set.length];
+  };
+  const before = (a: number[], b: number[]) => {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] < b[i];
+    return false;
+  };
+  let best: { set: MovedPart[]; rank: number[] } | null = null;
+  for (const set of sets) {
+    const r = rank(set);
+    if (!best || before(r, best.rank)) best = { set, rank: r };
+  }
+  return best?.set ?? [];
+}
+
+/**
+ * What gallonsBackInTank answers: the gallons the batch holds once it is back in its tank,
+ * and how many of them are over what its own books give it (0 unless the fill being put
+ * back holds more than they can account for). Those are a correction of what the tank
+ * held, so they are added to what went into it as well, like any other correction.
+ */
+export type BackInTank = { gallons: number; overBooks: number };
+
+/**
+ * "Entered by mistake" on a fill that came out of a batch a move has since closed: how
+ * many gallons the batch holds once it is back in its tank.
+ *
+ * From the closing move, on its own: what the tank held before that move. Whatever the
+ * move left behind, said to be starter or to need cleaning, is the batch's again. With a
+ * second group of kegs from the same move still in the fridge: that, less the group that
+ * stays.
+ *
+ * From an earlier move, the batch having been closed by a later one that stands: what
+ * went in, less every other part of it still on record somewhere.
+ *
+ * With other fills of the batch out there, which move made which is a reading of gallons
+ * that may have been corrected since. So then the tank never gets less than the fill being
+ * put back holds (removingGal): that is all it got under the rule before this one, and it
+ * lets the move be recorded again as it should have been. Up to a gallon less stands, since
+ * a move may take that much more than the tank had. The only fill out of its batch needs
+ * no reading, and the tank holds again exactly what it held.
+ *
+ * Until 2026-12-15 any other fill out of the same batch, from the closing move or not, made
+ * the tank reopen with the removed fill's gallons alone: after an earlier part had moved,
+ * undoing the last move lost what that move had left in the tank (200 gal, 2 half-barrels
+ * kegged, then 5 with the rest kept as starter: 77.5 gal came back, of the 169 there were).
+ */
+export function gallonsBackInTank(batch: BatchBooks, parts: MovedPart[], removingId: string, removingGal: number): BackInTank {
+  const mine = parts.find((p) => p.id === removingId);
+  const closing = closingMoveParts(batch, parts, removingId);
+  if (!mine || !closing.length) return { gallons: removingGal, overBooks: 0 };
+  if (parts.length === 1) return { gallons: batch.heldGal, overBooks: 0 };
+  const byTheBooks = closing.includes(mine)
+    ? batch.heldGal - (partGallons(closing) - mine.gallons)
+    : batch.wentInGal - batch.leftHereGal - (partGallons(parts) - mine.gallons);
+  // Short of the fill by more than that gallon; or nothing at all, which no tank with a batch back in it holds.
+  const short = byTheBooks < removingGal - REMAINDER_GALLONS || !(byTheBooks > 0);
+  return short ? { gallons: removingGal, overBooks: removingGal - byTheBooks } : { gallons: byTheBooks, overBooks: 0 };
+}
+
 // Request shapes. Dates arrive as ISO strings (or nothing, meaning now); blanks are dropped.
 const when = z.preprocess((v) => (v === "" || v === null ? undefined : v), z.coerce.date().optional());
 const gallons = z.coerce.number().finite().min(0).max(9999);

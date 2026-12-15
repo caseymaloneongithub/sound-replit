@@ -27,7 +27,7 @@
  * the inventory production it stands for together (owner, 2026-11-22).
  */
 import type { Express } from "express";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import type { z } from "zod";
 import { db } from "./db";
@@ -44,6 +44,7 @@ import {
   emptyInputSchema,
   fillInputSchema,
   fillUpdateSchema,
+  gallonsBackInTank,
   kegCountWord,
   kegGallons,
   moveInputSchema,
@@ -112,6 +113,9 @@ export async function openFillsIn(q: Querier, vesselId: string) {
 export const sizeOf = (f: Pick<VesselFill, "kegSize">): KegSize => (f.kegSize === "sixth" ? "sixth" : "half");
 /** A fill's size in gallons, whichever way it is counted. */
 export const fillGallons = (f: Pick<VesselFill, "volumeGal" | "kegs" | "kegSize">) => num(f.volumeGal) ?? (f.kegs ?? 0) * kegGallons(sizeOf(f));
+/** The same as it went in (and as corrected since): what it holds now, plus every part that has moved on or left. */
+const gallonsIn = (f: Pick<VesselFill, "volumeGal" | "volumeGalIn" | "kegs" | "kegsIn" | "kegSize">) =>
+  num(f.volumeGalIn) ?? num(f.volumeGal) ?? (f.kegsIn ?? f.kegs ?? 0) * kegGallons(sizeOf(f));
 
 /**
  * What a tank is once its batch has gone: what the staff said it was left as, and
@@ -647,6 +651,9 @@ export function registerTankMapRoutes(
             const asSource = (gallons: number) => (source.kegs !== null
               ? { kegs: Math.round(gallons / kegGallons(sizeOf(source))) }
               : { volumeGal: galText(gallons) });
+            const asSourceIn = (gallons: number) => (source.kegs !== null
+              ? { kegsIn: Math.round(gallons / kegGallons(sizeOf(source))) }
+              : { volumeGalIn: galText(gallons) });
             if (source.emptiedAt && source.outcome === "moved") {
               // The batch goes back where it was, so that tank has to be free to take it: a
               // tank holds one batch at a time, and a second one put back beside what was
@@ -655,12 +662,33 @@ export function registerTankMapRoutes(
               if (home && home.kind !== "fridge" && (await openFillsIn(tx, home.id)).length) {
                 throw new HttpError(409, `${home.name} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home.name} first.`);
               }
-              // Where other parts of that move are still out there (half-barrels and sixtels
-              // from one tank), only this part returns.
-              const others = await tx.select({ id: vesselFills.id }).from(vesselFills)
-                .where(and(eq(vesselFills.fromFillId, source.id), ne(vesselFills.id, fill.id), ne(vesselFills.vesselId, source.vesselId)));
+              // How much is back in it is read off the batch's own books (shared/tank-map.ts
+              // gallonsBackInTank): everything that came out of it, into another vessel or
+              // where it stood, against what went in and what it held when it closed.
+              const taken = await tx.select().from(vesselFills).where(eq(vesselFills.fromFillId, source.id));
+              const held = fillGallons(source);
+              const { gallons: reopened, overBooks } = gallonsBackInTank(
+                {
+                  heldGal: held,
+                  wentInGal: gallonsIn(source),
+                  leftHereGal: taken.filter((c) => c.vesselId === source.vesselId).reduce((s, c) => s + gallonsIn(c), 0),
+                },
+                taken
+                  .filter((c) => c.vesselId !== source.vesselId)
+                  .map((c) => ({ id: c.id, vesselId: c.vesselId, kegSize: c.kegs !== null ? sizeOf(c) : null, gallons: gallonsIn(c) })),
+                fill.id,
+                back,
+              );
+              // Where that is what it held, the fill keeps its figure as it stands. Gallons
+              // over its books go onto what went into it too, as a correction does.
               await tx.update(vesselFills)
-                .set({ emptiedAt: null, outcome: null, updatedAt: now, ...(others.length ? asSource(back) : {}) })
+                .set({
+                  emptiedAt: null,
+                  outcome: null,
+                  updatedAt: now,
+                  ...(Math.abs(reopened - held) >= 0.005 ? asSource(reopened) : {}),
+                  ...(overBooks >= 0.005 ? asSourceIn(gallonsIn(source) + overBooks) : {}),
+                })
                 .where(eq(vesselFills.id, source.id));
             } else if (!source.emptiedAt) {
               await tx.update(vesselFills)
