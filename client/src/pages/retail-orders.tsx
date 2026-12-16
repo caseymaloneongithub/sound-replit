@@ -12,6 +12,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
 import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, Pencil, Mail, Trash2, Plus } from "lucide-react";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
+import { refundErrorToast } from "@/lib/refund-errors";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
@@ -297,21 +298,7 @@ export default function RetailOrders() {
         description: data?.message || `Deposit of $${Number(data?.amount ?? 0).toFixed(2)} has been refunded successfully`,
       });
     },
-    onError: async (error: any) => {
-      let errorMessage = "Failed to refund deposit";
-
-      if (error instanceof Response) {
-        try {
-          const errorData = await error.json();
-          errorMessage = errorData.message || errorMessage;
-        } catch {
-        }
-      } else if (error.message) {
-        // The server's own sentence: a refund Stripe didn't complete answers with
-        // what happened to the money, which has to be readable here.
-        errorMessage = apiErrorMessage(error, errorMessage);
-      }
-
+    onError: (error: unknown) => {
       // The order may have changed even so: a refund Stripe failed leaves a note on it.
       queryClient.invalidateQueries({
         predicate: (query) => {
@@ -319,11 +306,8 @@ export default function RetailOrders() {
           return typeof key === 'string' && key.startsWith('/api/retail/orders');
         },
       });
-      toast({
-        title: "Error",
-        description: errorMessage,
-        variant: "destructive",
-      });
+      // The server's own sentence, or that the refund wasn't confirmed (refundErrorToast).
+      toast({ ...refundErrorToast(error), variant: "destructive" });
     },
   });
 
@@ -1277,7 +1261,7 @@ function PaymentBalance({ order, canRefund }: { order: RetailOrderWithItems; can
     onError: (e: any) => {
       // The order may have changed even so: a refund Stripe failed leaves a note on it.
       invalidateOrders();
-      toast({ title: "Refund failed", description: apiErrorMessage(e, "The refund didn't go through."), variant: 'destructive' });
+      toast({ ...refundErrorToast(e), variant: 'destructive' });
     },
   });
 

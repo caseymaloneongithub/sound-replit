@@ -17,6 +17,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
+import { refundErrorToast } from "@/lib/refund-errors";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 type KegDeposit = {
@@ -384,7 +385,7 @@ function ReturnDepositDialog({ deposit, onClose }: { deposit: KegDeposit | null;
     },
     onError: (e) => {
       invalidateRetailOrders();
-      toast({ title: "Refund didn't go through", description: apiErrorMessage(e, "Couldn't refund the deposit."), variant: "destructive" });
+      toast({ ...refundErrorToast(e), variant: "destructive" });
     },
   });
   // How it went back is kept: cash already handed over is left out of a later

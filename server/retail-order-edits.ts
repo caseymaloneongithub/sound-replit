@@ -31,6 +31,7 @@ import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds,
 import { recordEvent } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
 import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
+import { REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
  *  checkout and billing paths; an edited order is re-taxed at the same rate. */
@@ -364,8 +365,17 @@ const isIdempotencyMismatch = (error: any) =>
  * Stripe said no outright, so nothing was refunded: a request it won't carry out (the card
  * can't take the refund, the charge is already refunded, the amount is too large). Anything
  * else that goes wrong while Stripe is asked leaves it unknown whether the refund was made.
+ *
+ * One answer of the same type is no refusal. A request under a key whose first request is
+ * still in flight is turned away with 409 idempotency_key_in_use (Stripe test mode,
+ * 2026-12-16). That says another request has this refund in hand, and nothing about how it
+ * ends. The SDK tries a 409 again twice by itself (its default), so it gets this far only
+ * when the first request is still going after that. Taken for a refusal, it closed the
+ * operation under the request that was making the refund: that one then couldn't update the
+ * order, and the next try refunded a second time.
  */
-const stripeRefusedIt = (error: any) => error?.type === "StripeInvalidRequestError";
+const stripeRefusedIt = (error: any) =>
+  error?.type === "StripeInvalidRequestError" && error?.statusCode !== 409 && error?.code !== "idempotency_key_in_use";
 
 async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string, op: OpRow, reconciling: boolean): Promise<OpRefund> {
   if (reconciling) {
@@ -544,8 +554,9 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
       console.warn(`[RETAIL REFUND] ${op.row.kind} $${amount.toFixed(2)} refund ${refundId} was failed by Stripe before it was settled: reported as not refunded`);
       throw new OrderEditError(409, `Stripe didn't complete this $${amount.toFixed(2)} refund: the customer has not been refunded. The alert in Site Events says what to do next.`);
     }
-    // Closed some other way, while Stripe holds a refund for it: another attempt at this
-    // operation was turned down as this one went through. The order doesn't show the refund.
+    // Closed some other way, while Stripe holds a refund for it. A second request for the
+    // same refund used to do that, taken for a refusal (stripeRefusedIt). Nothing known does
+    // now. Should something, the order doesn't show the refund and a person has to look.
     console.error(`[RETAIL REFUND] ${op.row.kind} $${amount.toFixed(2)} refunded in Stripe (${refundId}) but its operation was already closed (${ended?.status ?? "missing"}): the order wasn't updated`);
     void recordEvent({
       severity: "alert",
@@ -612,10 +623,8 @@ export function refundFailureAnswer(error: any, asked: RefundKind): { status: nu
     return { status: 409, message: `Stripe turned this refund down, so nothing was refunded.${said ? ` Stripe said: ${said}.` : ""}` };
   }
 
-  // Not confirmed either way: Stripe couldn't be reached, or the order couldn't be updated
-  // after Stripe took the refund. The operation stays open and the next try finishes it.
-  return {
-    status: 500,
-    message: "This refund wasn't confirmed, so it may or may not have gone through. Try again: that finishes the same refund and can't pay it twice. If it keeps failing, check the payment in Stripe before refunding any other way.",
-  };
+  // Not confirmed either way: Stripe couldn't be reached, another request has the same
+  // refund in hand, or the order couldn't be updated after Stripe took the refund. The
+  // operation stays open and the next try finishes it.
+  return { status: 500, message: REFUND_NOT_CONFIRMED };
 }
