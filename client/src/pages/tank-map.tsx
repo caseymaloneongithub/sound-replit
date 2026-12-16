@@ -83,10 +83,11 @@ function RecentActivity({ recent }: { recent: TankMapFill[] }) {
         out.push({ at: f.filledAt, text: `${f.vesselName} filled with ${whatWentIn}`, flavor: f.flavorName, key: `${f.id}-in` });
       }
       if (f.emptiedAt && f.outcome && f.outcome !== "moved") {
-        const verb: Record<Exclude<FillOutcome, "moved" | "delivered" | "starter" | "sale">, string> = { packaged: "packaged", dumped: "dumped", other: "emptied" };
+        const verb: Record<Exclude<FillOutcome, "moved" | "delivered" | "starter" | "sale" | "used_as_starter">, string> = { packaged: "packaged", dumped: "dumped", other: "emptied" };
         const text = f.outcome === "delivered" ? `${what} out of ${f.vesselName}`
           : f.outcome === "starter" ? `${what} kept as starter in ${f.vesselName}`
           : f.outcome === "sale" ? `${what} from ${f.vesselName} to sale stock`
+          : f.outcome === "used_as_starter" ? `${what} from ${f.vesselName} used as starter`
           : `${what} ${verb[f.outcome]} from ${f.vesselName}`;
         out.push({ at: f.emptiedAt, text, flavor: f.flavorName, key: `${f.id}-out` });
       }

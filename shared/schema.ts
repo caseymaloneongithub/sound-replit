@@ -1528,7 +1528,7 @@ export const vesselFills = pgTable("vessel_fills", {
   kegsIn: integer("kegs_in"),
   notes: text("notes"),
   emptiedAt: timestamp("emptied_at", { withTimezone: true }),
-  outcome: text("outcome"), // 'moved' | 'packaged' | 'delivered' | 'dumped' | 'other'
+  outcome: text("outcome"), // one of FILL_OUTCOMES in shared/tank-map.ts
   // The fill this one came out of: a move's source, or the larger fill a part was taken from.
   fromFillId: varchar("from_fill_id").references((): AnyPgColumn => vesselFills.id),
   createdByUserId: varchar("created_by_user_id").references(() => users.id),

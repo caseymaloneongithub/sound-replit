@@ -193,9 +193,12 @@ export type Leaves = (typeof LEAVES)[number];
 /**
  * How a fill left its vessel. "moved" is set by a move; the rest are what the staff pick.
  * "starter": what was left of it became the tank's starter. "sale": kegs left the fridge
- * for sale stock, as sixtels.
+ * for sale stock, as sixtels. "used_as_starter": it went into another batch as its starter
+ * (owner, 2026-12-15, of kegs in the fridge: "Used as starter should be an option here").
+ * That records how it left and nothing else: no tank gains the gallons, since the fridge
+ * counts whole kegs and the one that prompted it was a third full.
  */
-export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter", "sale"] as const;
+export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter", "sale", "used_as_starter"] as const;
 export type FillOutcome = (typeof FILL_OUTCOMES)[number];
 export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   moved: "Moved",
@@ -205,6 +208,7 @@ export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   other: "Emptied",
   starter: "Kept as starter",
   sale: "To sale stock",
+  used_as_starter: "Used as starter",
 };
 
 /**
@@ -350,8 +354,8 @@ export const moveInputSchema = z.object({
 export type MoveInput = z.infer<typeof moveInputSchema>;
 
 export const emptyInputSchema = z.object({
-  /** "starter": nothing leaves; what is in the tank becomes its starter. */
-  outcome: z.enum(["packaged", "delivered", "dumped", "other", "starter"]),
+  /** "starter": nothing leaves; what is in the tank becomes its starter. "used_as_starter": it leaves, for another batch. */
+  outcome: z.enum(["packaged", "delivered", "dumped", "other", "starter", "used_as_starter"]),
   emptiedAt: when,
   /** Tanks: gallons out; fewer than the fill holds leaves the rest in the tank. */
   volumeGal: gallons.nullish(),

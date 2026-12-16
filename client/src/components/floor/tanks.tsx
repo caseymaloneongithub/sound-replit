@@ -563,7 +563,7 @@ function EmptyForm({ fill, vessel, pending, onSubmit, onCancel }: {
   onCancel: () => void;
 }) {
   const isFridge = vessel.kind === "fridge";
-  const choices: Exclude<FillOutcome, "moved" | "starter" | "sale">[] = isFridge ? ["delivered", "dumped", "other"] : ["packaged", "dumped", "other"];
+  const choices: Exclude<FillOutcome, "moved" | "starter" | "sale">[] = isFridge ? ["delivered", "used_as_starter", "dumped", "other"] : ["packaged", "dumped", "other"];
   const [outcome, setOutcome] = useState<Exclude<FillOutcome, "moved" | "starter" | "sale">>(choices[0]);
   const have = isFridge ? fill.kegs ?? 0 : fill.volumeGal ?? 0;
   // Kegs are counted exactly; gallons get the same slack the server gives a remainder.
