@@ -285,7 +285,11 @@ function TaskDialog({ area, data, map, initial, pending, onSubmit, onClose }: {
     area,
     vesselId: kind === "other" ? null : vesselId || null,
     toVesselId: kind === "drain" && toVesselId !== "later" ? toVesselId : null,
-    flavorId: kind === "clean" || kind === "other" ? null : flavorId || null,
+    // A cleaning has no flavor to pick, but one from the production plan is listed for the
+    // flavor of the brew it comes before: that says whether the tank's starter goes back in,
+    // and it is how the plan knows the task as its own. An edit keeps it (review, 2026-12-15:
+    // changing the notes sent it empty, and the plan would list the cleaning a second time).
+    flavorId: kind === "clean" ? (initial?.kind === "clean" ? initial.flavorId : null) : kind === "other" ? null : flavorId || null,
     gallons: kind === "brew" || (kind === "drain" && !drainToFridge) ? numOrNull(gallons) : null,
     cases: kind === "can" ? intOrNull(cases) : null,
     halfBarrels: kind === "keg" || drainToFridge ? intOrNull(halves) : null,

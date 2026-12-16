@@ -4,7 +4,7 @@ import { createServer, type Server } from "http";
 import crypto from "crypto";
 import Stripe from "stripe";
 import { Configuration, PlaidApi, PlaidEnvironments, Products, CountryCode } from "plaid";
-import { storage } from "./storage";
+import { storage, RetailStatusChangeRefused } from "./storage";
 import { insertWholesaleCustomerSchema, insertWholesaleLocationSchema, insertWholesaleOrderSchema, insertProductSchema, insertWholesalePricingSchema, insertProductTypeSchema, retailOrders, retailCheckoutSessions, products, retailOrderItems, retailOrderItemsV2, inventoryAdjustments, updateProfileSchema, users, insertFlavorSchema, insertRetailProductSchema, insertWholesaleUnitTypeSchema, insertMaterialSchema, insertSupplierSchema, insertProcessSchema, insertProductionSchema, insertMaterialOrderSchema, retailProducts, retailProductFlavors, retailSubscriptions, retailSubscriptionItems, retailCartItems, flavors, insertAccountingCategorySchema, insertAccountingTransactionSchema, siteSettings, wholesaleOrderItems, wholesaleUnitTypes, deliveryRoutes, deliveryRouteStops } from "@shared/schema";
 import { eq, sql, and, or, asc, desc, isNull, inArray, gte, lt, ne } from "drizzle-orm";
 import { db } from "./db";
@@ -11629,15 +11629,22 @@ If you have any questions, please don't hesitate to reach out!`,
       }
 
       // A staff login marks an order ready (packed, when it ships) or fulfilled, and only
-      // forward: never back, never cancelled (owner, 2026-12-10).
+      // forward: never back, never cancelled (owner, 2026-12-10). Ready for pickup is a
+      // pickup order's step and packed a shipped order's, as the pages offer them.
+      const staffStep: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
+      const to = parsed.data.status;
+      const staffMayMove = (current: { status: string; fulfillmentMethod: string }) => {
+        if (to === 'pending' || !(to in staffStep) || !(current.status in staffStep) || staffStep[to] <= staffStep[current.status]) return false;
+        const ships = current.fulfillmentMethod === 'ship';
+        return to === 'packed' ? ships : to === 'ready_for_pickup' ? !ships : true;
+      };
+      const staffRefused = { message: "A staff login can only mark an order ready or fulfilled." };
       if (isStaffLogin(req)) {
+        // Asked here for a quick answer. What decides is the same rule asked again under
+        // the order's lock, where the change is written (below).
         const current = await storage.getRetailOrder(req.params.id);
         if (!current) return res.status(404).json({ message: "Order not found" });
-        const step: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
-        const to = parsed.data.status;
-        if (to === 'pending' || !(to in step) || !(current.status in step) || step[to] <= step[current.status]) {
-          return res.status(403).json({ message: "A staff login can only mark an order ready or fulfilled." });
-        }
+        if (!staffMayMove(current)) return res.status(403).json(staffRefused);
       }
 
       // A shipped order reaches 'fulfilled' only through the label purchase
@@ -11655,7 +11662,17 @@ If you have any questions, please don't hesitate to reach out!`,
       }
 
       const userId = parsed.data.status === 'fulfilled' ? req.user?.id : undefined;
-      const order = await storage.updateRetailOrderStatus(req.params.id, parsed.data.status, userId);
+      // The staff rule is put to the order as it stands under the lock the change is made
+      // under (review, 2026-12-15). Judged only on the read above, two taps at once both saw
+      // "pending": Fulfilled went through, then Ready for pickup took the order back out of
+      // fulfilled and put its stock back.
+      let order: Awaited<ReturnType<typeof storage.updateRetailOrderStatus>>;
+      try {
+        order = await storage.updateRetailOrderStatus(req.params.id, parsed.data.status, userId, isStaffLogin(req) ? staffMayMove : undefined);
+      } catch (refused) {
+        if (refused instanceof RetailStatusChangeRefused) return res.status(403).json(staffRefused);
+        throw refused;
+      }
       if (!order) {
         return res.status(404).json({ message: "Order not found" });
       }

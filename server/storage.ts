@@ -369,7 +369,7 @@ export interface IStorage {
   }>>;
   createRetailOrder(order: InsertRetailOrder): Promise<RetailOrder>;
   createRetailOrderItem(item: InsertRetailOrderItem): Promise<RetailOrderItem>;
-  updateRetailOrderStatus(id: string, status: string, userId?: string): Promise<RetailOrder | undefined>;
+  updateRetailOrderStatus(id: string, status: string, userId?: string, mayChange?: RetailStatusRule): Promise<RetailOrder | undefined>;
   cancelRetailOrderWithInventoryRestore(id: string, staffUserId: string, reason: string): Promise<void>;
   generateNextOrderNumber(): Promise<string>;
   updateWholesaleOrderFulfillment(id: string, userId: string): Promise<WholesaleOrder | undefined>;
@@ -474,6 +474,36 @@ export interface IStorage {
   getWholesaleLocationsNeedingGeocode(): Promise<WholesaleLocation[]>;
   
   seedData(): Promise<void>;
+}
+
+/**
+ * A rule a retail order's status change has to pass, asked of the order as it stands under
+ * the row lock the change is made under. A check made on an earlier read can be out of date
+ * by the time the change is written: two requests both saw "pending", and the slower one
+ * moved an order back out of fulfilled (review, 2026-12-15).
+ */
+export type RetailStatusRule = (current: { status: string; fulfillmentMethod: string }) => boolean;
+
+/** The rule said no: the order was left as it is. */
+export class RetailStatusChangeRefused extends Error {
+  constructor(public current: { status: string; fulfillmentMethod: string }) {
+    super(`A change of status from ${current.status} was refused`);
+  }
+}
+
+/**
+ * Lock a retail order's row for the rest of the transaction and put the rule to it. False
+ * when there is no such order; throws RetailStatusChangeRefused when the rule says no.
+ */
+async function holdRetailOrderFor(client: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> }, id: string, mayChange: RetailStatusRule): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT status, fulfillment_method FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+    [id],
+  );
+  if (!rows[0]) return false;
+  const current = { status: rows[0].status as string, fulfillmentMethod: rows[0].fulfillment_method as string };
+  if (!mayChange(current)) throw new RetailStatusChangeRefused(current);
+  return true;
 }
 
 export class PostgresStorage implements IStorage {
@@ -5060,12 +5090,17 @@ export class PostgresStorage implements IStorage {
     return result[0];
   }
 
-  async updateRetailOrderStatus(id: string, status: string, userId?: string): Promise<RetailOrder | undefined> {
+  async updateRetailOrderStatus(id: string, status: string, userId?: string, mayChange?: RetailStatusRule): Promise<RetailOrder | undefined> {
     if (status === 'fulfilled' && userId) {
       const stockWarnings: string[] = [];
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // The caller's rule, on the order as it is now, with the row held until this commits.
+        if (mayChange && !(await holdRetailOrderFor(client, id, mayChange))) {
+          await client.query('COMMIT');
+          return undefined;
+        }
 
         // Claim the transition FIRST, atomically: only the request that actually
         // flips the order to fulfilled deducts stock. A double-tap, a retry, or two
@@ -5224,6 +5259,11 @@ export class PostgresStorage implements IStorage {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // The caller's rule, on the order as it is now, with the row held until this commits.
+        if (mayChange && !(await holdRetailOrderFor(client, id, mayChange))) {
+          await client.query('COMMIT');
+          return undefined;
+        }
         const result = await client.query(
           `UPDATE retail_orders ro
            SET status = $1, updated_at = now(),

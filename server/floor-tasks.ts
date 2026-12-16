@@ -155,9 +155,15 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
         await emptyFill(tx, batch.id, { outcome: "other", emptiedAt: at, leaves: "clean", notes: notes ?? "Gone when the tank was cleaned" }, by);
         return { result: { cleanedAt: at.toISOString(), cleanedBefore, emptied: true }, ...nothing };
       }
-      if (keeps) await tx.update(vessels).set({ cleanedAt: at }).where(eq(vessels.id, vessel.id));
-      else await tx.update(vessels).set({ status: "clean", starterFlavorId: null, starterGal: null, statusAt: at, cleanedAt: at }).where(eq(vessels.id, vessel.id));
-      return { result: { cleanedAt: at.toISOString(), cleanedBefore, ...(keeps ? { starterKept: true } : {}) }, ...nothing };
+      if (keeps) {
+        await tx.update(vessels).set({ cleanedAt: at }).where(eq(vessels.id, vessel.id));
+        return { result: { cleanedAt: at.toISOString(), cleanedBefore, starterKept: true }, ...nothing };
+      }
+      // The tank is marked clean. What it was marked as goes on the record with the cleaning,
+      // so unchecking the task puts that back too (review, 2026-12-15).
+      const statusBefore = { status: vessel.status, starterFlavorId: vessel.starterFlavorId, starterGal: num(vessel.starterGal), statusAt: iso(vessel.statusAt) };
+      await tx.update(vessels).set({ status: "clean", starterFlavorId: null, starterGal: null, statusAt: at, cleanedAt: at }).where(eq(vessels.id, vessel.id));
+      return { result: { cleanedAt: at.toISOString(), cleanedBefore, statusBefore }, ...nothing };
     }
 
     case "brew": {
@@ -585,14 +591,43 @@ export function registerFloorTaskRoutes(
           throw new HttpError(409, "Checking this off recorded what was done. Correct it on the tank or in Productions.");
         }
         // A cleaning checked off by mistake comes off the record again, while it is still the
-        // tank's latest: the count of batches since cleaning goes back to what it was. The
-        // tank's status stays as it is, as it always has; the staff set it on the tank.
+        // tank's latest: the count of batches since cleaning goes back to what it was.
         const was = task.result as TaskResult | null;
         if (task.kind === "clean" && task.vesselId && was?.cleanedAt) {
           await lockTankMap(tx);
-          const [vessel] = await tx.select({ cleanedAt: vessels.cleanedAt }).from(vessels).where(eq(vessels.id, task.vesselId));
+          const [vessel] = await tx.select().from(vessels).where(eq(vessels.id, task.vesselId));
           if (vessel?.cleanedAt && +new Date(vessel.cleanedAt) === +new Date(was.cleanedAt)) {
-            await tx.update(vessels).set({ cleanedAt: was.cleanedBefore ? new Date(was.cleanedBefore) : null }).where(eq(vessels.id, task.vesselId));
+            const patch: Partial<typeof vessels.$inferInsert> = { cleanedAt: was.cleanedBefore ? new Date(was.cleanedBefore) : null };
+            // The check-off also marked the tank clean, unless its starter went back in or it
+            // was recorded as before the batch in it. That mark goes too, while the tank is
+            // still as the check-off left it: empty, and marked clean at that same moment.
+            // Left on, the tank would go on counting no batches since a cleaning that never
+            // was (review, 2026-12-15: a tank with four batches behind it read zero). A status
+            // set on the tank since then is the staff's own, and stays.
+            const markedClean = !was.starterKept && !was.beforeBatch;
+            const asLeft = vessel.status === "clean" && !!vessel.statusAt && +new Date(vessel.statusAt) === +new Date(was.cleanedAt)
+              && (await openFillsIn(tx, vessel.id)).length === 0;
+            if (markedClean && asLeft) {
+              const before = was.statusBefore;
+              // The starter it was marked as holding, if that flavor is still on record.
+              const starter = before?.status === "starter" && before.starterFlavorId
+                ? (await tx.select({ id: flavors.id }).from(flavors).where(eq(flavors.id, before.starterFlavorId)))[0] ?? null
+                : null;
+              if (before && (before.status !== "starter" || starter)) {
+                patch.status = before.status;
+                patch.starterFlavorId = starter?.id ?? null;
+                patch.starterGal = starter && before.starterGal != null ? before.starterGal.toFixed(2) : null;
+                patch.statusAt = before.statusAt ? new Date(before.statusAt) : null;
+              } else {
+                // Checked off before the status was kept with the cleaning, so what the tank
+                // was marked as isn't known. The cleaning is to do again, and the tank says so.
+                patch.status = "needs_cleaning";
+                patch.starterFlavorId = null;
+                patch.starterGal = null;
+                patch.statusAt = new Date();
+              }
+            }
+            await tx.update(vessels).set(patch).where(eq(vessels.id, task.vesselId));
           }
         }
         await tx.update(floorTasks).set({ doneAt: null, doneByUserId: null, result: null, fillId: null, productionId: null }).where(eq(floorTasks.id, task.id));

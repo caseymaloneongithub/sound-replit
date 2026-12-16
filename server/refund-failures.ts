@@ -32,6 +32,11 @@
  * the event are written in one transaction, so a webhook that fails halfway leaves nothing
  * behind and Stripe's retry does all of it.
  *
+ * Stripe's word usually comes by webhook (followUpAppRefund). It can also come in Stripe's
+ * own answer to the call that is settling the refund, which then follows it up from there
+ * (failOperationRefund) and reports the refund as not made. Whichever gets here first does
+ * the work; the other finds it done.
+ *
  * Not done here: the customer is not emailed that the refund failed (staff contact them,
  * the alert says so), and nothing is refunded again by itself.
  */
@@ -63,7 +68,7 @@ const brewDay = (at: Date) => at.toLocaleDateString("en-US", { timeZone: PICKUP_
 /** Stripe's two ways of saying the money never reached the customer. */
 const neverArrived = (status: string | null) => status === "failed" || status === "canceled";
 
-type Ending = Pick<Stripe.Refund, "status" | "failure_reason">;
+type Ending = { status: string | null; failure_reason?: string | null };
 
 /** "failed at Stripe (expired or canceled card)" */
 function howItEnded(refund: Ending): string {
@@ -133,7 +138,21 @@ export async function followUpAppRefund(refund: Stripe.Refund): Promise<RefundFo
 
 type Outcome = { result: RefundFollowUp; afterCommit?: () => void };
 
-async function operationRefundFailed(operationId: string, refund: Stripe.Refund): Promise<RefundFollowUp> {
+/** What following a failed refund up reads of it. */
+type FailedRefund = { id: string; status: string | null; failure_reason?: string | null };
+
+/**
+ * The same follow-up for a caller that already knows whose refund it is: runRetailRefund,
+ * when the refund Stripe hands back for an operation is one Stripe has failed or canceled
+ * (an earlier attempt's, found again before Stripe's event about it was taken in). Does
+ * nothing for a refund that hasn't failed, and nothing twice.
+ */
+export async function failOperationRefund(operationId: string, refund: FailedRefund): Promise<RefundFollowUp> {
+  if (!neverArrived(refund.status)) return "nothing";
+  return operationRefundFailed(operationId, refund);
+}
+
+async function operationRefundFailed(operationId: string, refund: FailedRefund): Promise<RefundFollowUp> {
   const outcome = await db.transaction(async (tx): Promise<Outcome> => {
     const [found] = await tx
       .select({ orderId: retailOrderRefunds.orderId })

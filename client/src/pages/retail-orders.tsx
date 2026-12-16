@@ -307,9 +307,25 @@ export default function RetailOrders() {
         } catch {
         }
       } else if (error.message) {
-        errorMessage = error.message;
+        // The server's own sentence: a refund Stripe didn't complete answers with
+        // what happened to the money, which has to be readable here.
+        errorMessage = apiErrorMessage(error, errorMessage);
+        // Stripe's own reason, when the server passes one on: it was only legible in the raw text.
+        try {
+          const said = JSON.parse(String(error.message).replace(/^\d{3}: /, ''))?.stripeError;
+          if (typeof said === 'string' && said) errorMessage += ` Stripe said: ${said}`;
+        } catch {
+          // Not JSON: nothing more to add.
+        }
       }
 
+      // The order may have changed even so: a refund Stripe failed leaves a note on it.
+      queryClient.invalidateQueries({
+        predicate: (query) => {
+          const key = query.queryKey[0];
+          return typeof key === 'string' && key.startsWith('/api/retail/orders');
+        },
+      });
       toast({
         title: "Error",
         description: errorMessage,
@@ -1265,7 +1281,11 @@ function PaymentBalance({ order, canRefund }: { order: RetailOrderWithItems; can
         description: res?.message || 'Back to the card the order was paid with.',
       });
     },
-    onError: (e: any) => toast({ title: "Refund failed", description: e.message, variant: 'destructive' }),
+    onError: (e: any) => {
+      // The order may have changed even so: a refund Stripe failed leaves a note on it.
+      invalidateOrders();
+      toast({ title: "Refund failed", description: apiErrorMessage(e, "The refund didn't go through."), variant: 'destructive' });
+    },
   });
 
   if (!isPaid || order.status === 'cancelled') return null;

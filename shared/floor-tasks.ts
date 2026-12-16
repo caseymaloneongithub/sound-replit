@@ -250,6 +250,12 @@ export type TaskResult = {
   /** Clean: when the tank was cleaned, and the cleaning on record before it, which unchecking puts back. */
   cleanedAt?: string;
   cleanedBefore?: string | null;
+  /**
+   * Clean: what the tank was marked as before this cleaning marked it clean (needs cleaning,
+   * a flavor's starter, clean already, or nothing). Unchecking puts that back as well: an
+   * empty tank marked clean counts no batches since cleaning, whatever its dates say.
+   */
+  statusBefore?: { status: string | null; starterFlavorId: string | null; starterGal: number | null; statusAt: string | null };
   /** Clean: the tank's starter was set aside and went back in, so the map still shows it. */
   starterKept?: boolean;
   /** Clean: checked off after the brew that followed it; recorded as done just before that batch. */

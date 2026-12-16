@@ -16,7 +16,9 @@
  * Stripe idempotency key BEFORE the Stripe call, settled after it, and a
  * pending one is always reconciled before a new refund is allowed — so a
  * refund that reached Stripe but whose bookkeeping failed can never be issued
- * a second time, however the order is edited in between.
+ * a second time, however the order is edited in between. A refund Stripe has
+ * failed is never reported as made: the call that issued it says so, whether
+ * Stripe's word arrived first by webhook or in its own answer.
  */
 import { randomUUID } from "node:crypto";
 import { shippingBoxes } from "@shared/schema";
@@ -282,7 +284,15 @@ export type RefundGateway = { refunds: { create: Stripe["refunds"]["create"]; li
 /** Stripe metadata key that ties a refund back to the operation that made it. */
 const OP_METADATA_KEY = "retail_refund_op";
 
-type StripeRefundSummary = { id: string; amount: number; created: number; metadata?: Record<string, string> | null };
+type StripeRefundSummary = { id: string; amount: number; created: number; status: string | null; failure_reason: string | null; metadata?: Record<string, string> | null };
+
+/**
+ * A refund as settling needs it. `status` is Stripe's own, when Stripe was asked: null for
+ * one read back from this database, which another call has already settled.
+ */
+type OpRefund = { id: string; status: string | null; failure_reason: string | null };
+const asOpRefund = (r: { id: string; status?: string | null; failure_reason?: string | null }): OpRefund =>
+  ({ id: r.id, status: r.status ?? null, failure_reason: r.failure_reason ?? null });
 
 /** Every refund Stripe has against the charge. The list is the authoritative
  *  record — idempotency keys are only kept ~24 hours, so a key alone can't
@@ -292,7 +302,7 @@ async function listRefunds(stripe: RefundGateway, paymentIntentId: string): Prom
   let startingAfter: string | undefined;
   for (let page = 0; page < 10; page++) {
     const batch = await stripe.refunds.list({ payment_intent: paymentIntentId, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) });
-    out.push(...batch.data.map((r) => ({ id: r.id, amount: r.amount, created: r.created, metadata: r.metadata })));
+    out.push(...batch.data.map((r) => ({ id: r.id, amount: r.amount, created: r.created, status: r.status ?? null, failure_reason: r.failure_reason ?? null, metadata: r.metadata })));
     if (!batch.has_more || batch.data.length === 0) break;
     startingAfter = batch.data[batch.data.length - 1].id;
   }
@@ -308,10 +318,10 @@ type OpRow = typeof retailOrderRefunds.$inferSelect;
  * refund of the same amount, created no earlier than the operation, that no
  * other operation on this order has claimed.
  */
-async function findRefundForOp(stripe: RefundGateway, paymentIntentId: string, op: OpRow): Promise<{ id: string } | null> {
+async function findRefundForOp(stripe: RefundGateway, paymentIntentId: string, op: OpRow): Promise<OpRefund | null> {
   const refunds = await listRefunds(stripe, paymentIntentId);
   const tagged = refunds.find((r) => r.metadata?.[OP_METADATA_KEY] === op.id);
-  if (tagged) return { id: tagged.id };
+  if (tagged) return asOpRefund(tagged);
 
   // Refunds claimed by OTHER operations on this order. The operation being
   // recovered is excluded on purpose: a concurrent recovery may already have
@@ -327,7 +337,7 @@ async function findRefundForOp(stripe: RefundGateway, paymentIntentId: string, o
   const untagged = refunds
     .filter((r) => !r.metadata?.[OP_METADATA_KEY] && r.amount === cents && r.created >= notBefore && !claimed.has(r.id))
     .sort((a, b) => a.created - b.created)[0];
-  return untagged ? { id: untagged.id } : null;
+  return untagged ? asOpRefund(untagged) : null;
 }
 
 /**
@@ -340,9 +350,9 @@ async function findRefundForOp(stripe: RefundGateway, paymentIntentId: string, o
  */
 /** A refund another caller already recorded against this very operation —
  *  two staff retrying the same stalled refund must end up sharing one. */
-async function refundAlreadyRecorded(op: OpRow): Promise<{ id: string } | null> {
+async function refundAlreadyRecorded(op: OpRow): Promise<OpRefund | null> {
   const [row] = await db.select({ status: retailOrderRefunds.status, refundId: retailOrderRefunds.stripeRefundId }).from(retailOrderRefunds).where(eq(retailOrderRefunds.id, op.id));
-  return row?.status === "done" && row.refundId ? { id: row.refundId } : null;
+  return row?.status === "done" && row.refundId ? { id: row.refundId, status: null, failure_reason: null } : null;
 }
 
 /** The Node SDK reports an idempotency-key parameter mismatch as
@@ -350,19 +360,19 @@ async function refundAlreadyRecorded(op: OpRow): Promise<{ id: string } | null> 
 const isIdempotencyMismatch = (error: any) =>
   error?.type === "StripeIdempotencyError" || error?.rawType === "idempotency_error" || error?.type === "idempotency_error";
 
-async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string, op: OpRow, reconciling: boolean): Promise<{ id: string }> {
+async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string, op: OpRow, reconciling: boolean): Promise<OpRefund> {
   if (reconciling) {
     const existing = (await refundAlreadyRecorded(op)) ?? (await findRefundForOp(stripe, paymentIntentId, op));
     if (existing) return existing;
   }
   const params = { payment_intent: paymentIntentId, amount: Math.round(Number(op.amount) * 100), metadata: { [OP_METADATA_KEY]: op.id } };
   try {
-    return await stripe.refunds.create(params, { idempotencyKey: op.idempotencyKey });
+    return asOpRefund(await stripe.refunds.create(params, { idempotencyKey: op.idempotencyKey }));
   } catch (error: any) {
     if (!isIdempotencyMismatch(error)) throw error;
     const existing = (await refundAlreadyRecorded(op)) ?? (await findRefundForOp(stripe, paymentIntentId, op));
     if (existing) return existing;
-    return await stripe.refunds.create(params, { idempotencyKey: `${op.idempotencyKey}:retagged` });
+    return asOpRefund(await stripe.refunds.create(params, { idempotencyKey: `${op.idempotencyKey}:retagged` }));
   }
 }
 
@@ -391,6 +401,13 @@ export type RefundResult = {
  *  3. Under the order lock again: settle the operation exactly once and move
  *     the paid amount down by its amount (a deposit refund also stamps
  *     depositRefundedAt).
+ *
+ * It answers with a result only for a refund that stands. Stripe can fail one it
+ * accepted, and its word can get here before step 3 does: by webhook, which closes the
+ * operation as failed (server/refund-failures.ts), or in the refund Stripe hands back,
+ * which is then closed the same way from here. Either way step 3 finds the operation
+ * failed, changes nothing, and the call is refused with what happened (review,
+ * 2026-12-15: it answered as if another call had settled it, and the page said refunded).
  */
 export async function runRetailRefund(stripe: RefundGateway, orderId: string, kind: RefundKind, byUserId: string | null): Promise<RefundResult> {
   const op = await db.transaction(async (tx) => {
@@ -430,7 +447,7 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
   });
 
   const amount = Number(op.row.amount);
-  let refund: { id: string } | null = null;
+  let refund: OpRefund | null = null;
   try {
     refund = await issueOrFindRefund(stripe, op.paymentIntentId, op.row, op.reconciled);
   } catch (error: any) {
@@ -449,11 +466,24 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
   }
 
   const refundId = refund!.id;
+  // The refund Stripe handed back is one it has already failed, or one canceled in the
+  // dashboard: an earlier attempt's, found again here before Stripe's event about it was
+  // taken in. The money never arrived, so it is followed up as that event would be, once
+  // (the operation closed as failed, the order noted, staff alerted), and step 3 below
+  // finds the operation failed.
+  const stripeFailedIt = refund!.status === "failed" || refund!.status === "canceled";
+  if (stripeFailedIt) {
+    const { failOperationRefund } = await import("./refund-failures");
+    await failOperationRefund(op.row.id, { id: refundId, status: refund!.status, failure_reason: refund!.failure_reason });
+  }
+
   // The success event is recorded only after the bookkeeping COMMITS: Stripe has
   // the money moved either way, but "settled" in Site Events must mean the order
   // says so too. A failed commit is its own alert and leaves the operation
   // pending, where the next attempt reconciles it against Stripe.
   let orderNumber: string | null = null;
+  // When this call settled nothing: how the operation stands, read under the same lock.
+  let stands: { status: string; stripeRefundId: string | null } | null = null;
   try {
     orderNumber = await db.transaction(async (tx) => {
       const [order] = await tx.select().from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
@@ -462,7 +492,16 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
         .set({ status: "done", stripeRefundId: refundId, completedAt: new Date() })
         .where(and(eq(retailOrderRefunds.id, op.row.id), eq(retailOrderRefunds.status, "pending")))
         .returning();
-      if (!settled || !order) return null; // a concurrent call settled it first
+      if (!settled || !order) {
+        // Not this call's to settle. A concurrent call settled it first, or it was closed
+        // as failed while Stripe was being asked: which one decides what this call reports.
+        const [now] = await tx
+          .select({ status: retailOrderRefunds.status, stripeRefundId: retailOrderRefunds.stripeRefundId })
+          .from(retailOrderRefunds)
+          .where(eq(retailOrderRefunds.id, op.row.id));
+        stands = now ?? null;
+        return null;
+      }
       const patch: Partial<typeof retailOrders.$inferInsert> = {
         amountPaid: Math.max(0, money(effectiveAmountPaid(order) - amount)).toFixed(2),
         updatedAt: new Date(),
@@ -486,6 +525,29 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
       ref: { type: "retail_order", id: orderId },
     });
     throw error;
+  }
+
+  // Settled by nobody: the operation is closed as failed (or is gone), so no refund is
+  // reported. The order was left as it stood.
+  const ended = stands as { status: string; stripeRefundId: string | null } | null;
+  if (!orderNumber && ended?.status !== "done") {
+    if (stripeFailedIt || (ended?.status === "failed" && ended.stripeRefundId === refundId)) {
+      // Stripe failed this very refund. Its follow-up noted the order and raised the alert
+      // that says what to do (refund.app_failed), so nothing more is recorded here.
+      console.warn(`[RETAIL REFUND] ${op.row.kind} $${amount.toFixed(2)} refund ${refundId} was failed by Stripe before it was settled: reported as not refunded`);
+      throw new OrderEditError(409, `Stripe didn't complete this $${amount.toFixed(2)} refund: the customer has not been refunded. The alert in Site Events says what to do next.`);
+    }
+    // Closed some other way, while Stripe holds a refund for it: another attempt at this
+    // operation was turned down as this one went through. The order doesn't show the refund.
+    console.error(`[RETAIL REFUND] ${op.row.kind} $${amount.toFixed(2)} refunded in Stripe (${refundId}) but its operation was already closed (${ended?.status ?? "missing"}): the order wasn't updated`);
+    void recordEvent({
+      severity: "alert",
+      kind: "refund.bookkeeping_failed",
+      message: `${op.row.kind} refund of $${amount.toFixed(2)} went through in Stripe (${refundId}), but its operation here had already been closed as failed by another attempt, so the order wasn't updated. Check the payment in Stripe before refunding again.`,
+      detail: { operationId: op.row.id, stripeRefundId: refundId, operationStatus: ended?.status ?? null },
+      ref: { type: "retail_order", id: orderId },
+    });
+    throw new OrderEditError(409, `Stripe took this $${amount.toFixed(2)} refund, but the order couldn't be updated to show it. Check the payment in Stripe before refunding again.`);
   }
 
   if (orderNumber) {
