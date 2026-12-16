@@ -11767,9 +11767,12 @@ If you have any questions, please don't hesitate to reach out!`,
   });
 
   app.post("/api/retail/orders/:id/cancel-with-refund", isAuthenticated, isAdmin, async (req, res) => {
+    // Whether the order has been cancelled yet. An answer that isn't a success says which
+    // (orderCancelled), since the page has to tell the admin that before anything else.
+    let orderCancelled = false;
     try {
       if (!stripe) {
-        return res.status(500).json({ message: "Stripe is not configured" });
+        return res.status(500).json({ message: "Stripe is not configured", orderCancelled: false });
       }
 
       const order = await storage.getRetailOrder(req.params.id);
@@ -11797,9 +11800,12 @@ If you have any questions, please don't hesitate to reach out!`,
       // cancels nothing.
       let handedBack = await handedBackOutsideStripe(order.id);
 
+      // What the admin is told if the refund can't be made (cancelRefundAnswer). Loaded
+      // before anything changes, so nothing can come between a cancelled order and its answer.
+      const { cancelRefundAnswer, recordCancelRefundProblem } = await import('./retail-order-edits');
+
       // Cancel order and restore inventory in a transaction FIRST
       // This ensures database consistency even if Stripe refund fails
-      let orderCancelled = false;
       try {
         await storage.cancelRetailOrderWithInventoryRestore(
           req.params.id,
@@ -11811,14 +11817,19 @@ If you have any questions, please don't hesitate to reach out!`,
       } catch (dbError: any) {
         // Database transaction failed - order is NOT cancelled
         console.error('[CANCEL ORDER] Database transaction failed:', dbError);
-        return res.status(500).json({ 
-          message: "Failed to cancel order in database",
-          details: dbError.message 
+        return res.status(500).json({
+          message: "The order couldn't be cancelled, and nothing was refunded. Try again.",
+          orderCancelled: false,
+          details: dbError.message
         });
       }
 
-      // Process refund via Stripe AFTER database transaction succeeds
-      // If this fails, the order is cancelled but we can retry the refund manually
+      // Process refund via Stripe AFTER database transaction succeeds. If it can't be
+      // made the order stays cancelled, and the answer says how the refund stands.
+      // Whether Stripe has been asked for the refund yet, and what was to go back where
+      // that is known: both decide what a failure is answered with.
+      let asked = false;
+      let owedCents: number | null = null;
       try {
         // Marked as the app's own, so the refund.created webhook doesn't record it a second time.
         const { CANCEL_REFUND_METADATA_KEY, emailRetailRefund } = await import('./refund-notices');
@@ -11842,7 +11853,9 @@ If you have any questions, please don't hesitate to reach out!`,
               message: `Order cancelled. No refund was made: the $${handedBack.toFixed(2)} keg deposit already handed back covers what was left of the payment.`,
             });
           }
+          owedCents = amountCents;
         }
+        asked = true;
         const refund = await stripe.refunds.create(
           { payment_intent: order.stripePaymentIntentId, ...(amountCents != null ? { amount: amountCents } : {}), metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
           { idempotencyKey: `retail-cancel-refund:${order.id}` },
@@ -11862,25 +11875,66 @@ If you have any questions, please don't hesitate to reach out!`,
             : `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card.` 
         });
       } catch (refundError: any) {
-        // Order is already cancelled, but refund failed
-        // Log the error and return appropriate message to staff
-        console.error('[CANCEL ORDER] Stripe refund failed for cancelled order:', order.orderNumber, refundError);
-        
-        return res.status(500).json({ 
-          message: handedBack > 0
-            ? `Order was cancelled and inventory restored, but Stripe refund failed. Please manually issue refund in Stripe Dashboard, less the $${handedBack.toFixed(2)} keg deposit already handed back.`
-            : "Order was cancelled and inventory restored, but Stripe refund failed. Please manually issue refund in Stripe Dashboard.",
+        // The order is cancelled and the refund wasn't made, or isn't known to have been.
+        // It used to answer "Stripe refund failed. Please manually issue refund in Stripe
+        // Dashboard", or "retry this endpoint", whatever had gone wrong: see cancelRefundAnswer.
+        const context = { orderNumber: order.orderNumber, asked, owedCents, handedBack };
+        const first = cancelRefundAnswer(refundError, context);
+        if (first.outcome === 'nothing_left') {
+          console.log('[CANCEL ORDER] Nothing left to refund, Stripe shows the payment as refunded in full, order:', order.orderNumber);
+          return res.json({ success: true, refundId: null, refunded: 0, handedBack, message: first.message });
+        }
+        let problem = first;
+        if (problem.outcome === 'refused' && owedCents == null) {
+          // Stripe answered, so it can say what is left of the payment: the figure the
+          // customer is still owed. Without it the answer says "what is left".
+          try {
+            const intent = await stripe.paymentIntents.retrieve(order.stripePaymentIntentId, { expand: ['latest_charge'] });
+            const charge = intent.latest_charge && typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+            const left = charge ? charge.amount_captured - charge.amount_refunded - Math.round(handedBack * 100) : 0;
+            if (left > 0) {
+              const withFigure = cancelRefundAnswer(refundError, { ...context, owedCents: left });
+              if (withFigure.outcome !== 'nothing_left') {
+                owedCents = left;
+                problem = withFigure;
+              }
+            }
+          } catch {
+            // The answer goes without the figure.
+          }
+        }
+        console.error('[CANCEL ORDER] Refund not made for cancelled order:', order.orderNumber, problem.outcome, refundError);
+        // Kept where it stays: the page's pop-up is gone in half a minute.
+        await recordCancelRefundProblem(order.id, problem, {
+          refundKind: 'cancellation',
+          // What was to go back to the card, where that is known.
+          amount: owedCents != null ? owedCents / 100 : null,
+          handedBack,
+          paymentIntentId: order.stripePaymentIntentId,
+          stripeError: refundError?.message ?? null,
+          customerEmailed: false,
+        });
+        return res.status(problem.status).json({
+          message: problem.message,
+          orderCancelled: true,
+          refund: problem.outcome,
           orderNumber: order.orderNumber,
           orderId: order.id,
           paymentIntentId: order.stripePaymentIntentId,
-          stripeError: refundError.message,
-          action: "Issue refund manually or retry this endpoint"
+          stripeError: refundError?.message ?? null,
         });
       }
     } catch (error: any) {
-      // Unexpected error
+      // Unexpected error. After the order was cancelled it can't be said how the refund
+      // stands; before that, nothing was done.
       console.error("Unexpected error in cancel-with-refund:", error);
-      res.status(500).json({ message: error.message || "Unexpected error occurred" });
+      res.status(500).json(orderCancelled
+        ? {
+            message: "The order is cancelled, but its refund wasn't confirmed, so it may or may not have gone through. Check the payment in Stripe: anything still left on it, beyond any keg deposit already handed back, has not been refunded and can be refunded there.",
+            orderCancelled: true,
+            refund: "unconfirmed",
+          }
+        : { message: "The order couldn't be cancelled, and nothing was refunded. Try again.", orderCancelled: false });
     }
   });
 

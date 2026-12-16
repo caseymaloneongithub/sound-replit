@@ -28,10 +28,11 @@ import type Stripe from "stripe";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
-import { recordEvent } from "./ops-events";
+import { recordEvent, recordEventInTransaction } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
 import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
 import { REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
+import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
  *  checkout and billing paths; an edited order is re-taxed at the same rate. */
@@ -627,4 +628,149 @@ export function refundFailureAnswer(error: any, asked: RefundKind): { status: nu
   // refund in hand, or the order couldn't be updated after Stripe took the refund. The
   // operation stays open and the next try finishes it.
   return { status: 500, message: REFUND_NOT_CONFIRMED };
+}
+
+/**
+ * How the refund stands when "Cancel order with refund" has cancelled the order and then
+ * couldn't make the refund:
+ * - nothing_left: Stripe shows the payment as refunded in full already. The customer has
+ *   the money, so this is no failure and is answered as a success.
+ * - refused: Stripe said no, so nothing was refunded.
+ * - not_asked: what failed came before Stripe was asked, so nothing was refunded.
+ * - unconfirmed: it may or may not have gone through.
+ */
+export type CancelRefundAnswer =
+  | { outcome: "nothing_left"; message: string }
+  | {
+      outcome: "refused" | "not_asked" | "unconfirmed";
+      status: number;
+      /** For the admin, on the page. */
+      message: string;
+      /** For Site Events, where it stays after the page's pop-up has gone. */
+      alert: string;
+      /** For the order's notes. */
+      note: string;
+    };
+
+/**
+ * What the admin is told when the cancel-with-refund route has cancelled an order and its
+ * refund then can't be made, or isn't known to have been. The order is cancelled whatever
+ * happened to the money, so every answer says that first.
+ *
+ * The answer used to be "Order was cancelled and inventory restored, but Stripe refund
+ * failed. Please manually issue refund in Stripe Dashboard", with "or retry this endpoint",
+ * whatever had gone wrong (owner's task, 2026-12-16). Retrying can't work: the route turns
+ * away an order that is already cancelled. And it told three different things apart badly:
+ *
+ * - After a refund to the card has failed, Stripe refuses any later refund of the payment
+ *   (asked through its API in test mode, 2026-12-16), so the money has to go back another
+ *   way. The answer says how much where Stripe will say what is left.
+ * - A payment already refunded in full (a refund made in Stripe before the order was
+ *   cancelled here) leaves nothing to do, and was reported as a failed refund.
+ * - A refund that wasn't confirmed may have been made. What is still left on the payment in
+ *   Stripe is what has not gone back, whether or not it was: the route asks for all that is
+ *   left, less a keg deposit already handed back. So that is the rule the answer gives.
+ *
+ * Nothing in the app can finish a cancelled order's refund, so where one is still to make
+ * the answer sends the admin to Stripe. A refund made there comes back by webhook as one
+ * made outside the app: noted on the order, and emailed to the customer
+ * (server/refund-notices.ts).
+ */
+export function cancelRefundAnswer(
+  error: any,
+  o: {
+    orderNumber: string;
+    /** Stripe was asked for the refund. False when what failed came before that. */
+    asked: boolean;
+    /** What was to go back to the card, in cents, where that is known. */
+    owedCents: number | null;
+    /** A keg deposit already handed back outside Stripe, which the refund leaves out. */
+    handedBack: number;
+  },
+): CancelRefundAnswer {
+  const usd = (n: number) => `$${n.toFixed(2)}`;
+  const day = new Date().toLocaleDateString("en-US", { timeZone: PICKUP_POLICY.timezone });
+  const cancelled = `Order #${o.orderNumber} is cancelled`;
+  const keg = o.handedBack > 0 ? `the ${usd(o.handedBack)} keg deposit already handed back` : null;
+
+  if (!o.asked) {
+    const next = `Refund what is left of the payment in Stripe${keg ? `, less ${keg}` : ""}.`;
+    return {
+      outcome: "not_asked",
+      status: 500,
+      message: `${cancelled}, but the refund couldn't be started, so nothing was refunded. ${next}`,
+      alert: `The refund for cancelling ${o.orderNumber} couldn't be started, so nothing was refunded and the customer wasn't emailed. The order stays cancelled. ${next}`,
+      note: `Cancelled, but the refund couldn't be started; the customer wasn't refunded (${day})`,
+    };
+  }
+
+  if (stripeRefusedIt(error)) {
+    if (error?.code === "charge_already_refunded") {
+      return { outcome: "nothing_left", message: "Order cancelled. No refund was made: Stripe shows the payment as already refunded in full." };
+    }
+    if (cardFailedARefundBefore(error)) {
+      const why = "Stripe won't send another refund to the card that paid it, because an earlier refund to it failed";
+      const next = o.owedCents != null
+        ? `Pay the customer the ${usd(o.owedCents / 100)} another way.${keg ? ` That leaves out ${keg}.` : ""}`
+        : `Pay the customer what is left of the payment another way${keg ? `, less ${keg}` : ""}.`;
+      return {
+        outcome: "refused",
+        status: 409,
+        message: `${cancelled}, but nothing was refunded: ${why}. ${next}`,
+        alert: `The refund for cancelling ${o.orderNumber} couldn't be made: ${why}. The customer has not had the money back and wasn't emailed. The order stays cancelled. ${next}`,
+        note: `Cancelled, but Stripe won't refund that card again; the customer wasn't refunded (${day})`,
+      };
+    }
+    const said = String(error?.message ?? "").trim().replace(/\.+$/, "");
+    const stripeSaid = said ? ` Stripe said: ${said}.` : "";
+    const next = "Look at the payment in Stripe to see what, if anything, the customer is still owed.";
+    return {
+      outcome: "refused",
+      status: 409,
+      message: `${cancelled}, but Stripe turned the refund down, so nothing was refunded.${stripeSaid} ${next}`,
+      alert: `Stripe turned down the refund for cancelling ${o.orderNumber}, so nothing was refunded and the customer wasn't emailed.${stripeSaid} The order stays cancelled. ${next}`,
+      note: `Cancelled, but Stripe turned the refund down; the customer wasn't refunded (${day})`,
+    };
+  }
+
+  const next = `Check the payment in Stripe: anything still left on it${keg ? `, beyond ${keg},` : ""} has not been refunded and can be refunded there.`;
+  return {
+    outcome: "unconfirmed",
+    status: 500,
+    message: `${cancelled}, but the refund wasn't confirmed, so it may or may not have gone through. ${next}`,
+    alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${next} If nothing ${keg ? "more than the deposit " : ""}is left, the customer has the money back, though the app sent them no email about it.`,
+    note: `Cancelled, but the refund wasn't confirmed: check the payment in Stripe (${day})`,
+  };
+}
+
+/**
+ * Keeps what cancelRefundAnswer said: a line on the order's notes and an alert in Site
+ * Events, written together. The page shows the answer for half a minute, and nothing else
+ * in the app shows that a cancelled order's payment was never returned. Never throws: the
+ * admin is answered whether or not this could be written.
+ */
+export async function recordCancelRefundProblem(
+  orderId: string,
+  problem: Exclude<CancelRefundAnswer, { outcome: "nothing_left" }>,
+  detail: Record<string, unknown>,
+): Promise<void> {
+  try {
+    const emailAlert = await db.transaction(async (tx) => {
+      const [order] = await tx.select({ notes: retailOrders.notes }).from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
+      await tx
+        .update(retailOrders)
+        .set({ notes: `${order?.notes ? order.notes + " — " : ""}${problem.note}`, updatedAt: new Date() })
+        .where(eq(retailOrders.id, orderId));
+      return recordEventInTransaction(tx, {
+        severity: "alert",
+        kind: problem.outcome === "unconfirmed" ? "refund.cancel_unconfirmed" : "refund.cancel_not_made",
+        message: problem.alert,
+        detail: { outcome: problem.outcome, ...detail },
+        ref: { type: "retail_order", id: orderId },
+      });
+    });
+    emailAlert();
+  } catch (e: any) {
+    console.error(`[CANCEL ORDER] The refund problem on order ${orderId} (${problem.outcome}) couldn't be recorded: ${e?.message}`);
+  }
 }

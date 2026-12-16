@@ -11,8 +11,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
 import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, Pencil, Mail, Trash2, Plus } from "lucide-react";
-import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
-import { refundErrorToast } from "@/lib/refund-errors";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { cancelWithRefundErrorToast, refundErrorToast } from "@/lib/refund-errors";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
@@ -239,30 +239,12 @@ export default function RetailOrders() {
         description: data?.message || "Order has been cancelled and refund has been processed",
       });
     },
-    onError: (error: any) => {
-      // The order may be cancelled with its refund still to make by hand: show it as it is.
+    onError: (error: unknown) => {
+      // The order may be cancelled with its refund not made: show it as it is.
       refreshAfterCancel();
-      // apiRequest throws "500: {json}". The server's message says what to do next,
-      // and how much to leave out of a refund made by hand.
-      const errorMessage = apiErrorMessage(error, "Failed to cancel order with refund");
-      let errorDetails = "";
-      try {
-        const errorData = JSON.parse(String(error?.message ?? "").replace(/^\d{3}: /, ""));
-        if (errorData?.action) {
-          errorDetails = errorData.action;
-        }
-        if (errorData?.paymentIntentId) {
-          errorDetails += `\nPayment Intent: ${errorData.paymentIntentId}`;
-        }
-      } catch {
-        // Not JSON: the message stands alone.
-      }
-
-      toast({
-        title: "Error",
-        description: errorDetails ? `${errorMessage}\n${errorDetails}` : errorMessage,
-        variant: "destructive",
-      });
+      // Whether the order was cancelled, how its refund stands and what to do next
+      // (cancelWithRefundErrorToast). The server keeps the same as an alert in Site Events.
+      toast({ ...cancelWithRefundErrorToast(error), variant: "destructive" });
     },
   });
 

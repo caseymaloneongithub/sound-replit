@@ -2,6 +2,14 @@ import { apiErrorMessage } from "@/lib/queryClient";
 import { REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
 
 /**
+ * How long one of these stays up: long enough to read it slowly. An error's toast goes after
+ * 8 seconds (use-toast), which is not enough for three sentences on what happened to a
+ * customer's money and what to do about it. A short one keeps the 8 seconds, and any of them
+ * can be closed sooner.
+ */
+const timeToRead = (text: string) => Math.min(40_000, Math.max(8_000, text.length * 90));
+
+/**
  * What the red toast says when a refund request fails: the keg deposit, or the difference
  * after an edit.
  *
@@ -16,11 +24,53 @@ import { REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
  * "Failed to fetch" or the raw error. Read that way, a refund that did go through gets made
  * a second time by hand, so both the heading and the sentence say it wasn't confirmed.
  */
-export function refundErrorToast(error: unknown): { title: string; description: string } {
+export function refundErrorToast(error: unknown): { title: string; description: string; duration: number } {
   // apiRequest's errors read "409: {...}"; anything else never got an answer.
   const status = Number(/^(\d{3}): /.exec(String((error as any)?.message ?? ""))?.[1] ?? 0);
   if (status >= 400 && status < 500) {
-    return { title: "Refund not finished", description: apiErrorMessage(error, "The refund was refused.") };
+    const description = apiErrorMessage(error, "The refund was refused.");
+    return { title: "Refund not finished", description, duration: timeToRead(description) };
   }
-  return { title: "Refund not confirmed", description: REFUND_NOT_CONFIRMED };
+  return { title: "Refund not confirmed", description: REFUND_NOT_CONFIRMED, duration: timeToRead(REFUND_NOT_CONFIRMED) };
+}
+
+/** Said when "Cancel order with refund" got no answer of the server's at all. */
+const CANCEL_NOT_CONFIRMED =
+  "The page got no answer, so it isn't known whether the order was cancelled or refunded. Look at the order. If it isn't cancelled, try again. If it is, check its payment in Stripe: anything still left on it, beyond any keg deposit already handed back, has not been refunded and can be refunded there.";
+
+/**
+ * The same for "Cancel order with refund", which does two things: it cancels the order, then
+ * refunds it. The order can end up cancelled with its refund not made, so the heading says
+ * how the order stands and the sentence under it how the money does.
+ *
+ * - The server says the order was cancelled (orderCancelled) and how the refund stands
+ *   (refund): its own sentence, under "not refunded" or "refund not confirmed".
+ * - It refused before doing anything, or the cancelling itself failed: nothing changed.
+ * - No answer of the server's: nothing is known, the order included.
+ *
+ * The heading used to be "Error" over the server's "Please manually issue refund in Stripe
+ * Dashboard" and "Issue refund manually or retry this endpoint" (owner's task, 2026-12-16).
+ */
+export function cancelWithRefundErrorToast(error: unknown): { title: string; description: string; duration: number } {
+  const text = String((error as any)?.message ?? "");
+  const status = Number(/^(\d{3}): /.exec(text)?.[1] ?? 0);
+  let body: any = null;
+  try {
+    body = JSON.parse(text.replace(/^\d{3}: /, ""));
+  } catch {
+    // Not the server's JSON: a dropped connection, or a gateway's page.
+  }
+  const said = typeof body?.message === "string" ? body.message : "";
+  if (body?.orderCancelled === true && said) {
+    return {
+      title: body.refund === "unconfirmed" ? "Order cancelled, refund not confirmed" : "Order cancelled, not refunded",
+      description: said,
+      duration: timeToRead(said),
+    };
+  }
+  if (body?.orderCancelled === false || (status >= 400 && status < 500)) {
+    const description = said || apiErrorMessage(error, "The order wasn't cancelled.");
+    return { title: "Nothing changed", description, duration: timeToRead(description) };
+  }
+  return { title: "Cancellation not confirmed", description: CANCEL_NOT_CONFIRMED, duration: timeToRead(CANCEL_NOT_CONFIRMED) };
 }
