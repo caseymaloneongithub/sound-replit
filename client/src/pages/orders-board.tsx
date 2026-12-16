@@ -32,6 +32,9 @@ type BoardOrder = {
   reference: string;
   tag: string | null;
   scheduledDate: string;
+  // Open and dated after the week on show: on the board because every open order is
+  // (owner, 2026-12-16), listed apart with its date.
+  later?: boolean;
   status: string;
   total: string;
   notes?: string | null;
@@ -178,7 +181,9 @@ export default function OrdersBoard() {
     },
     onError: (e: any) => toast({ title: "Batch failed", description: e.message, variant: "destructive" }),
   });
-  const shipOrders = (data?.orders ?? []).filter((o) => o.kind === "retail" && o.fulfillment === "ship");
+  // The batch is this week's: an order shipping in a later week is on the board but not
+  // in the batch (the server buys labels only for orders due by the week's end).
+  const shipOrders = (data?.orders ?? []).filter((o) => o.kind === "retail" && o.fulfillment === "ship" && !o.later);
   const openShip = shipOrders.filter((o) => nextStatus(o) !== null).length;
   const labelled = shipOrders.filter((o) => (o.shipping?.labels.length ?? 0) > 0).length;
 
@@ -192,6 +197,7 @@ export default function OrdersBoard() {
   const pendingCount = pendingRequests?.length ?? 0;
 
   const allOrders = data?.orders ?? [];
+  const laterCount = allOrders.filter((o) => o.later).length;
 
   return (
     <StaffLayout>
@@ -265,6 +271,11 @@ export default function OrdersBoard() {
         <Card>
           <CardContent className="pt-6">
             <h2 className="text-xl font-semibold mb-3">To prepare this week</h2>
+            {laterCount > 0 && (
+              <p className="-mt-2 mb-3 text-sm text-muted-foreground" data-testid="text-prep-later">
+                Counts every open order, including {laterCount} for {laterCount === 1 ? "a later week" : "later weeks"}.
+              </p>
+            )}
             {isLoading ? (
               <p className="text-muted-foreground">Loading…</p>
             ) : (data?.totals.retail.length ?? 0) + (data?.totals.wholesale.length ?? 0) + Object.keys(data?.catalog ?? {}).length === 0 ? (
@@ -384,7 +395,12 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
   const rows = [...orders].sort((a, b) =>
     new Date(a.scheduledDate).getTime() - new Date(b.scheduledDate).getTime() || a.title.localeCompare(b.title));
   // Open work on top, finished work below — the shelf only has to cover what's OPEN.
-  const openRows = rows.filter((o) => nextStatus(o) !== null);
+  // Every open order is on the active week (owner, 2026-12-16). The ones for a later
+  // week come after this week's, under their own heading and with their date; they
+  // count in the open subtotal like the rest, since the shelf has to cover them too.
+  const nowRows = rows.filter((o) => nextStatus(o) !== null && !o.later);
+  const laterRows = rows.filter((o) => nextStatus(o) !== null && o.later);
+  const openRows = [...nowRows, ...laterRows];
   // Finished rows group by channel — wholesale deliveries together, then retail
   // pickups (matching the section title's order) — instead of interleaving by date.
   // Stable sort keeps the date/title order within each group.
@@ -444,16 +460,16 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
           </tr>
         </thead>
         <tbody className="tabular-nums">
-          {openRows.length > 0 && (
+          {nowRows.length > 0 && (
             <tr>
               <td colSpan={fullSpan} className="pt-3 pb-1 pl-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Open orders</td>
             </tr>
           )}
-          {openRows.map((o) => {
+          {openRows.flatMap((o, i) => {
             const next = nextStatus(o);
             const done = next === null;
             const waitsForLabel = !canBuyLabels && flowKey(o) === "ship" && next === "fulfilled";
-            return (
+            const row = (
               <tr key={`${o.kind}-${o.id}`} className={done ? "opacity-50" : ""} data-testid={`order-${o.id}`}>
                 <td className={`py-1.5 pr-2 pl-2 border-b ${CHANNEL_EDGE[flowKey(o)]}`}>
                   {(() => {
@@ -464,6 +480,14 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                       <>
                         <span className="text-xs font-medium">{name}</span>
                         {loc && <span className="block text-[11px] text-muted-foreground">{loc}</span>}
+                        {/* A later week's order says which day it is for; a shipped one's tag
+                            already does. The day is the stored date's UTC calendar date, as on
+                            the server: a bare date read in Pacific time is the day before. */}
+                        {o.later && flowKey(o) !== "ship" && (
+                          <span className="block text-[11px] font-semibold" data-testid={`text-later-date-${o.id}`}>
+                            {formatInTimeZone(new Date(o.scheduledDate), "UTC", "EEE, MMM d")}
+                          </span>
+                        )}
                         {/* City tags are noise here; keep only tags that change handling. */}
                         {o.tag && (o.kind === "retail" || o.tag === "Pickup at brewery") && (
                           <span className="block text-[11px] text-muted-foreground">{o.tag}</span>
@@ -508,6 +532,17 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                 </td>
               </tr>
             );
+            // The first later-week order carries the heading for all of them.
+            return i === nowRows.length && laterRows.length > 0
+              ? [
+                  <tr key="later-heading">
+                    <td colSpan={fullSpan} className="pt-4 pb-1 pl-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground" data-testid="heading-later">
+                      Open orders for a later week ({laterRows.length})
+                    </td>
+                  </tr>,
+                  row,
+                ]
+              : [row];
           })}
           {/* The yellow totals row from the old sheet — OPEN work only, since that's
               what still has to leave the shelf. */}

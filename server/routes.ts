@@ -9880,19 +9880,28 @@ If you have any questions, please don't hesitate to reach out!`,
       const weekOffset = Number.isFinite(rawOffset) ? Math.max(-26, Math.min(26, rawOffset)) : 0;
       const { start, end, mondayISO } = getPacificWeekRange(weekOffset);
 
-      // The open retail backlog rides along on any week staff could reasonably call
-      // "now": the calendar week containing today AND the board's default view (which
-      // jumps to next week once SATURDAY morning hits — owner, 2026-09-04: the weekend
-      // is prep time for the coming week). Past weeks stay date-bucketed history;
-      // weeks further out stay clean forecasts.
+      // Every open order rides along on the ACTIVE week: the board's default view, which
+      // is the calendar week containing today until it jumps to next week once SATURDAY
+      // morning hits (owner, 2026-09-04: the weekend is prep time for the coming week).
+      // That is the overdue and the undated ones, and since 2026-12-16 the ones dated for
+      // a later week too (owner: "leave all open orders on the orders board"). Past weeks
+      // stay date-bucketed history; weeks further out stay date-bucketed forecasts.
       const pacificDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(new Date());
       const defaultOffset = pacificDay === 'Sat' || pacificDay === 'Sun' ? 1 : 0;
-      const retailBacklog = weekOffset === 0 || weekOffset === defaultOffset;
+      const allOpen = weekOffset === defaultOffset;
       // Weeks BEFORE the active one show only completed work — the open orders that
       // rode forward would otherwise appear on two weeks at once (owner, 2026-09-05).
       const completedOnly = weekOffset < defaultOffset;
 
-      const { retail, wholesale } = await storage.getWeeklyBoardOrders(start, end, { retailBacklog: retailBacklog && !completedOnly, completedOnly });
+      const { retail, wholesale } = await storage.getWeeklyBoardOrders(start, end, { allOpen, completedOnly });
+      // An open order dated after the week on show is there only because every open order
+      // is. The board lists those apart, each with its day. The day is read off the stored
+      // date's UTC calendar date: an order's day is saved as midnight in Seattle (08:00 or
+      // 07:00 UTC), as midnight on whatever device picked it, or as a bare date (00:00
+      // UTC, staff-made retail orders), and the UTC date is the day meant in all three.
+      // Read in Pacific time, a bare date is 4 pm the day before.
+      const nextMondayISO = new Date(Date.parse(`${mondayISO}T12:00:00Z`) + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const isLater = (open: boolean, date: Date | null) => allOpen && open && !!date && date.toISOString().slice(0, 10) >= nextMondayISO;
 
       // Retail and wholesale sell the SAME physical units (owner, 2026-08-30), but the
       // names differ ("Twelve 16 oz bottles" vs "Case of 12 Bottles"), which split the
@@ -9945,6 +9954,7 @@ If you have any questions, please don't hesitate to reach out!`,
           scheduledDate: !['fulfilled', 'cancelled'].includes(o.status) && (!o.pickupDate || o.pickupDate < now)
             ? now
             : (o.pickupDate ?? o.orderDate),
+          later: isLater(!['fulfilled', 'cancelled'].includes(o.status), o.pickupDate),
           status: o.status,
           total: o.totalAmount,
           notes: o.notes,
@@ -9977,6 +9987,7 @@ If you have any questions, please don't hesitate to reach out!`,
           // Pickup is called out explicitly — staff must not stage it onto a delivery run.
           tag: o.fulfillmentMethod === 'pickup' ? 'Pickup at brewery' : (o.city ?? null),
           scheduledDate: o.deliveryDate ?? o.orderDate,
+          later: isLater(!['delivered', 'fulfilled', 'cancelled'].includes(o.status), o.deliveryDate),
           status: o.status,
           total: o.totalAmount,
           notes: o.notes,
@@ -10004,6 +10015,8 @@ If you have any questions, please don't hesitate to reach out!`,
 
       // "To prepare this week" is remaining work, so completed orders (retail picked up /
       // wholesale delivered) don't count toward it — matching the board hiding them.
+      // Open orders for a later week do count: they are on the board (owner, 2026-12-16)
+      // and still have to leave the shelf, and the page says how many of them there are.
       const remaining = orders.filter(o =>
         !(o.kind === 'retail' && o.status === 'fulfilled') &&
         !(o.kind === 'wholesale' && o.status === 'delivered')

@@ -285,7 +285,7 @@ export interface IStorage {
   getWholesaleOrder(id: string): Promise<WholesaleOrder | undefined>;
   getWholesaleOrdersByDeliveryDate(deliveryDate: Date): Promise<WholesaleOrder[]>;
   getWholesaleOrdersByDeliveryDateRange(startDate: Date, endDate: Date): Promise<WholesaleOrder[]>;
-  getWeeklyBoardOrders(start: Date, end: Date, opts?: { retailBacklog?: boolean; completedOnly?: boolean }): Promise<{
+  getWeeklyBoardOrders(start: Date, end: Date, opts?: { allOpen?: boolean; completedOnly?: boolean }): Promise<{
     retail: Array<{ id: string; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
     wholesale: Array<{ id: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
   }>;
@@ -3708,17 +3708,20 @@ export class PostgresStorage implements IStorage {
    * scheduled on. Items carry human names so the board can show and total them. Cancelled
    * retail orders are excluded (nothing to prepare); soft-deleted rows are always excluded.
    */
-  async getWeeklyBoardOrders(start: Date, end: Date, opts?: { retailBacklog?: boolean; completedOnly?: boolean }): Promise<{
+  async getWeeklyBoardOrders(start: Date, end: Date, opts?: { allOpen?: boolean; completedOnly?: boolean }): Promise<{
     retail: Array<{ id: string; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
     wholesale: Array<{ id: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
   }> {
     // --- Retail (by pickupDate) ---
-    // On the ACTIVE week (retailBacklog), open orders never fall off the board: anything
-    // not yet fulfilled rides along even if its pickup date slipped past a prior week or
-    // was never set (owner decision 2026-08-30). Weeks BEFORE the active one
-    // (completedOnly) show only finished work â€” an open order lives solely on the
-    // active week, never on two weeks at once (owner, 2026-09-05). Future weeks stay
-    // clean date-bucketed forecasts.
+    // On the ACTIVE week (allOpen), open orders never fall off the board: anything not
+    // yet fulfilled rides along whatever its pickup date says. At first that meant a date
+    // that slipped past a prior week or was never set (owner decision 2026-08-30); since
+    // 2026-12-16 it means a date in a LATER week too (owner: "leave all open orders on
+    // the orders board", after a wholesale order moved to the next Monday left the board
+    // and looked deleted). Weeks BEFORE the active one (completedOnly) show only finished
+    // work, so an overdue order is never open on two weeks at once (owner, 2026-09-05).
+    // Future weeks stay date-bucketed forecasts: an order for a later week shows there
+    // as well as on the active week.
     const inWindow = and(gte(retailOrders.pickupDate, start), lt(retailOrders.pickupDate, end));
     const fulfilledInWindow = and(
       eq(retailOrders.status, 'fulfilled'),
@@ -3736,13 +3739,11 @@ export class PostgresStorage implements IStorage {
               eq(retailOrders.status, 'fulfilled'),
               or(inWindow, fulfilledInWindow),
             )
-          : opts?.retailBacklog
+          : opts?.allOpen
           ? or(
               inWindow,
-              and(
-                sql`${retailOrders.status} <> 'fulfilled'`,
-                or(isNull(retailOrders.pickupDate), lt(retailOrders.pickupDate, end)),
-              ),
+              // Cancelled ones are already out, so this is every open order.
+              sql`${retailOrders.status} <> 'fulfilled'`,
               // An order picked up during this week stays on this week's board no
               // matter what its pickup date says (date-less, slipped, or skewed) â€”
               // otherwise a backlog order vanished from the board entirely the
@@ -3798,6 +3799,17 @@ export class PostgresStorage implements IStorage {
     }));
 
     // --- Wholesale (by deliveryDate) ---
+    const wsInWindow = and(gte(wholesaleOrders.deliveryDate, start), lt(wholesaleOrders.deliveryDate, end));
+    // Delivered with no date on file, or delivered ahead of a date in a later week: the
+    // order stays on the week it was completed in (updatedAt approximates the delivery
+    // tap). Without the second half an order for next week that goes out early would
+    // leave the board the moment someone tapped it delivered, as retail's once did.
+    const wsDeliveredInWindow = and(
+      sql`${wholesaleOrders.status} IN ('delivered', 'fulfilled')`,
+      or(isNull(wholesaleOrders.deliveryDate), gte(wholesaleOrders.deliveryDate, end)),
+      gte(wholesaleOrders.updatedAt, start),
+      lt(wholesaleOrders.updatedAt, end),
+    );
     const wholesaleRows = await db
       .select({ order: wholesaleOrders, businessName: wholesaleCustomers.businessName, city: wholesaleLocations.city, locationName: wholesaleLocations.locationName })
       .from(wholesaleOrders)
@@ -3805,40 +3817,23 @@ export class PostgresStorage implements IStorage {
       .leftJoin(wholesaleLocations, eq(wholesaleOrders.locationId, wholesaleLocations.id))
       .where(and(
         isNull(wholesaleOrders.deletedAt),
-        // On the ACTIVE week, open wholesale orders ride along whether their delivery
-        // date is unset OR already slipped past (owner, 2026-09-01; slipped dates added
-        // 2026-09-02 to match retail) â€” an unscheduled or overdue order still needs
-        // packing. Weeks BEFORE the active one show only completed work (2026-09-05):
-        // open orders live solely on the active week.
+        // On the ACTIVE week every open wholesale order rides along whatever its delivery
+        // date says: unset or already slipped past (owner, 2026-09-01; slipped dates added
+        // 2026-09-02 to match retail), and since 2026-12-16 set for a later week too
+        // (owner: "leave all open orders on the orders board"). Weeks BEFORE the active
+        // one show only completed work (2026-09-05).
         opts?.completedOnly
           ? and(
               sql`${wholesaleOrders.status} IN ('delivered', 'fulfilled')`,
-              or(
-                and(gte(wholesaleOrders.deliveryDate, start), lt(wholesaleOrders.deliveryDate, end)),
-                and(
-                  isNull(wholesaleOrders.deliveryDate),
-                  gte(wholesaleOrders.updatedAt, start),
-                  lt(wholesaleOrders.updatedAt, end),
-                ),
-              ),
+              or(wsInWindow, wsDeliveredInWindow),
             )
-          : opts?.retailBacklog
+          : opts?.allOpen
           ? or(
-              and(gte(wholesaleOrders.deliveryDate, start), lt(wholesaleOrders.deliveryDate, end)),
-              and(
-                or(isNull(wholesaleOrders.deliveryDate), lt(wholesaleOrders.deliveryDate, end)),
-                sql`${wholesaleOrders.status} NOT IN ('delivered', 'fulfilled', 'cancelled')`,
-              ),
-              // Date-less orders that were delivered stay on the week they were
-              // completed in (updatedAt approximates the delivery tap).
-              and(
-                isNull(wholesaleOrders.deliveryDate),
-                sql`${wholesaleOrders.status} IN ('delivered', 'fulfilled')`,
-                gte(wholesaleOrders.updatedAt, start),
-                lt(wholesaleOrders.updatedAt, end),
-              ),
+              wsInWindow,
+              sql`${wholesaleOrders.status} NOT IN ('delivered', 'fulfilled', 'cancelled')`,
+              wsDeliveredInWindow,
             )
-          : and(gte(wholesaleOrders.deliveryDate, start), lt(wholesaleOrders.deliveryDate, end)),
+          : wsInWindow,
       ))
       .orderBy(asc(wholesaleOrders.deliveryDate));
 
