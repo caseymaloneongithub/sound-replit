@@ -360,6 +360,13 @@ async function refundAlreadyRecorded(op: OpRow): Promise<OpRefund | null> {
 const isIdempotencyMismatch = (error: any) =>
   error?.type === "StripeIdempotencyError" || error?.rawType === "idempotency_error" || error?.type === "idempotency_error";
 
+/**
+ * Stripe said no outright, so nothing was refunded: a request it won't carry out (the card
+ * can't take the refund, the charge is already refunded, the amount is too large). Anything
+ * else that goes wrong while Stripe is asked leaves it unknown whether the refund was made.
+ */
+const stripeRefusedIt = (error: any) => error?.type === "StripeInvalidRequestError";
+
 async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string, op: OpRow, reconciling: boolean): Promise<OpRefund> {
   if (reconciling) {
     const existing = (await refundAlreadyRecorded(op)) ?? (await findRefundForOp(stripe, paymentIntentId, op));
@@ -451,7 +458,7 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
   try {
     refund = await issueOrFindRefund(stripe, op.paymentIntentId, op.row, op.reconciled);
   } catch (error: any) {
-    const definite = error?.type === "StripeInvalidRequestError";
+    const definite = stripeRefusedIt(error);
     if (definite) {
       await db.update(retailOrderRefunds).set({ status: "failed", completedAt: new Date() }).where(eq(retailOrderRefunds.id, op.row.id));
     }
@@ -565,4 +572,50 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
   }
 
   return { refundId, amount, kind: op.row.kind as RefundKind, reconciled: op.reconciled };
+}
+
+/**
+ * Stripe's refusal of a refund once an earlier refund of the same payment has failed on that
+ * card: "A previous attempt to refund charge ch_... to card card_... failed". It comes with
+ * no error code (Stripe test mode, 2026-12-16: invalid_request_error, code null, asked for a
+ * part of the payment and for all that was left alike), so its sentence is all there is to
+ * go on. Reworded by Stripe one day, it reads as any other refusal, their sentence passed on.
+ */
+const cardFailedARefundBefore = (error: any) => /previous attempt to refund/i.test(String(error?.message ?? ""));
+
+/**
+ * What the admin is told when runRetailRefund throws: what happened to the money, and what
+ * to do next. `asked` is the refund they asked for, which is what the advice is about.
+ *
+ * Whatever had gone wrong, the deposit's answer used to be "Stripe refund failed. Please
+ * manually issue refund in Stripe Dashboard" (owner's task, 2026-12-16). Two cases made
+ * that wrong. After a refund to a card has failed, Stripe refuses any later refund of that
+ * payment, and its own advice for a failed refund is to pay the customer another way. And a
+ * refund that simply wasn't confirmed may have been made, so one made by hand could pay the
+ * customer twice, where trying again finishes the same one.
+ */
+export function refundFailureAnswer(error: any, asked: RefundKind): { status: number; message: string } {
+  // Refused by a rule of the app's, or reported by runRetailRefund itself: its own sentence.
+  if (typeof error?.status === "number") return { status: error.status, message: error.message || "The refund couldn't be made." };
+
+  if (stripeRefusedIt(error)) {
+    if (cardFailedARefundBefore(error)) {
+      return {
+        status: 409,
+        message: "Stripe won't send another refund to the card that paid this order, because an earlier refund to it failed. Nothing was refunded. " +
+          (asked === "deposit"
+            ? "Hand the deposit back another way, then record it under Keg Deposits with Record as handed back."
+            : "Pay the customer the difference another way. The app can't record that yet, so the order will go on showing as overpaid."),
+      };
+    }
+    const said = String(error?.message ?? "").trim().replace(/\.+$/, "");
+    return { status: 409, message: `Stripe turned this refund down, so nothing was refunded.${said ? ` Stripe said: ${said}.` : ""}` };
+  }
+
+  // Not confirmed either way: Stripe couldn't be reached, or the order couldn't be updated
+  // after Stripe took the refund. The operation stays open and the next try finishes it.
+  return {
+    status: 500,
+    message: "This refund wasn't confirmed, so it may or may not have gone through. Try again: that finishes the same refund and can't pay it twice. If it keeps failing, check the payment in Stripe before refunding any other way.",
+  };
 }

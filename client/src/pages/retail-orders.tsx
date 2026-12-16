@@ -310,13 +310,6 @@ export default function RetailOrders() {
         // The server's own sentence: a refund Stripe didn't complete answers with
         // what happened to the money, which has to be readable here.
         errorMessage = apiErrorMessage(error, errorMessage);
-        // Stripe's own reason, when the server passes one on: it was only legible in the raw text.
-        try {
-          const said = JSON.parse(String(error.message).replace(/^\d{3}: /, ''))?.stripeError;
-          if (typeof said === 'string' && said) errorMessage += ` Stripe said: ${said}`;
-        } catch {
-          // Not JSON: nothing more to add.
-        }
       }
 
       // The order may have changed even so: a refund Stripe failed leaves a note on it.

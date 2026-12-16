@@ -11577,9 +11577,11 @@ If you have any questions, please don't hesitate to reach out!`,
           : `Refunded $${result.amount.toFixed(2)}`,
       });
     } catch (error: any) {
-      const status = typeof error?.status === 'number' ? error.status : 500;
-      if (status === 500) console.error("refund-difference failed:", error);
-      res.status(status).json({ message: error.message || "Refund failed" });
+      // What happened to the money and what to do next, not the raw error (refundFailureAnswer).
+      const { refundFailureAnswer } = await import('./retail-order-edits');
+      const answer = refundFailureAnswer(error, 'overpayment');
+      if (typeof error?.status !== 'number') console.error("refund-difference failed:", error);
+      res.status(answer.status).json({ message: answer.message });
     }
   });
 
@@ -11913,10 +11915,16 @@ If you have any questions, please don't hesitate to reach out!`,
             : `Deposit of $${result.amount.toFixed(2)} refunded successfully`,
         });
       } catch (refundError: any) {
-        if (typeof refundError?.status === 'number') return res.status(refundError.status).json({ message: refundError.message });
+        // What happened to the money and what to do next (refundFailureAnswer). It used to
+        // say "Please manually issue refund in Stripe Dashboard" whatever had gone wrong:
+        // Stripe refuses any further refund of the payment once one to the card has failed,
+        // and a refund that only wasn't confirmed may already have been made.
+        const { refundFailureAnswer } = await import('./retail-order-edits');
+        const answer = refundFailureAnswer(refundError, 'deposit');
+        if (typeof refundError?.status === 'number') return res.status(answer.status).json({ message: answer.message });
         console.error('[REFUND DEPOSIT] Stripe refund failed for order:', order.orderNumber, refundError);
-        return res.status(500).json({
-          message: "Stripe refund failed. Please manually issue refund in Stripe Dashboard.",
+        return res.status(answer.status).json({
+          message: answer.message,
           orderNumber: order.orderNumber,
           orderId: order.id,
           paymentIntentId: order.stripePaymentIntentId,
