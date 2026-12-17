@@ -108,12 +108,15 @@ function flavorAbbr(flavor: string): string {
   return FLAVOR_ABBR[flavor] ?? flavor.replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase();
 }
 
-// Units the pack sheet writes in an order's Notes instead of giving them a block of
-// columns (owner, 2026-12-17: "For now, can we remove samples from this table. Add
-// samples in the notes column."). A unit is known by its name as the sheet shows it,
-// whatever its capitals. "For now": empty this list and Samples has its columns back.
-const NOTES_ONLY_UNITS = ["samples"];
-const isNotesOnlyUnit = (unit: string) => NOTES_ONLY_UNITS.includes(unit.trim().toLowerCase());
+// Units the board gives no columns and no table (owner, 2026-12-17: "For now, can we
+// remove samples from this table. Add samples in the notes column.", then: "Maybe just
+// one line at the top for how many sample cases we need."). On the pack sheet, what an
+// order holds of such a unit is written in its Notes. "To prepare this week" says in one
+// line how many the open orders still need, in the words given here. A unit is known by
+// its name as the board shows it, whatever its capitals. "For now": empty this list and
+// Samples has its columns and its table back.
+const NOTES_ONLY_UNITS = new Map([["samples", "Sample cases needed"]]);
+const isNotesOnlyUnit = (unit: string) => NOTES_ONLY_UNITS.has(unit.trim().toLowerCase());
 
 export default function OrdersBoard() {
   const { toast } = useToast();
@@ -380,8 +383,8 @@ function advanceButtonClass(status: string): string {
  * The whole week as one pack-sheet spreadsheet (owner, 2026-09-01, modeled on the
  * crew's old Excel): one row per order; columns sectioned by unit type, then flavor
  * (short codes from the old sheet); Total and editable In Stock rows at the bottom.
- * Samples have no columns: what an order holds of them is written in its Notes, and
- * the subtotal rows say the same there (NOTES_ONLY_UNITS).
+ * Samples have no columns: what an order holds of them is written in its Notes
+ * (NOTES_ONLY_UNITS).
  * Item labels arrive as "Flavor — Unit".
  */
 function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing, canBuyLabels }: {
@@ -469,19 +472,16 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
   const notesFor = (o: BoardOrder) =>
     [o.notes, ...o.items.map((it) => it.note)].filter(Boolean).join(" · ");
 
-  // What these orders hold of the units kept out of the columns, as the Notes column
-  // says it: "Samples: 2 Mixed, 1 Sunbreak". A line per unit, flavors in the sheet's
-  // own order.
-  const notesOnlyLines = (list: BoardOrder[]) => {
+  // What an order holds of the units kept out of the columns, as its Notes say it:
+  // "Samples: 2 Sunbreak, 1 Mixed". A line per unit, flavors in the sheet's own order.
+  const notesOnlyLines = (o: BoardOrder) => {
     const byUnit = new Map<string, Map<string, number>>();
-    for (const o of list) {
-      for (const it of o.items) {
-        const { flavor, unit } = parse(it.label);
-        if (!isNotesOnlyUnit(unit)) continue;
-        const flavors = byUnit.get(unit) ?? new Map<string, number>();
-        flavors.set(flavor, (flavors.get(flavor) ?? 0) + it.quantity);
-        byUnit.set(unit, flavors);
-      }
+    for (const it of o.items) {
+      const { flavor, unit } = parse(it.label);
+      if (!isNotesOnlyUnit(unit)) continue;
+      const flavors = byUnit.get(unit) ?? new Map<string, number>();
+      flavors.set(flavor, (flavors.get(flavor) ?? 0) + it.quantity);
+      byUnit.set(unit, flavors);
     }
     return Array.from(byUnit.entries()).flatMap(([unit, flavors]) => {
       const counts = Array.from(flavors.entries())
@@ -491,23 +491,22 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
       return counts.length > 0 ? [`${unit}: ${counts.join(", ")}`] : [];
     });
   };
-  const notesOnlyBlock = (list: BoardOrder[], testId: string, className = "") => {
-    const lines = notesOnlyLines(list);
-    return lines.length === 0 ? null : (
-      <span className={`block ${className}`} data-testid={testId}>
-        {lines.map((line) => <span key={line} className="block">{line}</span>)}
-      </span>
-    );
-  };
   // An order's Notes cell. What it holds of those units comes first and in full, in the
   // sheet's own ink, since it is something to pack. The order's own notes follow, cut
   // at two lines as before.
-  const notesCell = (o: BoardOrder) => (
-    <>
-      {notesOnlyBlock([o], `text-notes-units-${o.id}`, "font-medium text-foreground")}
-      <span className="line-clamp-2" title={notesFor(o)}>{notesFor(o)}</span>
-    </>
-  );
+  const notesCell = (o: BoardOrder) => {
+    const lines = notesOnlyLines(o);
+    return (
+      <>
+        {lines.length > 0 && (
+          <span className="block font-medium text-foreground" data-testid={`text-notes-units-${o.id}`}>
+            {lines.map((line) => <span key={line} className="block">{line}</span>)}
+          </span>
+        )}
+        <span className="line-clamp-2" title={notesFor(o)}>{notesFor(o)}</span>
+      </>
+    );
+  };
 
   const dash = (n: number) => (n > 0 ? n : "");
 
@@ -651,7 +650,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                 );
               })
             )}
-            <td className="px-2 py-2 border-l-2 text-xs">{notesOnlyBlock(openRows, "text-open-notes-units")}</td>
+            <td className="border-l-2"></td>
           </tr>
           <tr className="text-muted-foreground">
             <td className="py-2 pr-2 pl-2" colSpan={2}>In Stock</td>
@@ -718,7 +717,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                     );
                   })
                 )}
-                <td className="px-2 py-2 border-l-2 text-xs">{notesOnlyBlock(doneRows, "text-done-notes-units")}</td>
+                <td className="border-l-2"></td>
               </tr>
             </>
           )}
@@ -732,6 +731,8 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
  * The prepare-this-week pack sheet: one table PER UNIT TYPE, flavor columns,
  * Wholesale / Retail / Total rows, and In Stock (shelf count) under the total —
  * red when the shelf can't cover the week. Item labels arrive as "Flavor — Unit".
+ * Samples get no table: one line above the tables says how many the open orders
+ * still need (NOTES_ONLY_UNITS).
  */
 function PrepGrid({ retail, wholesale, stock, catalog, flavorOrder }: { retail: BoardItem[]; wholesale: BoardItem[]; stock: Record<string, { quantity: number; productId: string } | null>; catalog: Record<string, Array<{ flavor: string; quantity: number; productId: string }>>; flavorOrder: string[] }) {
   // Full flavor names when they fit, 2-letter abbreviations when they don't
@@ -759,9 +760,18 @@ function PrepGrid({ retail, wholesale, stock, catalog, flavorOrder }: { retail: 
 
   // unit -> flavor -> { wholesale, retail, stock, productId }
   const units = new Map<string, Map<string, { wholesale: number; retail: number; stock: number | null; productId: string | null }>>();
+  // The units that get no table (NOTES_ONLY_UNITS): unit -> flavor -> how many the
+  // open orders hold, for the one line above the tables.
+  const noTable = new Map<string, Map<string, number>>();
   const add = (items: BoardItem[], channel: "wholesale" | "retail") => {
     for (const it of items) {
       const { flavor, unit } = parse(it.label);
+      if (isNotesOnlyUnit(unit)) {
+        const held = noTable.get(unit) ?? new Map<string, number>();
+        held.set(flavor, (held.get(flavor) ?? 0) + it.quantity);
+        noTable.set(unit, held);
+        continue;
+      }
       const flavors = units.get(unit) ?? new Map();
       const cell = flavors.get(flavor) ?? { wholesale: 0, retail: 0, stock: null, productId: null };
       cell[channel] += it.quantity;
@@ -779,7 +789,7 @@ function PrepGrid({ retail, wholesale, stock, catalog, flavorOrder }: { retail: 
   // doubles as the stock readout, and keg inventory was invisible exactly when
   // nothing was on order. The catalog carries every unit type with a container.
   for (const unit of Object.keys(catalog)) {
-    if (!units.has(unit)) units.set(unit, new Map());
+    if (!units.has(unit) && !isNotesOnlyUnit(unit)) units.set(unit, new Map());
   }
 
   // Every flavor shows, zeros included.
@@ -799,6 +809,22 @@ function PrepGrid({ retail, wholesale, stock, catalog, flavorOrder }: { retail: 
   }
   const rank = (fl: string) => { const i = flavorOrder.indexOf(fl); return i === -1 ? 999 : i; };
   const orderedFlavors = Array.from(present).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+
+  // One line for each unit with no table: how many the open orders still need. The
+  // flavors are named only when they are not all Mixed. Nothing needed, no line.
+  const neededLines = Array.from(noTable.entries()).flatMap(([unit, held]) => {
+    const counts = Array.from(held.entries())
+      .filter(([, n]) => n > 0)
+      .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
+    const total = counts.reduce((sum, [, n]) => sum + n, 0);
+    if (total <= 0) return [];
+    return [{
+      unit,
+      label: NOTES_ONLY_UNITS.get(unit.trim().toLowerCase()) ?? `${unit} needed`,
+      total,
+      detail: counts.every(([flavor]) => flavor === "Mixed") ? "" : counts.map(([flavor, n]) => `${n} ${flavor}`).join(", "),
+    }];
+  });
 
   const unitGroups = Array.from(units.entries())
     .map(([unit, flavors]) => ({
@@ -820,6 +846,12 @@ function PrepGrid({ retail, wholesale, stock, catalog, flavorOrder }: { retail: 
 
   return (
     <div className="space-y-6" ref={prepRef}>
+      {neededLines.map((line) => (
+        <p key={line.unit} className="text-lg" data-testid={`text-needed-${line.unit}`}>
+          {line.label}: <span className="font-bold tabular-nums">{line.total}</span>
+          {line.detail && <span className="text-muted-foreground"> ({line.detail})</span>}
+        </p>
+      ))}
       {unitGroups.map((g) => {
         const sum = (key: "wholesale" | "retail" | "total") => g.columns.reduce((acc, c) => acc + c[key], 0);
         const stockSum = g.columns.every((c) => c.stock === null)
