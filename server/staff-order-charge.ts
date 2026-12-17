@@ -41,7 +41,7 @@ import { formatInTimeZone } from "date-fns-tz";
 import { db } from "./db";
 import { pool, storage } from "./storage";
 import { retailStaffCharges, type RetailStaffCharge } from "@shared/schema";
-import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { PICKUP_POLICY, pickupDayFromYMD } from "@shared/pickup-policy";
 import {
   dollars,
   staffOrderTotals,
@@ -87,6 +87,17 @@ export type StaffChargeInput = {
 
 const refuse = (status: number, problem: StaffChargeProblem, message: string, extra: { totals?: StaffOrderTotals; earlier?: UnsettledCharge } = {}): StaffChargeResult =>
   ({ ok: false, status, problem, message, ...extra });
+
+/**
+ * A picked day ('YYYY-MM-DD') as the text of midnight in Seattle on that day, in UTC:
+ * what a naive-UTC timestamp column takes. Null for no day, and for one that isn't
+ * real: by the time an order is written the card has been charged, and the order has
+ * to be made all the same.
+ */
+function pickupDayAsUtcText(ymd: string | null): string | null {
+  const day = ymd ? pickupDayFromYMD(ymd) : null;
+  return day ? day.toISOString().slice(0, 19).replace("T", " ") : null;
+}
 
 /** How long the one request to Stripe may take. Past this it is given up on, and the attempt is left open. */
 const ASK_TIMEOUT_MS = 25_000;
@@ -182,6 +193,9 @@ export async function chargeStaffOrder(input: StaffChargeInput): Promise<StaffCh
   const user = await storage.getUser(input.userId);
   if (!user || !user.email || user.deletedAt) return refuse(400, "invalid", "That customer wasn't found. Nothing was charged.");
   if (!user.stripeCustomerId) return refuse(409, "no-card", "This customer has no card on file. Nothing was charged.");
+  // The pickup day has to be a real one before any money moves: it becomes the order's
+  // date only after the payment has succeeded.
+  if (input.pickupDate && !pickupDayFromYMD(input.pickupDate)) return refuse(400, "invalid", "That pickup date isn't a real day. Nothing was charged.");
 
   const lines: StaffOrderSnapshot["lines"] = [];
   const priced: { price: string; deposit: string | null; quantity: number }[] = [];
@@ -544,8 +558,10 @@ export async function finalizeStaffOrderCharge(attemptId: string, paymentIntentI
           (snapshot.totals.depositCents / 100).toFixed(2), (snapshot.totals.totalCents / 100).toFixed(2),
           paymentIntentId, notes,
           // The day as text, not a Date: this column is a naive UTC timestamp, and a
-          // Date parameter is written in the server's own zone.
-          snapshot.pickupDate,
+          // Date parameter is written in the server's own zone. The text is midnight in
+          // Seattle on the day picked, like every other dated retail order; the bare
+          // 'YYYY-MM-DD' passed here before was midnight UTC, the afternoon before.
+          pickupDayAsUtcText(snapshot.pickupDate),
         ],
       );
       for (const line of snapshot.lines) {

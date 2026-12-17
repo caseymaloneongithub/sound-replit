@@ -630,7 +630,7 @@ function NewOrderDialog({ customer, onOpenChange }: { customer: RetailCustomer |
         <DialogHeader>
           <DialogTitle>New order</DialogTitle>
           <DialogDescription>
-            {customer ? `${customer.firstName} ${customer.lastName} (${customer.email}). ` : ""}Shows on the orders board once it has a pickup date.
+            {customer ? `${customer.firstName} ${customer.lastName} (${customer.email}). ` : ""}Shows on the orders board, with or without a pickup date.
           </DialogDescription>
         </DialogHeader>
         <fieldset disabled={locked} className="min-w-0 space-y-3" data-testid="fieldset-new-order">

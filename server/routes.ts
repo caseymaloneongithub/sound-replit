@@ -46,7 +46,7 @@ import { getObjectAclPolicy } from "./objectAcl";
 import { createStripeCustomer } from "./stripeCustomer";
 // frequencyToDays deliberately NOT imported from pickup-policy: the single source of
 // truth for frequency conversion is @shared/subscription-frequency (imported above).
-import { normalizeToAllowedPickupDay, isAllowedPickupDay, PICKUP_POLICY, getBillingDateForPickup, getPacificWeekRange, nextPickupDateFromScheduled, addPickupDays } from "@shared/pickup-policy";
+import { normalizeToAllowedPickupDay, isAllowedPickupDay, PICKUP_POLICY, getBillingDateForPickup, getPacificWeekRange, nextPickupDateFromScheduled, addPickupDays, pickupDayFromYMD } from "@shared/pickup-policy";
 import { geocodeAddress, optimizeDeliveryRoute, getFacilityLocation, getRouteDirections, RouteOptimizationError } from "./mapbox-service";
 import { geocodeForEdit, geocodeLeadForEdit, refreshLeadPin, refreshLocationPin } from "./location-geocode";
 import { checkMaterialStockAlerts } from "./material-alerts";
@@ -9134,6 +9134,10 @@ If you have any questions, please don't hesitate to reach out!`,
       if (!parsed.success) return res.status(400).json({ message: "Invalid order", errors: parsed.error.errors });
       const user = await storage.getUser(parsed.data.userId);
       if (!user || !user.email) return res.status(400).json({ message: "Customer not found" });
+      // The day typed on the form, kept as midnight in Seattle like every other dated
+      // retail order. `new Date('YYYY-MM-DD')` made it midnight UTC, the afternoon before.
+      const pickupDay = parsed.data.pickupDate ? pickupDayFromYMD(parsed.data.pickupDate) : null;
+      if (parsed.data.pickupDate && !pickupDay) return res.status(400).json({ message: "That pickup date isn't a real day. No order was made." });
 
       let subtotal = 0;
       let deposit = 0;
@@ -9160,7 +9164,7 @@ If you have any questions, please don't hesitate to reach out!`,
             customerName: `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.username,
             customerEmail: user.email,
             customerPhone: user.phoneNumber || '',
-            pickupDate: parsed.data.pickupDate ? new Date(parsed.data.pickupDate) : null,
+            pickupDate: pickupDay,
             subtotal: subtotal.toFixed(2),
             taxAmount: '0.00',
             depositAmount: deposit.toFixed(2),
@@ -9898,8 +9902,9 @@ If you have any questions, please don't hesitate to reach out!`,
       // is. The board lists those apart, each with its day. The day is read off the stored
       // date's UTC calendar date: an order's day is saved as midnight in Seattle (08:00 or
       // 07:00 UTC), as midnight on whatever device picked it, or as a bare date (00:00
-      // UTC, staff-made retail orders), and the UTC date is the day meant in all three.
-      // Read in Pacific time, a bare date is 4 pm the day before.
+      // UTC: staff-made retail orders until 2026-12-16, which keep midnight in Seattle
+      // since), and the UTC date is the day meant in all three. Read in Pacific time, a
+      // bare date is 4 pm the day before.
       const nextMondayISO = new Date(Date.parse(`${mondayISO}T12:00:00Z`) + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const isLater = (open: boolean, date: Date | null) => allOpen && open && !!date && date.toISOString().slice(0, 10) >= nextMondayISO;
 

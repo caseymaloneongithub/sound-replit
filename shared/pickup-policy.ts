@@ -43,6 +43,28 @@ export function normalizeToAllowedPickupDay(date: Date): Date {
 }
 
 /**
+ * Midnight in Seattle on a day given as plain 'YYYY-MM-DD': the form every dated
+ * retail order keeps its pickup day in (07:00 or 08:00 UTC of that date). The staff
+ * order form sends the day this way. `new Date('YYYY-MM-DD')` is midnight UTC
+ * instead, the afternoon before in Seattle, which filed a Monday pickup under the
+ * week before on the orders board and showed the day before wherever the day is
+ * read in Pacific time (owner's task, 2026-12-16). The day is kept as typed: staff
+ * may arrange a pickup outside the usual pickup days.
+ *
+ * @returns null when the text is not a real calendar day
+ */
+export function pickupDayFromYMD(ymd: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  // Date.UTC rolls an impossible day over (February 31 becomes March 3) and reads a
+  // year under 100 as 19xx; either way the parts no longer match.
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
+  return fromZonedTime(`${ymd}T00:00:00`, PICKUP_POLICY.timezone);
+}
+
+/**
  * Checks if a date falls on an allowed pickup day (Monday-Thursday).
  * 
  * @param date - The date to check
