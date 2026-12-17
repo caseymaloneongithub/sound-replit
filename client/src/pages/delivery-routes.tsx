@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { CalendarIcon, Route, Plus, X, RefreshCw, ArrowLeftRight, Loader2, GripVertical } from "lucide-react";
+import { CalendarIcon, Route, Plus, X, RefreshCw, ArrowLeftRight, Loader2, GripVertical, Flag } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { DeliveriesTabs, useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
 import { visitWeekLabel } from "@shared/lead-visits";
@@ -75,7 +75,13 @@ interface OptimizedStop {
   stopOrder: number;
   distanceFromPrevious?: number;
   durationFromPrevious?: number;
+  // The stop the route was asked to go to first (owner, 2026-12-17).
+  firstStop?: boolean;
 }
+
+// A stop named the way the server names it: its kind and its id.
+type StopRef = { type: OptimizedStop["type"]; id: string };
+const sameStop = (a: StopRef | null | undefined, b: StopRef) => !!a && a.type === b.type && a.id === b.id;
 
 interface OptimizedRouteResponse {
   success: boolean;
@@ -130,6 +136,25 @@ function formatDistance(meters: number): string {
   return `${miles.toFixed(1)} mi`;
 }
 
+/** The tag on a stop's row: pressed on the one stop the route goes to first. */
+function FirstStopToggle({ pressed, onToggle, testId }: { pressed: boolean; onToggle: () => void; testId: string }) {
+  return (
+    <Button
+      type="button"
+      variant={pressed ? "default" : "outline"}
+      size="sm"
+      className="h-7 px-2 text-xs shrink-0"
+      aria-pressed={pressed}
+      title={pressed ? "The route goes here first. Press to clear." : "Go here first, then to the other stops in the best order"}
+      onClick={onToggle}
+      data-testid={testId}
+    >
+      <Flag className="h-3 w-3 mr-1" aria-hidden />
+      First stop
+    </Button>
+  );
+}
+
 export default function DeliveryRoutes() {
   const [selectedDate, setSelectedDate] = useSharedDeliveryDate();
   const [selectedCustomStops, setSelectedCustomStops] = useState<string[]>([]);
@@ -140,6 +165,12 @@ export default function DeliveryRoutes() {
   // Blank = brewery; anything typed here is geocoded server-side on Optimize.
   const [startAddress, setStartAddress] = useState("");
   const [endAddress, setEndAddress] = useState("");
+  // One stop can be tagged as the first of the day (owner, 2026-12-17): the
+  // route then runs start, that stop, the other stops in the best order, end.
+  // Like Start and End it applies at the next Optimize. Unlike them it is
+  // saved with the route, so it shows on every computer and a Re-optimize
+  // keeps it until someone clears it.
+  const [firstStop, setFirstStop] = useState<StopRef | null>(null);
 
   // The day's saved route comes from the server (owner, 2026-09-22): a route
   // optimized, reversed or reordered on one computer is what every other
@@ -163,6 +194,8 @@ export default function DeliveryRoutes() {
     const stops = savedRoute?.route ? savedRoute.stops : [];
     setSelectedVisits(stops.filter((s) => s.type === "visit").map((s) => String(s.id)));
     setSelectedCustomStops(stops.filter((s) => s.type === "custom").map((s) => String(s.id)));
+    const tagged = stops.find((s) => s.firstStop);
+    setFirstStop(tagged ? { type: tagged.type, id: String(tagged.id) } : null);
   }, [savedRoute?.route?.id, dateKey]);
   // A mutation's result is filed under the day it was REQUESTED for (not the
   // day selected when it finishes), after any fetch for that day still in
@@ -314,11 +347,11 @@ export default function DeliveryRoutes() {
   });
 
   const optimizeRouteMutation = useMutation({
-    mutationFn: async ({ day }: { day: string }) => {
+    mutationFn: async ({ day, firstStop }: { day: string; firstStop: StopRef | null }) => {
       const response = await apiRequest(
         "POST",
         `/api/delivery/optimize/${day}`,
-        { customStopIds: selectedCustomStops, visitLeadIds: selectedVisits, startAddress, endAddress }
+        { customStopIds: selectedCustomStops, visitLeadIds: selectedVisits, startAddress, endAddress, firstStop }
       );
       return response as OptimizedRouteResponse;
     },
@@ -425,7 +458,9 @@ export default function DeliveryRoutes() {
     createStopMutation.mutate(data);
   };
 
+  // Unticking the stop tagged as first takes the tag with it.
   const toggleCustomStop = (stopId: string) => {
+    if (selectedCustomStops.includes(stopId) && sameStop(firstStop, { type: "custom", id: stopId })) setFirstStop(null);
     setSelectedCustomStops((prev) =>
       prev.includes(stopId)
         ? prev.filter((id) => id !== stopId)
@@ -433,8 +468,45 @@ export default function DeliveryRoutes() {
     );
   };
   const toggleVisit = (leadId: string) => {
+    if (selectedVisits.includes(leadId) && sameStop(firstStop, { type: "visit", id: leadId })) setFirstStop(null);
     setSelectedVisits((prev) => (prev.includes(leadId) ? prev.filter((id) => id !== leadId) : [...prev, leadId]));
   };
+  const toggleFirstStop = (stop: StopRef) => setFirstStop((prev) => (sameStop(prev, stop) ? null : stop));
+
+  // The tag counts only while it sits on a stop Optimize would route: an open
+  // delivery with a pin, or a ticked visit or custom stop with one. Its name
+  // comes from the day's lists. While the list it belongs to is still loading
+  // the tag is kept and the saved route's name stands in: the server checks
+  // the tag against the day's stops either way.
+  const firstStopName = (() => {
+    if (!firstStop) return null;
+    if (firstStop.type === "order") {
+      const order = ordersWithGeocode.find((o) => o.id === firstStop.id);
+      if (!order) return null;
+      const store = order.location?.locationName && order.location.locationName !== "Main Location"
+        ? ` — ${order.location.locationName}`
+        : "";
+      return `${order.customer?.businessName || "Unknown"}${store}`;
+    }
+    if (firstStop.type === "visit") {
+      const visit = visits.find((v) => v.id === firstStop.id && v.geocoded);
+      return visit && selectedVisits.includes(visit.id) ? visit.businessName : null;
+    }
+    const custom = customStops.find((s) => s.id === firstStop.id && s.latitude && s.longitude);
+    return custom && selectedCustomStops.includes(custom.id) ? custom.name : null;
+  })();
+  const firstStopListLoading = !firstStop
+    ? false
+    : firstStop.type === "order" ? ordersLoading : firstStop.type === "visit" ? !visitsData : stopsLoading;
+  const activeFirstStop = firstStop && (firstStopName != null || firstStopListLoading) ? firstStop : null;
+  const firstStopLabel = firstStopName
+    ?? (activeFirstStop
+      ? optimizedRoute?.stops.find((s) => sameStop(activeFirstStop, { type: s.type, id: String(s.id) }))?.name ?? null
+      : null);
+  // Does the route on screen go to the tagged stop first because it was asked to?
+  const routeFirst = optimizedRoute?.stops[0];
+  const firstStopApplied = !!activeFirstStop && !!routeFirst?.firstStop
+    && sameStop(activeFirstStop, { type: routeFirst.type, id: String(routeFirst.id) });
 
   return (
     <StaffLayout>
@@ -475,7 +547,7 @@ export default function DeliveryRoutes() {
             </Popover>
 
             <Button
-              onClick={() => optimizeRouteMutation.mutate({ day: dateKey })}
+              onClick={() => optimizeRouteMutation.mutate({ day: dateKey, firstStop: activeFirstStop })}
               disabled={optimizeRouteMutation.isPending || (ordersWithGeocode.length === 0 && selectedVisits.length === 0 && selectedCustomStops.length === 0)}
               data-testid="button-optimize-route"
             >
@@ -536,6 +608,39 @@ export default function DeliveryRoutes() {
                     </div>
                   </div>
                 </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm" data-testid="text-first-stop">
+                  <Flag className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  {activeFirstStop && firstStopLabel ? (
+                    <>
+                      <span>
+                        <span className="font-medium">First stop:</span> {firstStopLabel}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setFirstStop(null)}
+                        data-testid="button-clear-first-stop"
+                      >
+                        Clear
+                      </Button>
+                      <span className="basis-full text-muted-foreground">
+                        The route goes there straight from the start, then to the other stops in the best order.
+                        {!firstStopApplied && " Applies the next time you hit Optimize Route."}
+                      </span>
+                    </>
+                  ) : routeFirst?.firstStop ? (
+                    <span className="text-muted-foreground">
+                      No first stop tagged. The route below was built to go to {routeFirst.name} first; optimize again to
+                      build it without.
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground">
+                      No first stop tagged. To go to one stop before the others, press First stop on its row.
+                    </span>
+                  )}
+                </div>
                 {facility && (
                   <p className="text-sm text-muted-foreground">
                     Leave blank to use the brewery: {facility.address}, {facility.city}, {facility.state}{" "}
@@ -591,7 +696,7 @@ export default function DeliveryRoutes() {
                     {openDeliveries.map((order) => (
                       <div
                         key={order.id}
-                        className="flex items-center justify-between p-3 border rounded-md"
+                        className="flex flex-wrap items-center justify-between gap-2 p-3 border rounded-md"
                         data-testid={`delivery-order-${order.id}`}
                       >
                         <div className="flex items-center gap-3">
@@ -609,13 +714,20 @@ export default function DeliveryRoutes() {
                             )}
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Badge
                             variant={order.location?.latitude ? "default" : "secondary"}
                           >
                             {order.location?.latitude ? "Geocoded" : "Needs Geocoding"}
                           </Badge>
                           <Badge variant="outline">${Number(order.totalAmount).toFixed(2)}</Badge>
+                          {order.location?.latitude && order.location?.longitude && (
+                            <FirstStopToggle
+                              pressed={sameStop(activeFirstStop, { type: "order", id: order.id })}
+                              onToggle={() => toggleFirstStop({ type: "order", id: order.id })}
+                              testId={`button-first-stop-order-${order.id}`}
+                            />
+                          )}
                         </div>
                       </div>
                     ))}
@@ -757,7 +869,15 @@ export default function DeliveryRoutes() {
                           {index + 1}
                         </div>
                         <div className="flex-1">
-                          <p className="font-medium">{stop.name}</p>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <p className="font-medium">{stop.name}</p>
+                            {stop.firstStop && index === 0 && (
+                              <Badge variant="secondary" className="gap-1 font-normal" data-testid="badge-first-stop">
+                                <Flag className="h-3 w-3" aria-hidden />
+                                First stop
+                              </Badge>
+                            )}
+                          </div>
                           <p className="text-sm text-muted-foreground">
                             {stop.address}
                           </p>
@@ -888,6 +1008,13 @@ export default function DeliveryRoutes() {
                             {visit.contactName ? ` · ${visit.contactName}` : ""}
                           </p>
                         </div>
+                        {selectedVisits.includes(visit.id) && visit.geocoded && (
+                          <FirstStopToggle
+                            pressed={sameStop(activeFirstStop, { type: "visit", id: visit.id })}
+                            onToggle={() => toggleFirstStop({ type: "visit", id: visit.id })}
+                            testId={`button-first-stop-visit-${visit.id}`}
+                          />
+                        )}
                         {visit.visitedAt ? (
                           <Badge variant="secondary" className="font-normal">Visited</Badge>
                         ) : !visit.address ? (
@@ -1031,6 +1158,13 @@ export default function DeliveryRoutes() {
                             {stop.address}, {stop.city}
                           </p>
                         </div>
+                        {selectedCustomStops.includes(stop.id) && stop.latitude && stop.longitude && (
+                          <FirstStopToggle
+                            pressed={sameStop(activeFirstStop, { type: "custom", id: stop.id })}
+                            onToggle={() => toggleFirstStop({ type: "custom", id: stop.id })}
+                            testId={`button-first-stop-custom-${stop.id}`}
+                          />
+                        )}
                         <Button
                           variant="ghost"
                           size="icon"

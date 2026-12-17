@@ -6,8 +6,9 @@
  *   - geocoding places an address at a spot near downtown Seattle, nudged by
  *     the text so different addresses get different pins;
  *   - Optimized Trips keeps the stops in the order given;
- *   - the Matrix measures straight lines at 30 km/h, so the eleven-plus-stop
- *     tour search has real geography to order;
+ *   - the Matrix measures straight lines at 30 km/h, so the tour search (a day
+ *     of eleven stops or more, or any day with a first stop tagged) has real
+ *     geography to order;
  *   - Directions makes every leg 1 km and 3 minutes;
  *   - the static map image is a 404, so the packet prints without one.
  * Nothing here runs in production: it sets the token itself and is only ever

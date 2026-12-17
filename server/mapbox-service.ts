@@ -144,8 +144,10 @@ export async function optimizeDeliveryRoute(
     address: string;
     type: "order" | "custom" | "visit";
   }>,
-  // Route endpoints — default to the brewery on both ends.
-  endpoints?: { start?: { latitude: number; longitude: number }; end?: { latitude: number; longitude: number } }
+  // Route endpoints — default to the brewery on both ends. `firstStop` is the
+  // place in `stops` of a stop the drive goes to straight from the start
+  // (owner, 2026-12-17); the other stops are put in the best order after it.
+  endpoints?: { start?: { latitude: number; longitude: number }; end?: { latitude: number; longitude: number }; firstStop?: number }
 ): Promise<OptimizedRoute | null> {
   if (!MAPBOX_ACCESS_TOKEN) {
     console.error("Mapbox access token not configured");
@@ -161,14 +163,23 @@ export async function optimizeDeliveryRoute(
   const end = endpoints?.end ?? facility;
   const points: Point[] = [start, ...stops, end].map((p) => ({ latitude: p.latitude, longitude: p.longitude }));
 
+  const firstStop = endpoints?.firstStop;
+  if (firstStop != null && (!Number.isInteger(firstStop) || firstStop < 0 || firstStop >= stops.length)) {
+    throw new Error(`The first stop (${firstStop}) isn't one of the ${stops.length} stops given.`);
+  }
+
   if (points.length > MATRIX_MAX_COORDINATES) {
     throw new RouteOptimizationError(
       `This day has ${stops.length} stops; the route optimizer handles up to ${MAX_ROUTE_STOPS}. Split the day or leave some stops off.`
     );
   }
+  // A fixed first stop takes the matrix path whatever the day's size: Optimized
+  // Trips can only fix the two ends, and the matrix already holds the drive
+  // from the start to that stop. With a single stop there is nothing to order.
+  const firstPoint = firstStop != null && stops.length > 1 ? firstStop + 1 : null;
   try {
-    return points.length > OPTIMIZED_TRIPS_MAX_COORDINATES
-      ? await optimizeViaMatrix(points, ['the start point', ...stops.map((s) => s.name), 'the end point'])
+    return firstPoint != null || points.length > OPTIMIZED_TRIPS_MAX_COORDINATES
+      ? await optimizeViaMatrix(points, ['the start point', ...stops.map((s) => s.name), 'the end point'], firstPoint)
       : await optimizeViaOptimizedTrips(points);
   } catch (error: any) {
     if (error instanceof RouteOptimizationError) throw error;
@@ -229,10 +240,12 @@ async function optimizeViaOptimizedTrips(points: Point[]): Promise<OptimizedRout
   };
 }
 
-/** Eleven to 23 stops: a drive-time matrix from Mapbox, the order chosen here,
- *  then Directions over that order for the line on the map and the real legs.
- *  `labels` name each point for the error when one can't be reached. */
-async function optimizeViaMatrix(points: Point[], labels: string[]): Promise<OptimizedRoute> {
+/** Eleven to 23 stops, or any day with its first stop fixed: a drive-time
+ *  matrix from Mapbox, the order chosen here, then Directions over that order
+ *  for the line on the map and the real legs. `labels` name each point for the
+ *  error when one can't be reached; `firstPoint` is the point the drive must
+ *  reach straight from the start, when one is fixed. */
+async function optimizeViaMatrix(points: Point[], labels: string[], firstPoint: number | null = null): Promise<OptimizedRoute> {
   const response = await fetch(
     `https://api.mapbox.com/directions-matrix/v1/mapbox/driving/${coordinatePath(points)}?annotations=duration,distance&access_token=${MAPBOX_ACCESS_TOKEN}`
   );
@@ -250,7 +263,7 @@ async function optimizeViaMatrix(points: Point[], labels: string[]): Promise<Opt
   const distances: (number | null)[][] | undefined = Array.isArray(data.distances) ? data.distances : undefined;
 
   // Point indices of the stops in drive order (never the start or the end).
-  const order = shortestOpenTour(durations);
+  const order = shortestOpenTour(durations, firstPoint);
   const last = points.length - 1;
   const ordered = [points[0], ...order.map((i) => points[i]), points[last]];
   const legPairs = ordered.slice(1).map((_, k) => ({
@@ -309,28 +322,47 @@ async function optimizeViaMatrix(points: Point[], labels: string[]): Promise<Opt
 // order can. A leg it couldn't avoid fails the day by name (optimizeViaMatrix).
 const UNREACHABLE_SECONDS = 10_000_000;
 
+// Up to this many stops to put in order, every order is weighed and the one
+// returned is the best there is. At 13 stops that is about a million and a
+// half steps, some 12 ms; each stop more doubles it and holds the server up
+// for as long, so past 13 the search finds a good order without proving it
+// the best.
+const EXACT_TOUR_MAX_STOPS = 13;
+
 /** Drive order for the stops of a duration matrix whose first index is the
  *  start and last index the end: every stop once, as little driving as the
- *  search finds. Nearest-neighbour to begin, then 2-opt (reverse a run) and
- *  or-opt (move a run of one to three stops) until neither improves. Costs are
- *  summed along the whole tour, so one-way streets and asymmetric drive times
- *  are respected. 23 stops is tiny for this. */
-export function shortestOpenTour(matrix: (number | null)[][]): number[] {
+ *  search finds. Up to EXACT_TOUR_MAX_STOPS stops that is the least there is.
+ *  Past it: nearest-neighbour to begin, then 2-opt (reverse a run) and or-opt
+ *  (move a run of one to three stops) until neither improves. Costs are summed
+ *  along the whole tour, so one-way streets and asymmetric drive times are
+ *  respected. 23 stops is tiny for this.
+ *
+ *  `firstStop` fixes the stop the drive reaches first (owner, 2026-12-17). The
+ *  drive from the start to it is the same whatever follows, so the others are
+ *  ordered as a drive that leaves from that stop. */
+export function shortestOpenTour(matrix: (number | null)[][], firstStop?: number | null): number[] {
   const n = matrix.length;
   const last = n - 1;
   const cost = (a: number, b: number) => matrix[a]?.[b] ?? UNREACHABLE_SECONDS;
-  const stops = Array.from({ length: Math.max(n - 2, 0) }, (_, i) => i + 1);
-  if (stops.length <= 1) return stops;
+  const every = Array.from({ length: Math.max(n - 2, 0) }, (_, i) => i + 1);
+  if (firstStop != null && !every.includes(firstStop)) {
+    throw new Error(`The first stop (point ${firstStop}) isn't one of the ${every.length} stops.`);
+  }
+  const fixed = firstStop != null ? [firstStop] : [];
+  const from = firstStop ?? 0;
+  const stops = every.filter((stop) => stop !== firstStop);
+  if (stops.length <= 1) return [...fixed, ...stops];
+  if (stops.length <= EXACT_TOUR_MAX_STOPS) return [...fixed, ...exactTour(stops, from, last, cost)];
 
   const tourCost = (tour: number[]) => {
-    let total = cost(0, tour[0]);
+    let total = cost(from, tour[0]);
     for (let i = 1; i < tour.length; i++) total += cost(tour[i - 1], tour[i]);
     return total + cost(tour[tour.length - 1], last);
   };
 
   const left = new Set(stops);
   let tour: number[] = [];
-  let at = 0;
+  let at = from;
   while (left.size) {
     let next = -1;
     let nextCost = Number.POSITIVE_INFINITY;
@@ -367,7 +399,48 @@ export function shortestOpenTour(matrix: (number | null)[][]): number[] {
       }
     }
   }
-  return tour;
+  return [...fixed, ...tour];
+}
+
+/** The order of `stops` that makes the drive from `from`, through every one of
+ *  them, to `last` the shortest: each set of stops already called at is weighed
+ *  once per stop it could end on (Held-Karp), so the answer is certain. */
+function exactTour(stops: number[], from: number, last: number, cost: (a: number, b: number) => number): number[] {
+  const k = stops.length;
+  const all = (1 << k) - 1;
+  const between = stops.map((a) => stops.map((b) => cost(a, b)));
+  // least[visited * k + j]: the least driving that leaves `from`, calls at
+  // exactly the stops in `visited` and stands at stop j. before[...] is the
+  // stop it came to j from, -1 when j is the first one.
+  const least = new Float64Array((all + 1) * k).fill(Number.POSITIVE_INFINITY);
+  const before = new Int8Array((all + 1) * k).fill(-1);
+  for (let j = 0; j < k; j++) least[(1 << j) * k + j] = cost(from, stops[j]);
+  for (let visited = 1; visited <= all; visited++) {
+    for (let j = 0; j < k; j++) {
+      const here = least[visited * k + j];
+      if (here === Number.POSITIVE_INFINITY) continue;
+      for (let next = 0; next < k; next++) {
+        if (visited & (1 << next)) continue;
+        const slot = (visited | (1 << next)) * k + next;
+        const total = here + between[j][next];
+        if (total < least[slot]) { least[slot] = total; before[slot] = j; }
+      }
+    }
+  }
+  let at = 0;
+  let best = Number.POSITIVE_INFINITY;
+  for (let j = 0; j < k; j++) {
+    const total = least[all * k + j] + cost(stops[j], last);
+    if (total < best) { best = total; at = j; }
+  }
+  const order: number[] = [];
+  for (let visited = all; at !== -1; ) {
+    order.push(stops[at]);
+    const came = before[visited * k + at];
+    visited &= ~(1 << at);
+    at = came;
+  }
+  return order.reverse();
 }
 
 export async function getRouteDirections(

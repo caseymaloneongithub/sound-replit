@@ -14168,6 +14168,17 @@ If you have any questions, please don't hesitate to reach out!`,
       const { customStopIds = [], visitLeadIds = [] } = req.body;
       const targetDate = new Date(date);
 
+      // One stop can be tagged as the first of the day (owner, 2026-12-17):
+      // the drive is start, that stop, the other stops in the best order, end.
+      // The page names it the way the saved stops are named: its kind and id.
+      const firstStopAsk = req.body?.firstStop;
+      const firstStopWanted = firstStopAsk == null
+        ? null
+        : { type: String(firstStopAsk.type ?? ''), id: String(firstStopAsk.id ?? '') };
+      if (firstStopWanted && (!['order', 'custom', 'visit'].includes(firstStopWanted.type) || !firstStopWanted.id)) {
+        return res.status(400).json({ message: "The first stop has to be one of the day's stops, named by its kind and id." });
+      }
+
       // Editable route endpoints (owner, 2026-09-03): blank = the brewery.
       // Free-text addresses are geocoded once per optimize.
       const facility = getFacilityLocation();
@@ -14278,6 +14289,18 @@ If you have any questions, please don't hesitate to reach out!`,
         });
       }
 
+      // The tag has to sit on a stop this day is routed to. One that has since
+      // been delivered, moved to another day, unticked or left without a pin
+      // is said so: a route is never quietly built without the stop asked for.
+      const firstStopIndex = firstStopWanted
+        ? orderStops.findIndex((s) => s.type === firstStopWanted.type && String(s.id) === firstStopWanted.id)
+        : null;
+      if (firstStopIndex != null && firstStopIndex < 0) {
+        return res.status(409).json({
+          message: "The stop tagged as the first stop is no longer on this day's route. It may have been delivered, moved, unticked or left without a map pin. Tag another one or clear the tag, then optimize again.",
+        });
+      }
+
       if (orderStops.length === 0) {
         return res.json({
           success: true,
@@ -14291,6 +14314,7 @@ If you have any questions, please don't hesitate to reach out!`,
       const optimizedRoute = await optimizeDeliveryRoute(orderStops, {
         start: { latitude: startPoint.latitude, longitude: startPoint.longitude },
         end: { latitude: endPoint.latitude, longitude: endPoint.longitude },
+        firstStop: firstStopIndex ?? undefined,
       });
 
       if (!optimizedRoute) {
@@ -14307,7 +14331,13 @@ If you have any questions, please don't hesitate to reach out!`,
           stopOrder: optStop.waypointIndex,
           distanceFromPrevious: optStop.distanceFromPrevious,
           durationFromPrevious: optStop.durationFromPrevious,
+          // The tag is saved on its stop, so it shows on every computer and a
+          // Re-optimize keeps it.
+          ...(optStop.stopIndex === firstStopIndex ? { firstStop: true } : {}),
         }));
+      if (firstStopIndex != null && !reorderedStops[0]?.firstStop) {
+        throw new Error("the stop tagged as the first stop didn't come out first");
+      }
 
       // One saved route per day (owner, 2026-09-22): the new route, its stops,
       // and the removal of the day's earlier routes commit as ONE unit, and
@@ -14627,7 +14657,9 @@ If you have any questions, please don't hesitate to reach out!`,
     return { start, end };
   }
 
-  /** Re-leg a stop sequence over real roads and persist it as the route's new order. */
+  /** Re-leg a stop sequence over real roads and persist it as the route's new order.
+   *  A stop's firstStop tag rides along untouched: it is what the optimizer was
+   *  asked for, and an order made by hand doesn't take the ask back. */
   async function saveRouteSequence(route: any, sequence: any[], res: any) {
       const reversed = sequence.map((s, i) => ({ ...s, stopOrder: i }));
       const { start, end } = routeEndpoints(route);
