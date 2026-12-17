@@ -196,7 +196,7 @@ export default function PrivacyPolicy() {
         <div className="mt-12 text-center">
           <Link href="/shop">
             <span className="text-primary hover:underline cursor-pointer" data-testid="link-back-to-shop">
-              â† Back to Shop
+              ← Back to Shop
             </span>
           </Link>
           <span className="mx-4 text-muted-foreground">|</span>

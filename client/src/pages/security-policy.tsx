@@ -142,7 +142,7 @@ export default function SecurityPolicy() {
         <div className="mt-12 text-center">
           <Link href="/shop">
             <span className="text-primary hover:underline cursor-pointer" data-testid="link-back-to-shop">
-              â† Back to Shop
+              ← Back to Shop
             </span>
           </Link>
         </div>
