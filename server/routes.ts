@@ -9792,6 +9792,38 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
+  /**
+   * The week a board request asks for, as weeks from the calendar week holding today, and
+   * which week is the ACTIVE one: the board's default view, the calendar week holding today
+   * until it jumps to the coming week once SATURDAY morning hits (owner, 2026-09-04: the
+   * weekend is prep time for the coming week).
+   * - week=active: the active week, decided here at every request. The board is left open
+   *   on a wall tablet for days, and the page used to work the week out once, when it
+   *   loaded. Open since Friday, it went on asking for the week just ended through the
+   *   weekend, which shows finished work only, so every open order left the board; open
+   *   since the weekend, it asked for a later week from Monday (review, 2026-12-16).
+   * - week=YYYY-MM-DD: the week holding that day, which stays the same week as the days go
+   *   by. What the page sends once someone has moved to another week, and what it names the
+   *   label batch's week by: a count from "today" made on Friday means another week on Monday.
+   * - weekOffset=n: weeks from the calendar week holding today. What the page sent before,
+   *   kept for a page still open from then.
+   * A `week` that can't be read is the active week.
+   */
+  function boardWeek(week: unknown, weekOffset: unknown): { weekOffset: number; activeOffset: number } {
+    const pacificDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(new Date());
+    const activeOffset = pacificDay === 'Sat' || pacificDay === 'Sun' ? 1 : 0;
+    const clamp = (n: number) => Math.max(-26, Math.min(26, n));
+    if (typeof week !== 'string') {
+      const n = parseInt(String(weekOffset ?? ''), 10);
+      return { weekOffset: Number.isFinite(n) ? clamp(n) : 0, activeOffset };
+    }
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(week) ? Date.parse(`${week}T12:00:00Z`) : NaN;
+    // Not a date, or not a real one (February 31 would otherwise read as March 3).
+    if (Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== week) return { weekOffset: activeOffset, activeOffset };
+    const thisMonday = Date.parse(`${getPacificWeekRange(0).mondayISO}T12:00:00Z`);
+    return { weekOffset: clamp(Math.floor((day - thisMonday) / (7 * 24 * 60 * 60 * 1000))), activeOffset };
+  }
+
   /** The week's shipped orders: open ones due by the week's end (the batch to pack), and
    *  ones already shipped within it (for the PDF/CSV after the fact). */
   async function shipOrdersForWeek(weekOffset: number, which: 'open' | 'all') {
@@ -9811,7 +9843,7 @@ If you have any questions, please don't hesitate to reach out!`,
   /** Monday: buy every open label in the batch. Failures are reported per order, never hidden. */
   app.post("/api/staff/shipping/batch/labels", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
-      const weekOffset = Math.max(-4, Math.min(4, Number(req.body?.weekOffset) || 0));
+      const weekOffset = Math.max(-4, Math.min(4, boardWeek(req.body?.week, req.body?.weekOffset).weekOffset));
       const orders = await shipOrdersForWeek(weekOffset, 'open');
       const bought: Array<{ orderNumber: string; labels: number }> = [];
       const failed: Array<{ orderNumber: string; message: string }> = [];
@@ -9831,7 +9863,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   app.get("/api/staff/shipping/batch/labels.pdf", isAuthenticated, isAdmin, async (req, res) => {
     try {
-      const weekOffset = Math.max(-26, Math.min(26, Number(req.query.weekOffset) || 0));
+      const { weekOffset } = boardWeek(req.query.week, req.query.weekOffset);
       const orders = (await shipOrdersForWeek(weekOffset, 'all')).filter((o) => completeLabels(o).length > 0);
       const contents = await contentsForOrders(orders.map((o) => o.id));
       const pdf = await buildLabelsPdf(orders, contents);
@@ -9846,7 +9878,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
   app.get("/api/staff/shipping/batch/stickers.csv", isAuthenticated, isAdmin, async (req, res) => {
     try {
-      const weekOffset = Math.max(-26, Math.min(26, Number(req.query.weekOffset) || 0));
+      const { weekOffset } = boardWeek(req.query.week, req.query.weekOffset);
       const orders = await shipOrdersForWeek(weekOffset, 'all');
       const contents = await contentsForOrders(orders.map((o) => o.id));
       const { mondayISO } = getPacificWeekRange(weekOffset);
@@ -9880,18 +9912,13 @@ If you have any questions, please don't hesitate to reach out!`,
    */
   app.get("/api/staff/orders-board", isAuthenticated, isStaffOrAdmin, async (req, res) => {
     try {
-      const rawOffset = parseInt(req.query.weekOffset as string, 10);
-      const weekOffset = Number.isFinite(rawOffset) ? Math.max(-26, Math.min(26, rawOffset)) : 0;
-      const { start, end, mondayISO } = getPacificWeekRange(weekOffset);
-
-      // Every open order rides along on the ACTIVE week: the board's default view, which
-      // is the calendar week containing today until it jumps to next week once SATURDAY
-      // morning hits (owner, 2026-09-04: the weekend is prep time for the coming week).
+      // Every open order rides along on the ACTIVE week, the board's default view (see
+      // boardWeek for which week that is, and for how a request names its week).
       // That is the overdue and the undated ones, and since 2026-12-16 the ones dated for
       // a later week too (owner: "leave all open orders on the orders board"). Past weeks
       // stay date-bucketed history; weeks further out stay date-bucketed forecasts.
-      const pacificDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(new Date());
-      const defaultOffset = pacificDay === 'Sat' || pacificDay === 'Sun' ? 1 : 0;
+      const { weekOffset, activeOffset: defaultOffset } = boardWeek(req.query.week, req.query.weekOffset);
+      const { start, end, mondayISO } = getPacificWeekRange(weekOffset);
       const allOpen = weekOffset === defaultOffset;
       // Weeks BEFORE the active one show only completed work — the open orders that
       // rode forward would otherwise appear on two weeks at once (owner, 2026-09-05).
@@ -10094,7 +10121,9 @@ If you have any questions, please don't hesitate to reach out!`,
       const flavorOrder = (await pool.query('select name from flavors order by display_order, name')).rows.map((r: any) => r.name);
 
       res.json({
-        week: { mondayISO, startISO: start.toISOString(), endISO: end.toISOString(), offset: weekOffset },
+        // activeMondayISO: the active week's Monday, so the page knows when the week it
+        // shows is the active one.
+        week: { mondayISO, startISO: start.toISOString(), endISO: end.toISOString(), offset: weekOffset, activeMondayISO: getPacificWeekRange(defaultOffset).mondayISO },
         orders,
         totals,
         stock,
@@ -11820,7 +11849,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
       // What the admin is told if the refund can't be made (cancelRefundAnswer). Loaded
       // before anything changes, so nothing can come between a cancelled order and its answer.
-      const { cancelRefundAnswer, recordCancelRefundProblem } = await import('./retail-order-edits');
+      const { cancelRefundAnswer, cancelRefundFailedAnswer, recordCancelRefundProblem } = await import('./retail-order-edits');
 
       // Cancel order and restore inventory in a transaction FIRST
       // This ensures database consistency even if Stripe refund fails
@@ -11878,6 +11907,34 @@ If you have any questions, please don't hesitate to reach out!`,
           { payment_intent: order.stripePaymentIntentId, ...(amountCents != null ? { amount: amountCents } : {}), metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
           { idempotencyKey: `retail-cancel-refund:${order.id}` },
         );
+
+        // Stripe can hand back a refund it has already failed, or one that was canceled: the
+        // money never reaches the customer. It is followed up as a refund Stripe fails later
+        // is (server/refund-failures.ts: the order noted, staff alerted) and answered as not
+        // refunded, and nobody is emailed (review, 2026-12-16: this answered "refunded" and
+        // sent the customer the refund email whatever the refund's status).
+        if (refund.status === 'failed' || refund.status === 'canceled') {
+          console.error('[CANCEL ORDER] Stripe handed back a refund already', refund.status, 'for cancelled order:', order.orderNumber, refund.id);
+          let alerted = false;
+          try {
+            const { failCancellationRefund } = await import('./refund-failures');
+            const followUp = await failCancellationRefund(order.id, refund);
+            alerted = followUp === 'followed_up' || followUp === 'already';
+          } catch (followUpError: any) {
+            console.error('[CANCEL ORDER] The failed refund on', order.orderNumber, "couldn't be recorded:", followUpError?.message);
+          }
+          const failed = cancelRefundFailedAnswer({ orderNumber: order.orderNumber, amount: refund.amount / 100, handedBack, alerted });
+          return res.status(failed.status).json({
+            message: failed.message,
+            orderCancelled: true,
+            refund: 'failed',
+            orderNumber: order.orderNumber,
+            orderId: order.id,
+            paymentIntentId: order.stripePaymentIntentId,
+            refundId: refund.id,
+            stripeError: null,
+          });
+        }
 
         console.log('[CANCEL ORDER] Refund created:', refund.id, 'for order:', order.orderNumber);
         // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").

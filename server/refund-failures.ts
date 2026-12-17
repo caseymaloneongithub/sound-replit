@@ -34,8 +34,8 @@
  *
  * Stripe's word usually comes by webhook (followUpAppRefund). It can also come in Stripe's
  * own answer to the call that is settling the refund, which then follows it up from there
- * (failOperationRefund) and reports the refund as not made. Whichever gets here first does
- * the work; the other finds it done.
+ * (failOperationRefund, or failCancellationRefund for a cancellation) and reports the
+ * refund as not made. Whichever gets here first does the work; the other finds it done.
  *
  * Not done here: the customer is not emailed that the refund failed (staff contact them,
  * the alert says so), and nothing is refunded again by itself.
@@ -152,6 +152,20 @@ export async function failOperationRefund(operationId: string, refund: FailedRef
   return operationRefundFailed(operationId, refund);
 }
 
+/**
+ * The same for the cancel-with-refund route, when the refund Stripe hands back for the
+ * cancellation is one it has already failed, or one that was canceled (review, 2026-12-16:
+ * the route answered "refunded" and emailed the customer). The route has emailed nobody at
+ * that point and doesn't, and the alert says so. Does nothing for a refund that hasn't
+ * failed, and nothing twice: Stripe's own event about the refund finds it followed up.
+ * Should that event be taken in first, its alert reads as if the customer had been emailed;
+ * it would have to get here before this server has read Stripe's answer to its own request.
+ */
+export async function failCancellationRefund(orderId: string, refund: Stripe.Refund): Promise<RefundFollowUp> {
+  if (!neverArrived(refund.status)) return "nothing";
+  return cancellationRefundFailed(orderId, refund, { atOnce: true });
+}
+
 async function operationRefundFailed(operationId: string, refund: FailedRefund): Promise<RefundFollowUp> {
   const outcome = await db.transaction(async (tx): Promise<Outcome> => {
     const [found] = await tx
@@ -245,7 +259,7 @@ async function operationRefundFailed(operationId: string, refund: FailedRefund):
   return outcome.result;
 }
 
-async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund): Promise<RefundFollowUp> {
+async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, o: { atOnce?: boolean } = {}): Promise<RefundFollowUp> {
   const outcome = await db.transaction(async (tx): Promise<Outcome> => {
     const [order] = await tx.select().from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
     // Another copy of the site (a test database) cancelled an order with this id, or a
@@ -283,13 +297,16 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund):
       .where(eq(retailOrders.id, order.id));
 
     // The cancel-with-refund route emails the customer as soon as Stripe accepts the refund.
-    const emailed = !!order.customerEmail;
+    // One that Stripe hands back already failed was never accepted: the route follows it up
+    // from there (atOnce) and emails nobody.
+    const emailed = !o.atOnce && !!order.customerEmail;
     const emailAlert = await recordEventInTransaction(tx, {
       severity: "alert",
       kind: "refund.app_failed",
       message:
         `The ${dollars(amount)} refund for cancelling ${order.orderNumber} ${how}` +
-        (emailed ? " after the customer was emailed that it went through." : ".") +
+        (o.atOnce ? " as soon as it was asked for, so the customer wasn't emailed that it went through."
+          : emailed ? " after the customer was emailed that it went through." : ".") +
         " The customer has not had the money back." +
         payCancelledOrder(amount, refund.failure_reason, "The order stays cancelled") +
         (emailed ? " Contact the customer." : ""),
@@ -301,6 +318,7 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund):
         failureReason: refund.failure_reason ?? null,
         customerEmailed: emailed,
         undone: false,
+        ...(o.atOnce ? { failedAtOnce: true } : {}),
       },
       ref: { type: "retail_order", id: order.id },
     });

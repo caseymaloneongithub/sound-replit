@@ -363,6 +363,22 @@ const isIdempotencyMismatch = (error: any) =>
   error?.type === "StripeIdempotencyError" || error?.rawType === "idempotency_error" || error?.type === "idempotency_error";
 
 /**
+ * Stripe couldn't be read for the refund an operation may already have made. Whatever kind
+ * of error that was, it says nothing about the refund: what was turned away is the lookup.
+ * So it travels in a type of its own, which stripeRefusedIt doesn't take for a refusal, and
+ * the operation stays pending (review, 2026-12-16: an invalid-request error from the list
+ * closed a pending operation as failed and told the admin nothing was refunded, when the
+ * refund being looked for may have gone through; refunded again by hand, that pays the
+ * customer twice).
+ */
+export class RefundLookupError extends Error {
+  constructor(readonly stripeError: any) {
+    super(`Stripe's record of this payment's refunds couldn't be read: ${stripeError?.message ?? "no answer"}`);
+    this.name = "RefundLookupError";
+  }
+}
+
+/**
  * Stripe said no outright, so nothing was refunded: a request it won't carry out (the card
  * can't take the refund, the charge is already refunded, the amount is too large). Anything
  * else that goes wrong while Stripe is asked leaves it unknown whether the refund was made.
@@ -374,13 +390,29 @@ const isIdempotencyMismatch = (error: any) =>
  * when the first request is still going after that. Taken for a refusal, it closed the
  * operation under the request that was making the refund: that one then couldn't update the
  * order, and the next try refunded a second time.
+ *
+ * Nor is a failure to look a refund up (RefundLookupError): only the request for the refund
+ * itself can be refused.
  */
 const stripeRefusedIt = (error: any) =>
+  !(error instanceof RefundLookupError) &&
   error?.type === "StripeInvalidRequestError" && error?.statusCode !== 409 && error?.code !== "idempotency_key_in_use";
 
 async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string, op: OpRow, reconciling: boolean): Promise<OpRefund> {
+  // The refund this operation already has, if any. Stripe failing to answer the lookup is
+  // kept apart from Stripe refusing a refund (RefundLookupError). An error that isn't
+  // Stripe's passes as it is: nothing takes that for a refusal.
+  const alreadyMade = async (): Promise<OpRefund | null> => {
+    const recorded = await refundAlreadyRecorded(op);
+    if (recorded) return recorded;
+    try {
+      return await findRefundForOp(stripe, paymentIntentId, op);
+    } catch (error: any) {
+      throw String(error?.type ?? "").startsWith("Stripe") ? new RefundLookupError(error) : error;
+    }
+  };
   if (reconciling) {
-    const existing = (await refundAlreadyRecorded(op)) ?? (await findRefundForOp(stripe, paymentIntentId, op));
+    const existing = await alreadyMade();
     if (existing) return existing;
   }
   const params = { payment_intent: paymentIntentId, amount: Math.round(Number(op.amount) * 100), metadata: { [OP_METADATA_KEY]: op.id } };
@@ -388,7 +420,7 @@ async function issueOrFindRefund(stripe: RefundGateway, paymentIntentId: string,
     return asOpRefund(await stripe.refunds.create(params, { idempotencyKey: op.idempotencyKey }));
   } catch (error: any) {
     if (!isIdempotencyMismatch(error)) throw error;
-    const existing = (await refundAlreadyRecorded(op)) ?? (await findRefundForOp(stripe, paymentIntentId, op));
+    const existing = await alreadyMade();
     if (existing) return existing;
     return asOpRefund(await stripe.refunds.create(params, { idempotencyKey: `${op.idempotencyKey}:retagged` }));
   }
@@ -477,7 +509,7 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
       severity: "alert",
       kind: "refund.failed",
       message: `${op.row.kind} refund of $${amount.toFixed(2)} on a retail order ${definite ? "was rejected by Stripe" : "did not complete — left pending for reconciliation"}: ${error?.message ?? "unknown error"}`,
-      detail: { operationId: op.row.id, definite },
+      detail: { operationId: op.row.id, definite, ...(error instanceof RefundLookupError ? { lookupFailed: true } : {}) },
       ref: { type: "retail_order", id: orderId },
     });
     throw error;
@@ -740,6 +772,24 @@ export function cancelRefundAnswer(
     message: `${cancelled}, but the refund wasn't confirmed, so it may or may not have gone through. ${next}`,
     alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${next} If nothing ${keg ? "more than the deposit " : ""}is left, the customer has the money back, though the app sent them no email about it.`,
     note: `Cancelled, but the refund wasn't confirmed: check the payment in Stripe (${day})`,
+  };
+}
+
+/**
+ * What the admin is told when Stripe took the request and handed back a refund it has already
+ * failed, or one that was canceled: the order is cancelled and the money never reaches the
+ * customer. That is followed up like a refund Stripe fails later (failCancellationRefund in
+ * server/refund-failures.ts), which notes the order and raises the alert that says what to
+ * do next. `alerted` is false where that couldn't be written.
+ */
+export function cancelRefundFailedAnswer(o: { orderNumber: string; amount: number; handedBack: number; alerted: boolean }): { status: number; message: string } {
+  const usd = (n: number) => `$${n.toFixed(2)}`;
+  const keg = o.handedBack > 0 ? `, beyond the ${usd(o.handedBack)} keg deposit already handed back` : "";
+  return {
+    status: 409,
+    message:
+      `Order #${o.orderNumber} is cancelled, but Stripe didn't complete the ${usd(o.amount)} refund: the customer has not been refunded. ` +
+      (o.alerted ? "The alert in Site Events says what to do next." : `Look at the payment in Stripe to see what the customer is still owed${keg}.`),
   };
 }
 

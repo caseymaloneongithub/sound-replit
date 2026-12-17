@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
 import { usePendingLinkRequests } from "@/components/staff/contact-requests-panel";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery, useMutation, keepPreviousData } from "@tanstack/react-query";
 import { formatInTimeZone } from "date-fns-tz";
 import { ChevronLeft, ChevronRight, RefreshCw, Printer, FileSpreadsheet, Tags } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
@@ -41,7 +41,9 @@ type BoardOrder = {
   items: BoardItem[];
 };
 type BoardData = {
-  week: { mondayISO: string; startISO: string; endISO: string; offset: number };
+  // offset: weeks from the calendar week holding today. activeMondayISO: the Monday of the
+  // week the board shows by default.
+  week: { mondayISO: string; startISO: string; endISO: string; offset: number; activeMondayISO: string };
   orders: BoardOrder[];
   totals: { retail: BoardItem[]; wholesale: BoardItem[] };
   stock?: Record<string, { quantity: number; productId: string } | null>;
@@ -112,20 +114,53 @@ export default function OrdersBoard() {
   // A staff login marks orders ready and fulfilled and sets shelf counts (owner,
   // 2026-12-10); buying labels is an admin's.
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
-  // From SATURDAY morning the board looks ahead: the weekend is prep time for the
-  // coming Monday-week, so "Today" lands there and this week's leftovers ride along.
-  // (ISO day 6 = Saturday, 7 = Sunday, Pacific.)
-  const DEFAULT_OFFSET = Number(formatInTimeZone(new Date(), TZ, "i")) >= 6 ? 1 : 0;
-  const [weekOffset, setWeekOffset] = useState(DEFAULT_OFFSET);
+  // The week on show. Nothing picked is the ACTIVE week, and the server says which that
+  // is at every refresh: the calendar week holding today, and from SATURDAY morning the
+  // coming one (the weekend is prep time for the coming Monday-week, so "Today" lands
+  // there and this week's leftovers ride along).
+  // The page used to work that out itself, once, when it loaded. Left open on the wall
+  // since Friday, it went on asking for the week just ended, which shows finished work
+  // only, so every open order left the board for the weekend. Left open since the
+  // weekend, it asked for a later week from Monday (review, 2026-12-16).
+  // A week someone moves to is kept by its Monday's date, so it stays that week as the
+  // days go by. Once it is the active week, the board is following again.
+  const [pickedMonday, setPickedMonday] = useState<string | null>(null);
 
   const { data, isLoading, isFetching, dataUpdatedAt, refetch } = useQuery<BoardData>({
-    queryKey: ["/api/staff/orders-board", weekOffset],
-    queryFn: () => apiRequest("GET", `/api/staff/orders-board?weekOffset=${weekOffset}`),
+    queryKey: ["/api/staff/orders-board", pickedMonday ?? "active"],
+    queryFn: () => apiRequest("GET", `/api/staff/orders-board?week=${pickedMonday ?? "active"}`),
+    // The week on show stays up while another one loads.
+    placeholderData: keepPreviousData,
+    // No copy of a week is kept once the board has moved off it. A kept copy of the active
+    // week still said which week was active when it was fetched: coming back to it after
+    // Saturday or Monday had passed put the old week up again, and the week buttons
+    // stepped from it.
+    gcTime: 0,
     // Auto-refresh: the board is meant to be left open on a wall tablet, so it pulls fresh
     // orders on its own without anyone touching it.
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
   });
+  const activeMonday = data?.week.activeMondayISO ?? null;
+  // The server's own answer for a picked week says when it has become the active one.
+  const pickedIsActive = !!pickedMonday && data?.week.mondayISO === pickedMonday && data.week.activeMondayISO === pickedMonday;
+  useEffect(() => {
+    if (pickedIsActive) setPickedMonday(null);
+  }, [pickedIsActive]);
+  // Weeks from the calendar week holding today, as the server counted them for the week on
+  // show: what the week is called. Requests name a week by its Monday, never by this count,
+  // which means another week once Monday comes.
+  const weekOffset = data?.week.offset ?? 0;
+  const shownMonday = data?.week.mondayISO ?? "active";
+  // A week on from the one asked for (the active one when none is picked), so two quick
+  // taps move two weeks whether or not the first has loaded.
+  const moveWeeks = (weeks: number) =>
+    setPickedMonday((picked) => {
+      const from = picked ?? activeMonday;
+      if (!from) return picked;
+      const to = new Date(Date.parse(`${from}T12:00:00Z`) + weeks * 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      return to === activeMonday ? null : to;
+    });
 
   const advance = useMutation({
     mutationFn: async (o: BoardOrder) => {
@@ -138,7 +173,7 @@ export default function OrdersBoard() {
       return apiRequest("PATCH", FLOW[flowKey(o)].endpoint(o.id), { status: next });
     },
     onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board", weekOffset] });
+      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
       if (data?.labels?.length) {
         toast({ title: "Label bought", description: `${data.labels.length} label${data.labels.length === 1 ? "" : "s"} — tracking ${data.labels.map((l: any) => l.trackingNumber).join(", ")}` });
       }
@@ -169,9 +204,9 @@ export default function OrdersBoard() {
   // Monday batch (owner, 2026-10-05): buy every open label on this week's board at
   // once, then print them as one 4x6 PDF on the Dymo and import the sticker CSV.
   const shipBatch = useMutation({
-    mutationFn: async () => apiRequest("POST", "/api/staff/shipping/batch/labels", { weekOffset }),
+    mutationFn: async () => apiRequest("POST", "/api/staff/shipping/batch/labels", { week: shownMonday }),
     onSuccess: (r: any) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board", weekOffset] });
+      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
       const failed = (r?.failed ?? []) as Array<{ orderNumber: string; message: string }>;
       toast({
         title: failed.length ? `Labels bought for ${r.bought.length} of ${r.total}` : `Labels bought for ${r.bought.length} order${r.bought.length === 1 ? "" : "s"}`,
@@ -188,10 +223,18 @@ export default function OrdersBoard() {
   const labelled = shipOrders.filter((o) => (o.shipping?.labels.length ?? 0) > 0).length;
 
   const week = data?.week;
+  const pickedNoon = pickedMonday ? Date.parse(`${pickedMonday}T12:00:00Z`) : NaN;
   const weekLabel = week
     ? `${formatInTimeZone(new Date(week.startISO), TZ, "MMM d")} – ${formatInTimeZone(new Date(new Date(week.endISO).getTime() - 1), TZ, "MMM d")}`
-    : "";
-  const weekName = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week" : weekLabel;
+    : Number.isNaN(pickedNoon)
+      ? ""
+      : `${formatInTimeZone(new Date(pickedNoon), "UTC", "MMM d")} – ${formatInTimeZone(new Date(pickedNoon + 6 * 24 * 60 * 60 * 1000), "UTC", "MMM d")}`;
+  // Until the server has answered, a picked week goes by its dates and the active week by
+  // this device's own guess at it (the weekend looks ahead). A label only: never what is
+  // asked for.
+  const weekName = !week
+    ? (pickedMonday ? weekLabel : Number(formatInTimeZone(new Date(), TZ, "i")) >= 6 ? "Next week" : "This week")
+    : weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week" : weekLabel;
 
   const { data: pendingRequests } = usePendingLinkRequests();
   const pendingCount = pendingRequests?.length ?? 0;
@@ -213,7 +256,7 @@ export default function OrdersBoard() {
           <div>
             <h1 className="text-2xl font-bold" data-testid="text-board-title">Orders Board</h1>
             <p className="text-lg text-muted-foreground">
-              {weekName}{weekOffset !== 0 && weekLabel ? ` · ${weekLabel}` : ""}
+              {weekName}{week && weekOffset !== 0 && weekLabel && weekName !== weekLabel ? ` · ${weekLabel}` : ""}
             </p>
             <div className="flex items-center gap-4 text-sm text-muted-foreground mt-1">
               <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-sky-500" />Retail pickup</span>
@@ -225,13 +268,13 @@ export default function OrdersBoard() {
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="icon" onClick={() => setWeekOffset(w => w - 1)} data-testid="button-prev-week" aria-label="Previous week">
+            <Button variant="outline" size="icon" onClick={() => moveWeeks(-1)} data-testid="button-prev-week" aria-label="Previous week">
               <ChevronLeft className="h-6 w-6" />
             </Button>
-            <Button variant={weekOffset === DEFAULT_OFFSET ? "secondary" : "outline"} size="sm" className="px-4" onClick={() => setWeekOffset(DEFAULT_OFFSET)} data-testid="button-this-week">
+            <Button variant={pickedMonday === null ? "secondary" : "outline"} size="sm" className="px-4" onClick={() => setPickedMonday(null)} data-testid="button-this-week">
               Today
             </Button>
-            <Button variant="outline" size="icon" onClick={() => setWeekOffset(w => w + 1)} data-testid="button-next-week" aria-label="Next week">
+            <Button variant="outline" size="icon" onClick={() => moveWeeks(1)} data-testid="button-next-week" aria-label="Next week">
               <ChevronRight className="h-6 w-6" />
             </Button>
             <Button variant="ghost" size="icon" onClick={() => refetch()} aria-label="Refresh now" data-testid="button-refresh">
@@ -255,13 +298,13 @@ export default function OrdersBoard() {
               </Button>
               {labelled > 0 ? (
                 <Button asChild variant="outline" className="gap-2" data-testid="button-labels-pdf">
-                  <a href={`/api/staff/shipping/batch/labels.pdf?weekOffset=${weekOffset}`} target="_blank" rel="noreferrer"><Printer className="h-4 w-4" />Labels PDF (4×6)</a>
+                  <a href={`/api/staff/shipping/batch/labels.pdf?week=${shownMonday}`} target="_blank" rel="noreferrer"><Printer className="h-4 w-4" />Labels PDF (4×6)</a>
                 </Button>
               ) : (
                 <Button variant="outline" className="gap-2" disabled data-testid="button-labels-pdf"><Printer className="h-4 w-4" />Labels PDF (4×6)</Button>
               )}
               <Button asChild variant="outline" className="gap-2" data-testid="button-stickers-csv">
-                <a href={`/api/staff/shipping/batch/stickers.csv?weekOffset=${weekOffset}`}><FileSpreadsheet className="h-4 w-4" />Stickers CSV</a>
+                <a href={`/api/staff/shipping/batch/stickers.csv?week=${shownMonday}`}><FileSpreadsheet className="h-4 w-4" />Stickers CSV</a>
               </Button>
             </CardContent>
           </Card>
