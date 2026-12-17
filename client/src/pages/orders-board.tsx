@@ -108,6 +108,13 @@ function flavorAbbr(flavor: string): string {
   return FLAVOR_ABBR[flavor] ?? flavor.replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase();
 }
 
+// Units the pack sheet writes in an order's Notes instead of giving them a block of
+// columns (owner, 2026-12-17: "For now, can we remove samples from this table. Add
+// samples in the notes column."). A unit is known by its name as the sheet shows it,
+// whatever its capitals. "For now": empty this list and Samples has its columns back.
+const NOTES_ONLY_UNITS = ["samples"];
+const isNotesOnlyUnit = (unit: string) => NOTES_ONLY_UNITS.includes(unit.trim().toLowerCase());
+
 export default function OrdersBoard() {
   const { toast } = useToast();
   const { user } = useAuth();
@@ -373,6 +380,8 @@ function advanceButtonClass(status: string): string {
  * The whole week as one pack-sheet spreadsheet (owner, 2026-09-01, modeled on the
  * crew's old Excel): one row per order; columns sectioned by unit type, then flavor
  * (short codes from the old sheet); Total and editable In Stock rows at the bottom.
+ * Samples have no columns: what an order holds of them is written in its Notes, and
+ * the subtotal rows say the same there (NOTES_ONLY_UNITS).
  * Item labels arrive as "Flavor — Unit".
  */
 function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing, canBuyLabels }: {
@@ -397,6 +406,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
   for (const o of orders) {
     for (const it of o.items) {
       const { flavor, unit } = parse(it.label);
+      if (isNotesOnlyUnit(unit)) continue;
       const flavors = unitTotals.get(unit) ?? new Map<string, number>();
       flavors.set(flavor, (flavors.get(flavor) ?? 0) + it.quantity);
       unitTotals.set(unit, flavors);
@@ -458,6 +468,46 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
 
   const notesFor = (o: BoardOrder) =>
     [o.notes, ...o.items.map((it) => it.note)].filter(Boolean).join(" · ");
+
+  // What these orders hold of the units kept out of the columns, as the Notes column
+  // says it: "Samples: 2 Mixed, 1 Sunbreak". A line per unit, flavors in the sheet's
+  // own order.
+  const notesOnlyLines = (list: BoardOrder[]) => {
+    const byUnit = new Map<string, Map<string, number>>();
+    for (const o of list) {
+      for (const it of o.items) {
+        const { flavor, unit } = parse(it.label);
+        if (!isNotesOnlyUnit(unit)) continue;
+        const flavors = byUnit.get(unit) ?? new Map<string, number>();
+        flavors.set(flavor, (flavors.get(flavor) ?? 0) + it.quantity);
+        byUnit.set(unit, flavors);
+      }
+    }
+    return Array.from(byUnit.entries()).flatMap(([unit, flavors]) => {
+      const counts = Array.from(flavors.entries())
+        .filter(([, n]) => n > 0)
+        .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+        .map(([flavor, n]) => `${n} ${flavor}`);
+      return counts.length > 0 ? [`${unit}: ${counts.join(", ")}`] : [];
+    });
+  };
+  const notesOnlyBlock = (list: BoardOrder[], testId: string, className = "") => {
+    const lines = notesOnlyLines(list);
+    return lines.length === 0 ? null : (
+      <span className={`block ${className}`} data-testid={testId}>
+        {lines.map((line) => <span key={line} className="block">{line}</span>)}
+      </span>
+    );
+  };
+  // An order's Notes cell. What it holds of those units comes first and in full, in the
+  // sheet's own ink, since it is something to pack. The order's own notes follow, cut
+  // at two lines as before.
+  const notesCell = (o: BoardOrder) => (
+    <>
+      {notesOnlyBlock([o], `text-notes-units-${o.id}`, "font-medium text-foreground")}
+      <span className="line-clamp-2" title={notesFor(o)}>{notesFor(o)}</span>
+    </>
+  );
 
   const dash = (n: number) => (n > 0 ? n : "");
 
@@ -571,7 +621,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                   })
                 )}
                 <td className="px-2 py-1.5 border-b border-l-2 text-xs text-muted-foreground">
-                  <span className="line-clamp-2" title={notesFor(o)}>{notesFor(o)}</span>
+                  {notesCell(o)}
                 </td>
               </tr>
             );
@@ -601,7 +651,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                 );
               })
             )}
-            <td className="border-l-2"></td>
+            <td className="px-2 py-2 border-l-2 text-xs">{notesOnlyBlock(openRows, "text-open-notes-units")}</td>
           </tr>
           <tr className="text-muted-foreground">
             <td className="py-2 pr-2 pl-2" colSpan={2}>In Stock</td>
@@ -652,7 +702,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                     ))
                   )}
                   <td className="px-2 py-1.5 border-b border-l-2 text-xs text-muted-foreground">
-                    <span className="line-clamp-2" title={notesFor(o)}>{notesFor(o)}</span>
+                    {notesCell(o)}
                   </td>
                 </tr>
               ))}
@@ -668,7 +718,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                     );
                   })
                 )}
-                <td className="border-l-2"></td>
+                <td className="px-2 py-2 border-l-2 text-xs">{notesOnlyBlock(doneRows, "text-done-notes-units")}</td>
               </tr>
             </>
           )}
