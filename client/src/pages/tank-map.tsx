@@ -173,11 +173,16 @@ export default function TankMapPage() {
     [data, week, nextWeek],
   );
   // What the lanes show: both weeks, or the week shown alone when the week after can't be
-  // had. Nothing until the week after has answered once, so the lanes don't open on seven
-  // days and jump to fourteen.
-  const ahead = !week || followingLists.isLoading ? null
+  // had. While the two lists are not yet a pair and one of them is still on its way, the
+  // lanes keep what they showed: nothing on a first load, the two weeks before when the
+  // week is changed. So they never show seven days and then jump to fourteen.
+  const onItsWay = !nextWeek && (lists.isFetching || followingLists.isFetching);
+  const settledAhead = !week ? null
     : nextWeek && twoWeekPlan ? { plan: twoWeekPlan, days: [...week.days, ...nextWeek.days], today: week.today, tasks: nextWeek.tasks }
     : plan ? { plan, days: week.days, today: week.today, tasks: week.tasks } : null;
+  const shownAhead = useRef<typeof settledAhead>(null);
+  if (!onItsWay) shownAhead.current = settledAhead;
+  const ahead = shownAhead.current;
   const aheadTitle = (of: string) => `${ahead && ahead.days.length > 7 ? "Two weeks" : "The week"} ahead in the ${of}`;
 
   const pickTab = (t: TaskArea) => {
