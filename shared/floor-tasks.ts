@@ -343,7 +343,11 @@ export function taskText(t: FloorTask): string {
       return `Brew ${flavor}${t.gallons ? `, ${galWord(t.gallons)}` : ""} into ${t.vesselName ?? "a fermenter"}`;
     case "drain":
       if (t.toVesselKind === "fridge") return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${kegsWord(t.halfBarrels, t.sixtels) || "kegs"} in the fridge`;
-      return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""} to ${t.toVesselName ?? "a brite"}`;
+      // With its gallons where the task gives them (owner, 2026-12-18, of a drain listed
+      // for 190 gal that read "Drain FV3 Island Hop to BT1": "Can this say how many gallons
+      // to drain?"). Left out, it is all of it, and the list says how much that comes to
+      // as the tanks stand (WeekPlan.drains).
+      return `Drain ${t.vesselName ?? "a fermenter"}${flavor ? ` ${flavor}` : ""}${t.gallons ? `, ${galWord(t.gallons)}` : ""} to ${t.toVesselName ?? "a brite"}`;
     case "can":
       // Out of the fridge it is canned from half-barrels.
       return `Can ${flavor ? `${flavor}, ` : ""}${t.cases ?? 0} ${t.cases === 1 ? "case" : "cases"} from ${t.vesselKind === "fridge" ? "half-barrels in the fridge" : t.vesselName ?? "a brite"}`;
@@ -374,6 +378,14 @@ export type WeekPlan = {
   lanes: Lane[];
   /** Why a task can't go as planned, by task id. */
   warnings: Record<string, string[]>;
+  /**
+   * What each open drain into a brite comes to as the lists stand, by task id: the gallons
+   * it moves and what that leaves in the fermenter. The task's own figure, or all the
+   * fermenter holds when the drain's turn comes; never more than the fermenter has, or
+   * than the brite holds. It is said of a drain that can't go yet too. A drain out of a
+   * tank with nothing in it has none, nor has one into kegs, which is counted in kegs.
+   */
+  drains: Record<string, { gallons: number; stays: number }>;
 };
 
 type Sim = {
@@ -421,6 +433,8 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
   const warn = (t: FloorTask, w: string) => {
     sink[t.id] = [...(sink[t.id] ?? []), w];
   };
+  const drains: WeekPlan["drains"] = {};
+  let sized = drains;
   const last = days[days.length - 1] ?? today;
   const open = tasks
     .filter((t) => !t.doneAt)
@@ -476,6 +490,9 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
         const wanted = Math.min(t.gallons ?? s.gallons, s.gallons);
         const ds = dest ? sim.get(dest.id) : undefined;
         let moved = wanted;
+        // For the list: what this drain comes to, said whether or not it can go yet.
+        const fits = dest && ds && dest.capacityGal && wanted > dest.capacityGal + REMAINDER_GALLONS ? dest.capacityGal : wanted;
+        if (fits > 0) sized[t.id] = { gallons: fits, stays: Math.max(0, s.gallons - fits) };
         if (dest && ds) {
           if (ds.state === "batch") {
             // It can't go there: the batch stays where it is in the plan.
@@ -534,12 +551,13 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
       : "free";
   /** Whether a task goes through on the tanks as they stand, tried on a copy of them. */
   const goesCleanly = (t: FloorTask, on: string) => {
-    const [kept, keptSink] = [sim, sink];
+    const [kept, keptSink, keptSized] = [sim, sink, sized];
     sim = new Map(Array.from(kept.entries()).map(([id, s]) => [id, { ...s }]));
     sink = {};
+    sized = {};
     apply(t, on);
     const clean = !sink[t.id]?.length;
-    [sim, sink] = [kept, keptSink];
+    [sim, sink, sized] = [kept, keptSink, keptSized];
     return clean;
   };
   // A day's tasks in the order the floor does them (DAY_ORDER); one that can't go yet waits for one that can.
@@ -570,5 +588,5 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
       lane.days.push({ date: d, state: laneState(s), flavorName: s.flavorName, gallons: s.state === "batch" || s.state === "starter" ? s.gallons : null });
     }
   }
-  return { lanes, warnings };
+  return { lanes, warnings, drains };
 }

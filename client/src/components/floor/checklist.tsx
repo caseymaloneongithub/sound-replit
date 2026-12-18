@@ -89,18 +89,31 @@ function heldThroughCleaning(v: TankMapVessel | null | undefined) {
   return { ...holds, flavorName: (holds.as === "starter" ? v.starterFlavorName : f?.flavorName) ?? "the", gallons: holds.as === "starter" ? v.starterGal : f?.volumeGal ?? null };
 }
 
-/** What checking a task off will record, in a line. `vessel` is the task's tank on the map. */
-function recordsLine(t: FloorTask, recipes: Recipes, vessel?: TankMapVessel | null): string | null {
+/**
+ * What checking a task off will record, in a line. `vessel` is the task's tank on the map,
+ * `plan` the week read ahead, which knows what a drain comes to when its turn comes.
+ */
+function recordsLine(t: FloorTask, recipes: Recipes, vessel?: TankMapVessel | null, plan?: WeekPlan | null): string | null {
   const r = t.flavorId ? recipes[t.flavorId] ?? {} : {};
   switch (t.kind) {
     case "brew":
       return r.brew ? `Fills ${t.vesselName} and logs ${r.brew}` : `Fills ${t.vesselName}; ${t.flavorName} has no Brew recipe, so nothing is logged`;
-    case "drain":
+    case "drain": {
       if (t.toVesselKind === "fridge") {
         const out = taskGallonsOut(t);
         return out > 0 ? `Takes ${gal(one(out))}; the kegs go to the fridge to chill and carbonate` : "The kegs go to the fridge to chill and carbonate";
       }
-      return "Moves the batch on the map";
+      // How many gallons that is as the lists stand, and what it leaves in the fermenter
+      // (owner, 2026-12-18: "Can this say how many gallons to drain?"). On this floor what
+      // is left is the starter the next brew goes onto: 190 drained of 210. A drain listed
+      // with no figure is all of it, and this is where its figure shows. The plan has none
+      // for a tank with nothing in it.
+      const d = plan?.drains[t.id];
+      if (!d) return "Moves the batch on the map";
+      return d.stays > REMAINDER_GALLONS
+        ? `Moves ${gal(one(d.gallons))} on the map, leaving ${gal(one(d.stays))} in ${t.vesselName ?? "the fermenter"}`
+        : `Moves all ${gal(one(d.gallons))} on the map`;
+    }
     case "can": {
       if (t.vesselKind === "fridge") {
         const kegs = kegCountWord(t.halfBarrels ?? halfBarrelsForCases(t.cases ?? 0), "half");
@@ -911,7 +924,7 @@ export function WeekChecklist({ area, data, map, plan, isAdmin, following }: {
                 const dueNote = t.dueDate < data.mondayISO
                   ? late ? `was due ${calendarDayWord(t.dueDate, "EEE, MMM d")}` : t.dueDate === data.today ? "due today" : `due ${calendarDayWord(t.dueDate, "EEE, MMM d")}`
                   : late ? "overdue" : null;
-                const records = [recordsLine(t, data.recipes, map.vessels.find((v) => v.id === t.vesselId)), dueNote].filter(Boolean).join(" · ");
+                const records = [recordsLine(t, data.recipes, map.vessels.find((v) => v.id === t.vesselId), plan), dueNote].filter(Boolean).join(" · ");
                 const canReopen = isAdmin && done && taskRecordedNothing(t.kind, t.result);
                 return (
                   <li key={t.id} className="flex items-start gap-3 py-2.5" data-testid={`task-${t.id}`}>

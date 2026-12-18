@@ -112,6 +112,12 @@ function RecentActivity({ recent }: { recent: TankMapFill[] }) {
   );
 }
 
+/** The calendar day after one, YYYY-MM-DD. */
+const dayAfter = (day: string) => {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+};
+
 export default function TankMapPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
@@ -155,7 +161,24 @@ export default function TankMapPage() {
   const fridges = byKind("fridge");
   const selected = vessels.find((v) => v.id === selectedId) ?? null;
   const plan = useMemo(() => (data && week ? planWeek(data.vessels, week.tasks, week.days, week.today) : null), [data, week]);
-  const followingPlan = useMemo(() => (data && following ? planWeek(data.vessels, following.tasks, following.days, following.today) : null), [data, following]);
+  // The week after, once it is the one that follows the week shown: while a new week loads,
+  // the last answer is still held.
+  const nextWeek = week && following && following.mondayISO === dayAfter(week.days[6]) ? following : null;
+  // Both weeks read as one plan, the week shown and then the week after (owner, 2026-12-18,
+  // of the tanks' lanes: "Can you show 14 days on here?"). The week after's list comes with
+  // everything still open from before it, so its tasks are all the plan needs, and its
+  // warnings are the ones the second checklist shows.
+  const twoWeekPlan = useMemo(
+    () => (data && week && nextWeek ? planWeek(data.vessels, nextWeek.tasks, [...week.days, ...nextWeek.days], week.today) : null),
+    [data, week, nextWeek],
+  );
+  // What the lanes show: both weeks, or the week shown alone when the week after can't be
+  // had. Nothing until the week after has answered once, so the lanes don't open on seven
+  // days and jump to fourteen.
+  const ahead = !week || followingLists.isLoading ? null
+    : nextWeek && twoWeekPlan ? { plan: twoWeekPlan, days: [...week.days, ...nextWeek.days], today: week.today, tasks: nextWeek.tasks }
+    : plan ? { plan, days: week.days, today: week.today, tasks: week.tasks } : null;
+  const aheadTitle = (of: string) => `${ahead && ahead.days.length > 7 ? "Two weeks" : "The week"} ahead in the ${of}`;
 
   const pickTab = (t: TaskArea) => {
     setTab(t);
@@ -183,9 +206,9 @@ export default function TankMapPage() {
       <div className="space-y-6">
         <WeekChecklist area={area} data={week} map={data} plan={plan} isAdmin={isAdmin} />
         {/* Only once it is the week after the one above: while a new week loads, the last answer is still held. */}
-        {following && following.mondayISO > week.mondayISO && (
-          <WeekChecklist area={area} data={following} map={data} plan={followingPlan} isAdmin={isAdmin}
-            following={{ name: nameOfWeek(weekOffset + 1), dates: datesOf(following) }} />
+        {nextWeek && (
+          <WeekChecklist area={area} data={nextWeek} map={data} plan={twoWeekPlan} isAdmin={isAdmin}
+            following={{ name: nameOfWeek(weekOffset + 1), dates: datesOf(nextWeek) }} />
         )}
       </div>
     ) : (
@@ -219,8 +242,8 @@ export default function TankMapPage() {
             <Button variant="outline" size="icon" className="h-11 w-11" onClick={() => setWeekOffset((w) => w + 1)} aria-label="Next week" data-testid="button-next-week">
               <ChevronRight className="h-6 w-6" />
             </Button>
-            <Button variant="ghost" size="icon" className="h-11 w-11" onClick={() => { map.refetch(); lists.refetch(); }} aria-label="Refresh" data-testid="button-refresh">
-              <RefreshCw className={`h-5 w-5 ${map.isFetching || lists.isFetching ? "animate-spin" : ""}`} />
+            <Button variant="ghost" size="icon" className="h-11 w-11" onClick={() => { map.refetch(); lists.refetch(); followingLists.refetch(); }} aria-label="Refresh" data-testid="button-refresh">
+              <RefreshCw className={`h-5 w-5 ${map.isFetching || lists.isFetching || followingLists.isFetching ? "animate-spin" : ""}`} />
             </Button>
           </div>
         </div>
@@ -263,18 +286,18 @@ export default function TankMapPage() {
                 <div className={wide ? "col-start-2 row-span-2 row-start-1" : ""}>{checklist("brewing")}</div>
                 <div className={wide ? "col-start-1 row-start-2" : ""}><ReadingsCard vessels={allFermenters} /></div>
               </div>
-              {plan && week && (
+              {ahead && (
                 <WeekAhead
-                  title="The week ahead in the tanks"
+                  title={aheadTitle("tanks")}
                   groups={[
-                    { label: "Fermenters", lanes: plan.lanes.filter((l) => l.kind === "fermenter" && !potIds.has(l.vesselId)) },
-                    { label: "Small pots", lanes: plan.lanes.filter((l) => potIds.has(l.vesselId)) },
-                    { label: "Brites", lanes: plan.lanes.filter((l) => l.kind === "brite") },
+                    { label: "Fermenters", lanes: ahead.plan.lanes.filter((l) => l.kind === "fermenter" && !potIds.has(l.vesselId)) },
+                    { label: "Small pots", lanes: ahead.plan.lanes.filter((l) => potIds.has(l.vesselId)) },
+                    { label: "Brites", lanes: ahead.plan.lanes.filter((l) => l.kind === "brite") },
                   ]}
-                  days={week.days}
-                  today={week.today}
-                  tasks={week.tasks}
-                  plan={plan}
+                  days={ahead.days}
+                  today={ahead.today}
+                  tasks={ahead.tasks}
+                  plan={ahead.plan}
                 />
               )}
             </TabsContent>
@@ -316,14 +339,14 @@ export default function TankMapPage() {
                 <div className={wide ? "col-start-2 row-span-2 row-start-1" : ""}>{checklist("production")}</div>
                 <div className={wide ? "col-start-1 row-start-2" : ""}><ReadingsCard vessels={brites} /></div>
               </div>
-              {plan && week && (
+              {ahead && (
                 <WeekAhead
-                  title="The week ahead in the brites"
-                  groups={[{ label: "Brites", lanes: plan.lanes.filter((l) => l.kind === "brite") }]}
-                  days={week.days}
-                  today={week.today}
-                  tasks={week.tasks}
-                  plan={plan}
+                  title={aheadTitle("brites")}
+                  groups={[{ label: "Brites", lanes: ahead.plan.lanes.filter((l) => l.kind === "brite") }]}
+                  days={ahead.days}
+                  today={ahead.today}
+                  tasks={ahead.tasks}
+                  plan={ahead.plan}
                 />
               )}
             </TabsContent>
