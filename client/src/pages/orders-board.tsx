@@ -7,7 +7,7 @@ import { ChevronLeft, ChevronRight, RefreshCw, Printer, FileSpreadsheet, Tags } 
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiRequest, apiErrorMessage, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
@@ -211,25 +211,33 @@ export default function OrdersBoard() {
     }
   }, [data?.bootId]);
 
-  // Monday batch (owner, 2026-10-05): buy every open label on this week's board at
-  // once, then print them as one 4x6 PDF on the Dymo and import the sticker CSV.
+  // Monday batch (owner, 2026-10-05): buy every open label in the week's batch at once,
+  // then print them as one 4x6 PDF on the Dymo and import the sticker CSV.
+  // The request names the orders, the ones the button counted when it was pressed, so
+  // the labels bought are the ones this card says and no others. It used to name the week
+  // and leave the picking to the server, which took every open shipment due by that
+  // week's end: on next week's board "Buy 1 label" also bought the labels still open
+  // from this week, marked those orders shipped and emailed their customers (review,
+  // 2026-12-17).
   const shipBatch = useMutation({
-    mutationFn: async () => apiRequest("POST", "/api/staff/shipping/batch/labels", { week: shownMonday }),
+    mutationFn: async (orderIds: string[]) => apiRequest("POST", "/api/staff/shipping/batch/labels", { orderIds }),
     onSuccess: (r: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
       const failed = (r?.failed ?? []) as Array<{ orderNumber: string; message: string }>;
       toast({
         title: failed.length ? `Labels bought for ${r.bought.length} of ${r.total}` : `Labels bought for ${r.bought.length} order${r.bought.length === 1 ? "" : "s"}`,
-        description: failed.length ? failed.map((f) => `#${f.orderNumber}: ${f.message}`).join(" · ") : "Download the PDF and print it on the label printer.",
+        description: failed.length ? failed.map((f) => (f.orderNumber ? `#${f.orderNumber}: ` : "") + f.message).join(" · ") : "Download the PDF and print it on the label printer.",
         variant: failed.length ? "destructive" : undefined,
       });
     },
-    onError: (e: any) => toast({ title: "Batch failed", description: e.message, variant: "destructive" }),
+    onError: (e: any) => toast({ title: "Batch failed", description: apiErrorMessage(e, "The batch couldn't be started. Try again in a moment."), variant: "destructive" }),
   });
-  // The batch is this week's: an order shipping in a later week is on the board but not
-  // in the batch (the server buys labels only for orders due by the week's end).
+  // The batch is the week on show. An order shipping in a later week is on the active
+  // board, listed apart, and not in this batch: its label is bought from its own row, or
+  // from its own week's board.
   const shipOrders = (data?.orders ?? []).filter((o) => o.kind === "retail" && o.fulfillment === "ship" && !o.later);
-  const openShip = shipOrders.filter((o) => nextStatus(o) !== null).length;
+  const openShipOrders = shipOrders.filter((o) => nextStatus(o) !== null);
+  const openShip = openShipOrders.length;
   const labelled = shipOrders.filter((o) => (o.shipping?.labels.length ?? 0) > 0).length;
 
   const week = data?.week;
@@ -303,7 +311,7 @@ export default function OrdersBoard() {
                   {shipOrders.length} order{shipOrders.length === 1 ? "" : "s"} ship{shipOrders.length === 1 ? "s" : ""} this week · {openShip} still to label · {labelled} labelled
                 </p>
               </div>
-              <Button onClick={() => shipBatch.mutate()} disabled={openShip === 0 || shipBatch.isPending} className="gap-2" data-testid="button-buy-labels">
+              <Button onClick={() => shipBatch.mutate(openShipOrders.map((o) => o.id))} disabled={openShip === 0 || shipBatch.isPending} className="gap-2" data-testid="button-buy-labels">
                 <Tags className="h-4 w-4" />{shipBatch.isPending ? "Buying labels…" : `Buy ${openShip} label${openShip === 1 ? "" : "s"}`}
               </Button>
               {labelled > 0 ? (

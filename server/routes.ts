@@ -9804,7 +9804,8 @@ If you have any questions, please don't hesitate to reach out!`,
    *   since the weekend, it asked for a later week from Monday (review, 2026-12-16).
    * - week=YYYY-MM-DD: the week holding that day, which stays the same week as the days go
    *   by. What the page sends once someone has moved to another week, and what it names the
-   *   label batch's week by: a count from "today" made on Friday means another week on Monday.
+   *   week of the labels PDF and the stickers CSV by: a count from "today" made on Friday
+   *   means another week on Monday.
    * - weekOffset=n: weeks from the calendar week holding today. What the page sent before,
    *   kept for a page still open from then.
    * A `week` that can't be read is the active week.
@@ -9824,30 +9825,74 @@ If you have any questions, please don't hesitate to reach out!`,
     return { weekOffset: clamp(Math.floor((day - thisMonday) / (7 * 24 * 60 * 60 * 1000))), activeOffset };
   }
 
-  /** The week's shipped orders: open ones due by the week's end (the batch to pack), and
-   *  ones already shipped within it (for the PDF/CSV after the fact). */
-  async function shipOrdersForWeek(weekOffset: number, which: 'open' | 'all') {
+  /** The week's shipped orders, for its labels PDF and its stickers CSV: open ones due by
+   *  the week's end (the batch to pack), ones dated in it, and ones already shipped within
+   *  it (for the PDF/CSV after the fact). Nothing is bought from this list. */
+  async function shipOrdersForWeek(weekOffset: number) {
     const { start, end } = getPacificWeekRange(weekOffset);
-    const openClause = and(inArray(retailOrders.status, ['pending', 'packed']), lt(retailOrders.pickupDate, end));
     const where = and(
       isNull(retailOrders.deletedAt),
       eq(retailOrders.fulfillmentMethod, 'ship'),
       ne(retailOrders.status, 'cancelled'),
-      which === 'open'
-        ? openClause
-        : or(openClause, and(gte(retailOrders.pickupDate, start), lt(retailOrders.pickupDate, end)), and(gte(retailOrders.shippedAt, start), lt(retailOrders.shippedAt, end))),
+      or(
+        and(inArray(retailOrders.status, ['pending', 'packed']), lt(retailOrders.pickupDate, end)),
+        and(gte(retailOrders.pickupDate, start), lt(retailOrders.pickupDate, end)),
+        and(gte(retailOrders.shippedAt, start), lt(retailOrders.shippedAt, end)),
+      ),
     );
     return db.select().from(retailOrders).where(where).orderBy(asc(retailOrders.customerName), asc(retailOrders.orderNumber));
   }
 
-  /** Monday: buy every open label in the batch. Failures are reported per order, never hidden. */
+  // The most orders one batch may name. The board lists a week's shipments, a handful;
+  // this only stops a wrong request from buying labels for an hour.
+  const SHIP_BATCH_MAX_ORDERS = 100;
+
+  /**
+   * Monday: buy the labels of the board's shipping batch in one go. The page names the
+   * orders, the open ones its button counted, so "Buy 1 label" buys that order's label
+   * and no other.
+   * Until 2026-12-17 the page named its week and the orders were picked here: every open
+   * shipment due by that week's end. On a later week's board that is more than the board
+   * lists there (the week's own orders, and everything still open from before it). And a
+   * week more than four away was quietly read as the fourth, so a board further out bought
+   * other orders' labels and not its own (review, 2026-12-17). A label is money spent, a
+   * shipped email sent and stock taken off the shelf, so nothing is picked here any more.
+   * A request that names no orders comes from a board opened before that change. It is
+   * refused, never answered by picking a week's worth.
+   * Failures are reported per order, never hidden, and so is an order that has stopped
+   * being open to ship since the board listed it.
+   */
   app.post("/api/staff/shipping/batch/labels", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
-      const weekOffset = Math.max(-4, Math.min(4, boardWeek(req.body?.week, req.body?.weekOffset).weekOffset));
-      const orders = await shipOrdersForWeek(weekOffset, 'open');
+      const named: unknown = req.body?.orderIds;
+      if (!Array.isArray(named)) {
+        return res.status(400).json({ message: "No labels were bought. This board was opened before an update and can't say which orders it means. Reload the page, then press the button again." });
+      }
+      if (named.length === 0 || named.some((id) => typeof id !== 'string' || !id)) {
+        return res.status(400).json({ message: "No labels were bought: the request didn't name its orders. Reload the board and try again." });
+      }
+      const ids = Array.from(new Set(named as string[]));
+      if (ids.length > SHIP_BATCH_MAX_ORDERS) {
+        return res.status(400).json({ message: `No labels were bought: one batch can hold ${SHIP_BATCH_MAX_ORDERS} orders and this one named ${ids.length}.` });
+      }
+      const orders = await db.select().from(retailOrders).where(inArray(retailOrders.id, ids))
+        .orderBy(asc(retailOrders.customerName), asc(retailOrders.orderNumber));
+      // What has become of an order since the board listed it as open to ship.
+      const notOpen = (o: typeof orders[number]): string | null =>
+        o.deletedAt ? "This order has been deleted. No label was bought."
+        : o.fulfillmentMethod !== 'ship' ? "This is a pickup order. No label was bought."
+        : o.status === 'cancelled' ? "This order has been cancelled. No label was bought."
+        : o.status === 'fulfilled' ? "This order has already been shipped. No second label was bought."
+        : !['pending', 'packed'].includes(o.status) ? `This order is marked ${o.status}, which is not open to ship. No label was bought.`
+        : null;
       const bought: Array<{ orderNumber: string; labels: number }> = [];
       const failed: Array<{ orderNumber: string; message: string }> = [];
       for (const o of orders) {
+        const why = notOpen(o);
+        if (why) {
+          failed.push({ orderNumber: o.orderNumber, message: why });
+          continue;
+        }
         try {
           const r = await shipOrder(o.id, req.user?.id);
           bought.push({ orderNumber: o.orderNumber, labels: r.labels.length });
@@ -9855,7 +9900,14 @@ If you have any questions, please don't hesitate to reach out!`,
           failed.push({ orderNumber: o.orderNumber, message: e?.message ?? String(e) });
         }
       }
-      res.json({ bought, failed, total: orders.length });
+      const missing = ids.length - orders.length;
+      if (missing > 0) {
+        failed.push({
+          orderNumber: '',
+          message: `${missing} order${missing === 1 ? '' : 's'} named by the board could not be found. No label was bought for ${missing === 1 ? 'it' : 'them'}.`,
+        });
+      }
+      res.json({ bought, failed, total: ids.length });
     } catch (error: any) {
       res.status(500).json({ message: "Batch failed: " + error.message });
     }
@@ -9864,7 +9916,7 @@ If you have any questions, please don't hesitate to reach out!`,
   app.get("/api/staff/shipping/batch/labels.pdf", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { weekOffset } = boardWeek(req.query.week, req.query.weekOffset);
-      const orders = (await shipOrdersForWeek(weekOffset, 'all')).filter((o) => completeLabels(o).length > 0);
+      const orders = (await shipOrdersForWeek(weekOffset)).filter((o) => completeLabels(o).length > 0);
       const contents = await contentsForOrders(orders.map((o) => o.id));
       const pdf = await buildLabelsPdf(orders, contents);
       const { mondayISO } = getPacificWeekRange(weekOffset);
@@ -9879,7 +9931,7 @@ If you have any questions, please don't hesitate to reach out!`,
   app.get("/api/staff/shipping/batch/stickers.csv", isAuthenticated, isAdmin, async (req, res) => {
     try {
       const { weekOffset } = boardWeek(req.query.week, req.query.weekOffset);
-      const orders = await shipOrdersForWeek(weekOffset, 'all');
+      const orders = await shipOrdersForWeek(weekOffset);
       const contents = await contentsForOrders(orders.map((o) => o.id));
       const { mondayISO } = getPacificWeekRange(weekOffset);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');

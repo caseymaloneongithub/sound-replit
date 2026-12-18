@@ -82,6 +82,16 @@ interface OptimizedStop {
 // A stop named the way the server names it: its kind and its id.
 type StopRef = { type: OptimizedStop["type"]; id: string };
 const sameStop = (a: StopRef | null | undefined, b: StopRef) => !!a && a.type === b.type && a.id === b.id;
+// What one press of Optimize asks for: the day, and what was ticked, typed and tagged on
+// the page at that moment.
+type OptimizeAsk = {
+  day: string;
+  customStopIds: string[];
+  visitLeadIds: string[];
+  startAddress: string;
+  endAddress: string;
+  firstStop: StopRef | null;
+};
 
 interface OptimizedRouteResponse {
   success: boolean;
@@ -180,7 +190,12 @@ export default function DeliveryRoutes() {
   // tomorrow from 5 p.m. Pacific and made an evening visit plan the wrong day.
   const dateKey = format(selectedDate, "yyyy-MM-dd");
   const routeKeyFor = (day: string) => ["/api/delivery/routes/for-date", day];
-  const { data: savedRoute, isLoading: savedRouteLoading } = useQuery<OptimizedRouteResponse & { route: OptimizedRouteResponse["route"] | null }>({
+  const {
+    data: savedRoute,
+    isLoading: savedRouteLoading,
+    isError: savedRouteFailed,
+    refetch: refetchSavedRoute,
+  } = useQuery<OptimizedRouteResponse & { route: OptimizedRouteResponse["route"] | null }>({
     queryKey: routeKeyFor(dateKey),
   });
   // The displayed route IS the selected day's cache entry — derived, not
@@ -190,13 +205,32 @@ export default function DeliveryRoutes() {
   const optimizedRoute: OptimizedRouteResponse | null = savedRoute?.route ? savedRoute : null;
   // A saved route's picked visits and custom stops come back ticked, so a
   // Re-optimize keeps them; a day with no route starts with nothing ticked.
+  // restoredFrom says what the ticks and the tag were last set from: the day,
+  // and its saved route (none when the day has no route yet).
+  const restoreKey = `${dateKey}|${savedRoute?.route?.id ?? ""}`;
+  const [restoredFrom, setRestoredFrom] = useState<string | null>(null);
   useEffect(() => {
     const stops = savedRoute?.route ? savedRoute.stops : [];
     setSelectedVisits(stops.filter((s) => s.type === "visit").map((s) => String(s.id)));
     setSelectedCustomStops(stops.filter((s) => s.type === "custom").map((s) => String(s.id)));
     const tagged = stops.find((s) => s.firstStop);
     setFirstStop(tagged ? { type: tagged.type, id: String(tagged.id) } : null);
+    setRestoredFrom(restoreKey);
   }, [savedRoute?.route?.id, dateKey]);
+  // Optimize builds a new route from what is ticked and tagged on this page
+  // and saves it over the day's route. So it waits for two things: the
+  // server's answer on what is saved for the day, and that answer put back
+  // into the ticks and the tag (the effect above, which runs a moment after
+  // the answer lands). The button used to come on as soon as the day's
+  // deliveries had loaded: pressed before the saved route arrived, it sent no
+  // first stop, no visits and no custom stops, and the route built from that
+  // replaced the saved one (review, 2026-12-17). A check that failed keeps it
+  // off too, since the day may well have a route.
+  const savedRouteKnown = savedRoute !== undefined;
+  const readyToOptimize = savedRouteKnown && restoredFrom === restoreKey;
+  // No answer yet and none refused: still being asked, or waiting to be (the
+  // browser is offline). The button says so rather than sit greyed out unexplained.
+  const savedRoutePending = !savedRouteKnown && !savedRouteFailed;
   // A mutation's result is filed under the day it was REQUESTED for (not the
   // day selected when it finishes), after any fetch for that day still in
   // flight is cancelled — otherwise a reverse started for Tuesday showed up
@@ -346,13 +380,11 @@ export default function DeliveryRoutes() {
     },
   });
 
+  // The request is what the button's press handed over, not whatever this page
+  // holds by the time it runs.
   const optimizeRouteMutation = useMutation({
-    mutationFn: async ({ day, firstStop }: { day: string; firstStop: StopRef | null }) => {
-      const response = await apiRequest(
-        "POST",
-        `/api/delivery/optimize/${day}`,
-        { customStopIds: selectedCustomStops, visitLeadIds: selectedVisits, startAddress, endAddress, firstStop }
-      );
+    mutationFn: async ({ day, ...ask }: OptimizeAsk) => {
+      const response = await apiRequest("POST", `/api/delivery/optimize/${day}`, ask);
       return response as OptimizedRouteResponse;
     },
     onSuccess: async (data, { day }) => {
@@ -547,15 +579,37 @@ export default function DeliveryRoutes() {
             </Popover>
 
             <Button
-              onClick={() => optimizeRouteMutation.mutate({ day: dateKey, firstStop: activeFirstStop })}
-              disabled={optimizeRouteMutation.isPending || (ordersWithGeocode.length === 0 && selectedVisits.length === 0 && selectedCustomStops.length === 0)}
+              onClick={() => optimizeRouteMutation.mutate({
+                day: dateKey,
+                customStopIds: selectedCustomStops,
+                visitLeadIds: selectedVisits,
+                startAddress,
+                endAddress,
+                firstStop: activeFirstStop,
+              })}
+              disabled={optimizeRouteMutation.isPending || !readyToOptimize || (ordersWithGeocode.length === 0 && selectedVisits.length === 0 && selectedCustomStops.length === 0)}
               data-testid="button-optimize-route"
             >
               <Route className="mr-2 h-4 w-4" />
-              {optimizeRouteMutation.isPending ? "Optimizing..." : optimizedRoute?.route ? "Re-optimize Route" : "Optimize Route"}
+              {optimizeRouteMutation.isPending ? "Optimizing..." : savedRoutePending ? "Checking saved route..." : optimizedRoute?.route ? "Re-optimize Route" : "Optimize Route"}
             </Button>
           </div>
         </div>
+
+        {savedRouteFailed && !savedRouteKnown && (
+          <div
+            className="mb-6 flex flex-wrap items-center gap-3 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
+            data-testid="text-route-load-failed"
+          >
+            <span className="min-w-[16rem] flex-1">
+              Couldn't check whether this day already has a saved route, so Optimize Route is off. A route built now
+              would replace a saved one, with its first stop and the visits and custom stops picked for it.
+            </span>
+            <Button type="button" variant="outline" size="sm" onClick={() => refetchSavedRoute()} data-testid="button-retry-saved-route">
+              Try again
+            </Button>
+          </div>
+        )}
 
         <div className="grid gap-6 lg:grid-cols-3">
           <div className="lg:col-span-2 space-y-6">
