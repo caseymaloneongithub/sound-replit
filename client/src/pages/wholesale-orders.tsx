@@ -16,8 +16,10 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { Eye, CalendarIcon, FileText, ArrowUpDown, Loader2, ChevronRight, ChevronDown, Pencil, Plus, Trash2 } from "lucide-react";
+import { Eye, CalendarIcon, FileText, ArrowUpDown, Loader2, ChevronRight, ChevronDown, Pencil, Plus, Trash2, Search, X } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
+import { DeletedOrdersPanel, DeletedInvoiceNotice, DELETED_ORDERS_KEY, searchKey } from "@/components/wholesale/deleted-orders";
+import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
@@ -65,7 +67,10 @@ function routeNote(data: any): string | undefined {
 export default function WholesaleOrders() {
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
-  const [activeTab, setActiveTab] = useState('pending');
+  // A link can ask for the Deleted tab: the Invoices page points there for an invoice
+  // that isn't in its lists.
+  const [activeTab, setActiveTab] = useState(() =>
+    new URLSearchParams(window.location.search).get('tab') === 'deleted' ? 'deleted' : 'pending');
   const [sortOrders, setSortOrders] = useState<Record<string, 'asc' | 'desc'>>({
     pending: 'asc',      // oldest to newest by default
     packaged: 'desc',
@@ -99,14 +104,39 @@ export default function WholesaleOrders() {
   // Deleting an order is admin-only on the server (DELETE /api/wholesale/orders/:id),
   // so staff don't see a Delete button that could only fail (owner, 2026-10-20).
 
+  // Finding one order across every tab: by invoice number, customer, store or PO number.
+  const [search, setSearch] = useState('');
+  // The deleted order a search sent someone to: the Deleted tab opens its lines. A new
+  // object each time, so asking for the same order again opens it again.
+  const [openDeleted, setOpenDeleted] = useState<{ id: string } | null>(null);
+
   const { data: ordersData, isLoading } = useQuery<{ orders: (WholesaleOrder & { locationName?: string | null; locationEmail?: string | null; locationContactName?: string | null; locationContactPhone?: string | null })[]; total: number }>({
     queryKey: ["/api/wholesale/orders"],
   });
   const orders = ordersData?.orders ?? [];
-  
+
   const { data: customers = [] } = useQuery<WholesaleCustomer[]>({
     queryKey: ["/api/wholesale/customers"],
   });
+
+  // Deleted orders are kept, and an admin can see them and put one back (owner,
+  // 2026-12-21: a paid invoice could not be found, and nothing said it had been deleted).
+  // A staff login never asks for them: the list is admin-only on the server.
+  const { data: deletedData } = useQuery<DeletedWholesaleOrders>({
+    queryKey: DELETED_ORDERS_KEY,
+    enabled: isAdmin,
+  });
+  const deletedOrders = deletedData?.orders ?? [];
+
+  // The search narrows every tab at once. A deleted order whose invoice number matches is
+  // also named above the tabs, so a search for one never just comes back empty.
+  const searchText = search.trim();
+  const query = searchKey(search);
+  const customerNames = new Map(customers.map(c => [c.id, c.businessName]));
+  const matchesSearch = (fields: Array<string | null | undefined>) => !query || fields.some(field => searchKey(field).includes(query));
+  const visibleOrders = orders.filter(o => matchesSearch([o.invoiceNumber, customerNames.get(o.customerId), o.locationName, o.poNumber]));
+  const visibleDeleted = deletedOrders.filter(d => matchesSearch([d.invoiceNumber, d.customerName, d.locationName, d.poNumber]));
+  const deletedInvoiceMatches = query ? deletedOrders.filter(d => searchKey(d.invoiceNumber).includes(query)) : [];
 
   const { data: unitTypes = [] } = useQuery<(WholesaleUnitType & { flavors?: Flavor[] })[]>({
     queryKey: ["/api/wholesale-unit-types", 'withFlavors'],
@@ -284,13 +314,15 @@ export default function WholesaleOrders() {
     mutationFn: async (orderId: string) => {
       return await apiRequest("DELETE", `/api/wholesale/orders/${orderId}`);
     },
-    onSuccess: () => {
+    onSuccess: (_data, orderId) => {
+      const invoiceNumber = orders.find(o => o.id === orderId)?.invoiceNumber ?? "The order";
       toast({
         title: "Order Deleted",
-        description: "Order has been deleted successfully",
+        description: `${invoiceNumber} is on the Deleted tab now and can be put back from there.`,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/wholesale/orders"] });
       queryClient.invalidateQueries({ queryKey: ["/api/wholesale/all-order-items"] });
+      queryClient.invalidateQueries({ queryKey: DELETED_ORDERS_KEY });
       handleCloseDialog();
     },
     onError: (error: any) => {
@@ -420,7 +452,7 @@ export default function WholesaleOrders() {
   };
 
   const getFilteredAndSortedOrders = (status: string) => {
-    const filtered = orders.filter(order => order.status === status);
+    const filtered = visibleOrders.filter(order => order.status === status);
     const sortOrder = sortOrders[status] || 'desc';
     
     return filtered.sort((a, b) => {
@@ -438,7 +470,11 @@ export default function WholesaleOrders() {
       return (
         <Card>
           <CardContent className="py-12 text-center">
-            <p className="text-muted-foreground">No {getStatusLabel(status).toLowerCase()} orders found</p>
+            <p className="text-muted-foreground">
+              {query
+                ? `No ${getStatusLabel(status).toLowerCase()} orders match "${searchText}"`
+                : `No ${getStatusLabel(status).toLowerCase()} orders found`}
+            </p>
           </CardContent>
         </Card>
       );
@@ -484,7 +520,11 @@ export default function WholesaleOrders() {
           <Card>
             <CardContent className="pt-6">
               <div className="flex items-center justify-between mb-4">
-                <h3 className="font-semibold text-lg">Items to Prepare</h3>
+                <h3 className="font-semibold text-lg">
+                  Items to Prepare
+                  {/* Narrowed by a search, this is not the whole prep list: say so. */}
+                  {query && <span className="ml-2 text-sm font-normal text-muted-foreground">for the orders matching "{searchText}" only</span>}
+                </h3>
                 <Badge variant="secondary" data-testid={`badge-item-count-${status}`}>
                   {consolidatedList.length} {consolidatedList.length === 1 ? 'item type' : 'item types'}
                 </Badge>
@@ -625,7 +665,7 @@ export default function WholesaleOrders() {
               {/* Summary Row */}
               <TableRow className="bg-muted/50 font-semibold" data-testid={`row-summary-${status}`}>
                 <TableCell colSpan={allowBulk ? 7 : 6}>
-                  Total {getStatusLabel(status)} Orders
+                  {query ? `${getStatusLabel(status)} Orders Matching "${searchText}"` : `Total ${getStatusLabel(status)} Orders`}
                 </TableCell>
                 <TableCell className="text-right" data-testid={`text-total-amount-${status}`}>
                   {showsRevenue ? `$${totalAmount.toFixed(2)}` : null}
@@ -782,7 +822,8 @@ export default function WholesaleOrders() {
                               <AlertDialogHeader>
                                 <AlertDialogTitle>Delete Order</AlertDialogTitle>
                                 <AlertDialogDescription>
-                                  Are you sure you want to delete order {order.invoiceNumber}? This action cannot be undone.
+                                  Delete order {order.invoiceNumber}? It leaves every list, and any stock it took goes back.
+                                  It is kept on the Deleted tab, where it can be put back.
                                 </AlertDialogDescription>
                               </AlertDialogHeader>
                               <AlertDialogFooter>
@@ -846,11 +887,37 @@ export default function WholesaleOrders() {
     );
   };
 
+  // Counted after the search, so each tab's badge says how many of its orders match.
   const orderCounts = {
-    pending: orders.filter(o => o.status === 'pending').length,
-    packaged: orders.filter(o => o.status === 'packaged').length,
-    delivered: orders.filter(o => o.status === 'delivered').length,
+    pending: visibleOrders.filter(o => o.status === 'pending').length,
+    packaged: visibleOrders.filter(o => o.status === 'packaged').length,
+    delivered: visibleOrders.filter(o => o.status === 'delivered').length,
   };
+  // Where a search's matches are, as links to the tabs that hold them.
+  const matchTabs = [
+    { tab: 'pending', count: orderCounts.pending },
+    { tab: 'packaged', count: orderCounts.packaged },
+    { tab: 'delivered', count: orderCounts.delivered },
+  ].filter(part => part.count > 0);
+  const matchCount = orderCounts.pending + orderCounts.packaged + orderCounts.delivered;
+  // The Deleted tab is an admin's. Anyone else who lands on it (a link, a login that is
+  // not an admin's) sees Pending.
+  const shownTab = activeTab === 'deleted' && !isAdmin ? 'pending' : activeTab;
+  const showTab = (tab: string) => { setActiveTab(tab); setSelectedForBulk(new Set()); };
+  const showDeleted = (orderId?: string) => {
+    if (orderId) setOpenDeleted({ id: orderId });
+    showTab('deleted');
+  };
+  const tabLink = (tab: string, text: string) => (
+    <button
+      type="button"
+      className={`underline underline-offset-2 hover:text-foreground ${shownTab === tab ? 'font-medium text-foreground' : ''}`}
+      onClick={() => showTab(tab)}
+      data-testid={`link-matches-${tab}`}
+    >
+      {text}
+    </button>
+  );
 
   return (
     <StaffLayout>
@@ -869,16 +936,77 @@ export default function WholesaleOrders() {
             <Loader2 className="w-6 h-6 animate-spin" />
             <span className="text-muted-foreground">Loading orders...</span>
           </div>
-        ) : orders.length === 0 ? (
+        ) : orders.length === 0 && deletedOrders.length === 0 ? (
           <Card>
             <CardContent className="py-12 text-center">
               <p className="text-muted-foreground">No wholesale orders found</p>
             </CardContent>
           </Card>
         ) : (
+          <>
+          <div className="mb-6 space-y-3">
+            <div className="relative max-w-md">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                // A selection made before the list was narrowed is dropped, as on a tab switch.
+                onChange={(e) => { setSearch(e.target.value); setSelectedForBulk(new Set()); }}
+                placeholder="Search by invoice number, customer or PO #"
+                aria-label="Search orders"
+                className="pl-9 pr-9"
+                data-testid="input-search-orders"
+              />
+              {search && (
+                // A plain button: the Button component is position: relative (its hover
+                // layer), which would drop it out of the box and under it.
+                <button
+                  type="button"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  onClick={() => { setSearch(''); setSelectedForBulk(new Set()); }}
+                  aria-label="Clear the search"
+                  data-testid="button-clear-search"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            {query && (
+              <div className="space-y-2" data-testid="search-summary">
+                <p className="text-sm text-muted-foreground" data-testid="text-search-matches">
+                  {matchCount === 0
+                    ? (isAdmin && visibleDeleted.length === 0
+                      ? `No order matches "${searchText}", deleted ones included.`
+                      : `No order in the list matches "${searchText}".`)
+                    : (
+                      <>
+                        {matchCount} {matchCount === 1 ? 'order matches' : 'orders match'} "{searchText}":{' '}
+                        {matchTabs.map((part, i) => (
+                          <Fragment key={part.tab}>
+                            {i > 0 && ', '}
+                            {tabLink(part.tab, `${part.count} ${part.tab}`)}
+                          </Fragment>
+                        ))}
+                        .
+                      </>
+                    )}
+                  {visibleDeleted.length > 0 && (
+                    <>
+                      {' '}
+                      {tabLink('deleted', `${visibleDeleted.length} deleted ${visibleDeleted.length === 1 ? 'order' : 'orders'}`)}
+                      {' '}
+                      {matchCount === 0
+                        ? (visibleDeleted.length === 1 ? 'does' : 'do')
+                        : (visibleDeleted.length === 1 ? 'matches too' : 'match too')}.
+                    </>
+                  )}
+                </p>
+                {isAdmin && <DeletedInvoiceNotice matches={deletedInvoiceMatches} onShow={showDeleted} />}
+              </div>
+            )}
+          </div>
           <Tabs
-            value={activeTab}
-            onValueChange={(tab) => { setActiveTab(tab); setSelectedForBulk(new Set()); }}
+            value={shownTab}
+            onValueChange={showTab}
             data-testid="tabs-wholesale-orders"
           >
             <TabsList className="mb-6">
@@ -906,6 +1034,17 @@ export default function WholesaleOrders() {
                   </Badge>
                 )}
               </TabsTrigger>
+              {/* Deleted orders: an admin's to see and put back. */}
+              {isAdmin && (
+                <TabsTrigger value="deleted" data-testid="tab-deleted">
+                  Deleted
+                  {visibleDeleted.length > 0 && (
+                    <Badge variant="outline" className="ml-2">
+                      {visibleDeleted.length}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+              )}
             </TabsList>
 
             <TabsContent value="pending">
@@ -919,7 +1058,25 @@ export default function WholesaleOrders() {
             <TabsContent value="delivered">
               {renderOrdersTable('delivered')}
             </TabsContent>
+
+            {isAdmin && (
+              <TabsContent value="deleted">
+                <DeletedOrdersPanel
+                  orders={visibleDeleted}
+                  total={deletedOrders.length}
+                  deleterRecorded={deletedData?.deleterRecorded ?? true}
+                  statusLabel={getStatusLabel}
+                  openOrder={openDeleted}
+                  // The order is back in the list: go to the tab it came back on.
+                  onPutBack={(result) => {
+                    setOpenDeleted(null);
+                    if (['pending', 'packaged', 'delivered'].includes(result.comesBack.status)) showTab(result.comesBack.status);
+                  }}
+                />
+              </TabsContent>
+            )}
           </Tabs>
+          </>
         )}
       </div>
 
@@ -1263,7 +1420,8 @@ export default function WholesaleOrders() {
                   <AlertDialogHeader>
                     <AlertDialogTitle>Delete Order</AlertDialogTitle>
                     <AlertDialogDescription>
-                      Are you sure you want to delete this order ({selectedOrder?.invoiceNumber})? This action cannot be undone.
+                      Delete this order ({selectedOrder?.invoiceNumber})? It leaves every list, and any stock it took goes back.
+                      It is kept on the Deleted tab, where it can be put back.
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>

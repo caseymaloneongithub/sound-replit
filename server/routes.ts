@@ -36,6 +36,7 @@ import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFo
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
+import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -11031,13 +11032,16 @@ If you have any questions, please don't hesitate to reach out!`,
     }
   });
 
-  app.delete("/api/wholesale/orders/:id", isAuthenticated, isAdmin, async (req, res) => {
+  // The order is kept, marked deleted with the login that did it, and can be put back from
+  // the Deleted tab on Wholesale Orders (server/wholesale-deleted-orders.ts).
+  app.delete("/api/wholesale/orders/:id", isAuthenticated, isAdmin, async (req: any, res) => {
     try {
       const order = await storage.getWholesaleOrder(req.params.id);
       if (!order) {
         return res.status(404).json({ message: "Order not found" });
       }
-      await storage.deleteWholesaleOrder(req.params.id);
+      // The login that is really signed in, not one it is viewing the site as.
+      await deleteWholesaleOrder(req.params.id, (req.originalUser || req.user)?.id ?? null);
       res.json({ message: "Order deleted successfully" });
     } catch (error: any) {
       res.status(500).json({ message: "Error deleting order: " + error.message });
@@ -14987,6 +14991,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
   registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
+  registerDeletedWholesaleOrderRoutes(app, { isAuthenticated, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

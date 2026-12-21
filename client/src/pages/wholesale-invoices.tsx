@@ -18,6 +18,8 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { format, addDays, differenceInDays, isPast } from "date-fns";
 import { Link } from "wouter";
+import { DELETED_ORDERS_KEY } from "@/components/wholesale/deleted-orders";
+import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
 
 type InvoiceSortKey = 'due' | 'number';
 
@@ -117,6 +119,15 @@ export default function WholesaleInvoices() {
   const { data: customers = [] } = useQuery<WholesaleCustomer[]>({
     queryKey: ["/api/wholesale/customers"],
   });
+
+  // A deleted order's invoice is on none of these tabs. Say how many there are and where
+  // they are kept, so an invoice that can't be found here has somewhere to be looked for
+  // (owner, 2026-12-21: a paid invoice was nowhere to be seen, and had been deleted).
+  const { data: deletedData } = useQuery<DeletedWholesaleOrders>({
+    queryKey: DELETED_ORDERS_KEY,
+    enabled: isAdmin,
+  });
+  const deletedCount = deletedData?.orders.length ?? 0;
 
   const getCustomerName = (customerId: string) => {
     const customer = customers.find(c => c.id === customerId);
@@ -462,6 +473,19 @@ export default function WholesaleInvoices() {
           <p className="text-muted-foreground">
             Track and manage wholesale invoice payments
           </p>
+          {deletedCount > 0 && (
+            <p className="mt-2 text-sm text-muted-foreground" data-testid="text-deleted-invoices">
+              {deletedCount === 1 ? "1 deleted order is" : `${deletedCount} deleted orders are`} not listed here.{" "}
+              <Link
+                href="/staff-portal/wholesale/orders?tab=deleted"
+                className="underline underline-offset-2 hover:text-foreground"
+                data-testid="link-deleted-orders"
+              >
+                See {deletedCount === 1 ? "it" : "them"} under Wholesale Orders, Deleted
+              </Link>
+              .
+            </p>
+          )}
         </div>
 
         {/* Summary Cards */}

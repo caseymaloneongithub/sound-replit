@@ -11,7 +11,8 @@ import cron from "node-cron";
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
-import { wholesaleOrders } from "@shared/schema";
+import { formatInTimeZone } from "date-fns-tz";
+import { wholesaleOrders, type WholesaleOrder } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { breweryToday } from "@shared/material-health";
 import { sendInvoiceReminderEmail, overdueWording } from "./email";
@@ -20,6 +21,8 @@ import { wholesalePayLink } from "./wholesale-pay-link";
 import { recordEvent } from "./ops-events";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** When the daily run happens, on the brewery's clock: after the morning digest. */
+const RUN_AT = { hour: 9, minute: 30 };
 
 /** The reminder an invoice this many days overdue is on: due today (0), then
  *  a week (7), two (14), three (21) and every week after. Null before it's due. */
@@ -35,6 +38,66 @@ export function daysOverdueOn(dueDate: Date, today: string): number {
   return Math.round((utcDay(today) - utcDay(breweryToday(dueDate))) / DAY_MS);
 }
 
+/** What the reminders read of an invoice. */
+type RemindedInvoice = Pick<WholesaleOrder, 'dueDate' | 'invoiceSentAt' | 'paidAt' | 'status' | 'paymentInitiatedAt' | 'paymentFailedAt' | 'paymentReminderStage' | 'paymentReminderDueDate'>;
+
+/**
+ * Whether the reminders follow an invoice at all. Only one that was emailed, is unpaid
+ * and has a due date can be overdue; a bank debit already on its way needs no nudge.
+ */
+export function remindersFollow(order: RemindedInvoice): boolean {
+  if (!order.dueDate || !order.invoiceSentAt || order.paidAt || order.status === 'cancelled') return false;
+  if (order.paymentInitiatedAt && !order.paymentFailedAt) return false;
+  return true;
+}
+
+/** The stage of the last reminder sent for the invoice's present due date, -1 when none was. */
+function lastStageSent(order: RemindedInvoice, dueDate: Date): number {
+  // The last stage counts only against the due date it was sent for: a new due
+  // date starts the schedule over (review, 2026-10-07).
+  const sameDueDate = order.paymentReminderDueDate != null && new Date(order.paymentReminderDueDate).getTime() === dueDate.getTime();
+  return sameDueDate ? (order.paymentReminderStage ?? -1) : -1;
+}
+
+/** The reminder an invoice is due on `today` ("YYYY-MM-DD"), or null when it is due none. */
+export function reminderDueOn(order: RemindedInvoice, today: string): { stage: number; days: number; dueDate: Date } | null {
+  if (!remindersFollow(order)) return null;
+  const dueDate = new Date(order.dueDate!);
+  const days = daysOverdueOn(dueDate, today);
+  const stage = reminderStageFor(days);
+  if (stage === null) return null;
+  if (lastStageSent(order, dueDate) >= stage) return null;
+  return { stage, days, dueDate };
+}
+
+/** The brewery day of the next run: today until the run's time of day, tomorrow from then on. */
+function nextRunDay(now: Date): string {
+  const today = breweryToday(now);
+  const [hour, minute] = formatInTimeZone(now, PICKUP_POLICY.timezone, 'HH:mm').split(':').map(Number);
+  const runIsAhead = hour * 60 + minute < RUN_AT.hour * 60 + RUN_AT.minute;
+  return runIsAhead ? today : new Date(utcDay(today) + DAY_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * The day the next reminder for an invoice goes out if nothing about it changes, and
+ * whether that is the very next run. Null when the reminders don't follow it. A deleted
+ * order is skipped by every run and taken up again once it is put back, which is why
+ * putting one back asks this first (server/wholesale-deleted-orders.ts).
+ */
+export function nextReminder(order: RemindedInvoice, now: Date = new Date()): { day: string; atNextRun: boolean } | null {
+  if (!remindersFollow(order)) return null;
+  const firstRun = nextRunDay(now);
+  const dueDate = new Date(order.dueDate!);
+  // Stages are 0 on the due day and 7, 14, 21... days after it. The next one is the first
+  // above the last sent, and it is due from its own day on: so the reminder goes out on
+  // that day, or at the next run when that day has already passed.
+  const last = lastStageSent(order, dueDate);
+  const daysOverdue = last < 0 ? 0 : 7 * (Math.floor(last / 7) + 1);
+  const earliest = new Date(utcDay(breweryToday(dueDate)) + daysOverdue * DAY_MS).toISOString().slice(0, 10);
+  const day = earliest > firstRun ? earliest : firstRun;
+  return { day, atNextRun: day === firstRun };
+}
+
 export async function sendInvoiceReminders(now: Date = new Date()): Promise<{ sent: string[]; skipped: number }> {
   const today = breweryToday(now);
   const { orders } = await storage.getWholesaleOrders();
@@ -42,19 +105,9 @@ export async function sendInvoiceReminders(now: Date = new Date()): Promise<{ se
   let skipped = 0;
 
   for (const order of orders) {
-    // Only an invoice that was emailed, is unpaid and has a due date can be overdue;
-    // a bank debit already on its way needs no nudge.
-    if (!order.dueDate || !order.invoiceSentAt || order.paidAt || order.status === 'cancelled') continue;
-    if (order.paymentInitiatedAt && !order.paymentFailedAt) continue;
-    const dueDate = new Date(order.dueDate);
-    const days = daysOverdueOn(dueDate, today);
-    const stage = reminderStageFor(days);
-    if (stage === null) continue;
-    // The last stage counts only against the due date it was sent for: a new due
-    // date starts the schedule over (review, 2026-10-07).
-    const sameDueDate = order.paymentReminderDueDate != null && new Date(order.paymentReminderDueDate).getTime() === dueDate.getTime();
-    const lastStage = sameDueDate ? (order.paymentReminderStage ?? -1) : -1;
-    if (lastStage >= stage) continue;
+    const due = reminderDueOn(order, today);
+    if (!due) continue;
+    const { stage, days, dueDate } = due;
 
     try {
       const customer = await storage.getWholesaleCustomer(order.customerId);
@@ -101,7 +154,7 @@ export async function sendInvoiceReminders(now: Date = new Date()): Promise<{ se
 /** Daily at 9:30 AM Pacific — after the morning digest, on the brewery's clock. */
 export function startInvoiceReminderCron() {
   console.log('[INVOICE REMINDERS] Scheduling daily check for 9:30 AM Pacific');
-  cron.schedule('30 9 * * *', async () => {
+  cron.schedule(`${RUN_AT.minute} ${RUN_AT.hour} * * *`, async () => {
     try {
       await sendInvoiceReminders();
     } catch (error) {

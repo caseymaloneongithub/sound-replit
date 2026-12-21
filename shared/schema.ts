@@ -775,6 +775,13 @@ export const wholesaleOrders = pgTable("wholesale_orders", {
   checkoutSessionId: text("checkout_session_id"),
   updatedAt: timestamp("updated_at").defaultNow().$onUpdateFn(() => new Date()),
   deletedAt: timestamp("deleted_at"), // Soft delete - null means active
+  // The table has one more column, deleted_by_user_id (who deleted the order; owner,
+  // 2026-12-21; scripts/migrate-wholesale-order-deleted-by.sql). It is left undeclared on
+  // purpose: every select of this table names every column declared here, so declaring it
+  // would fail every read of wholesale orders on a database the migration hasn't reached.
+  // server/wholesale-deleted-orders.ts reads and writes it in plain SQL and works either
+  // side of the migration. Declare it here once no database is without it. Until then
+  // `npm run db:push` takes it for a column to drop: answer no if it asks.
 });
 
 // Signed invoice adjustments (pallet fees, damage credits, negotiated discounts).

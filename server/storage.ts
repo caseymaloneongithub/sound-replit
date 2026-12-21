@@ -304,7 +304,6 @@ export interface IStorage {
   getAllWholesaleOrderItems(): Promise<WholesaleOrderItem[]>;
   createWholesaleOrderItem(item: InsertWholesaleOrderItem): Promise<WholesaleOrderItem>;
   deleteWholesaleOrderItems(orderId: string): Promise<void>;
-  deleteWholesaleOrder(id: string): Promise<void>;
   updateWholesaleOrder(id: string, updates: { 
     totalAmount?: string; 
     poNumber?: string | null;
@@ -4127,12 +4126,8 @@ export class PostgresStorage implements IStorage {
     await db.delete(wholesaleOrderItems).where(eq(wholesaleOrderItems.orderId, orderId));
   }
 
-  async deleteWholesaleOrder(id: string): Promise<void> {
-    // Deleting an order puts back any finished-goods stock it consumed at packaging.
-    await this.applyWholesaleOrderStock(id, 'restore');
-    // Soft delete - set deletedAt timestamp instead of removing the row
-    await db.update(wholesaleOrders).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(wholesaleOrders.id, id));
-  }
+  // Deleting a whole order (a soft delete that keeps who did it) and putting one back
+  // live in server/wholesale-deleted-orders.ts.
 
   async updateWholesaleOrder(id: string, updates: {
     totalAmount?: string;
@@ -5409,9 +5404,10 @@ export class PostgresStorage implements IStorage {
   }
 
   /**
-   * Move finished-goods stock for a wholesale order. 'apply' when it crosses into
-   * packaged — the owner's definition: it's in bottles/cans/kegs and on the shelf, so the
-   * order's share leaves that shelf. 'restore' when it's walked back or deleted.
+   * Move finished-goods stock for a wholesale order. 'apply' when it is marked delivered:
+   * that is when the cases leave the shelf (owner, 2026-08-31; packaged is only staging).
+   * 'restore' when it's walked back or deleted. Putting a deleted order back calls neither
+   * (server/wholesale-deleted-orders.ts).
    *
    * Idempotent via the ledger: the net of this order's fulfillment rows says whether its
    * stock is currently taken, so repeated board taps can't double-count.

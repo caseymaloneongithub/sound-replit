@@ -1,0 +1,16 @@
+-- Who deleted a wholesale order (owner, 2026-12-21: INV-2026-0131 could not be found after
+-- the customer paid it by check. It had been deleted three weeks earlier, and only a read
+-- of the database said so, with nothing to say by whom).
+--
+-- Deleting a wholesale order sets wholesale_orders.deleted_at and keeps the row. This adds
+-- the login that did it. DELETE /api/wholesale/orders/:id writes it from now on, and putting
+-- the order back clears it again (server/wholesale-deleted-orders.ts). Orders deleted before
+-- this ran keep it empty: nothing on record says who deleted them, and the Deleted tab on
+-- Wholesale Orders says "not recorded" for them.
+--
+-- Rerunnable. The server works with or without the column: while it is missing, an order
+-- can still be deleted, listed and put back, and the Deleted tab says that who deletes one
+-- isn't being recorded yet. So this may run before or after the build that uses it goes live.
+--   node --env-file=.env --env-file=.env.local scripts/run-sql.mjs scripts/migrate-wholesale-order-deleted-by.sql
+--   node --env-file=.env scripts/run-sql.mjs scripts/migrate-wholesale-order-deleted-by.sql --prod
+ALTER TABLE wholesale_orders ADD COLUMN IF NOT EXISTS deleted_by_user_id varchar REFERENCES users(id);
