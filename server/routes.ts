@@ -10502,9 +10502,11 @@ If you have any questions, please don't hesitate to reach out!`,
       }
       if (Object.keys(updates).length === 0) return res.json({ success: true, unchanged: true });
 
-      await db.update(wholesaleOrderItems).set(updates).where(eq(wholesaleOrderItems.id, item.id));
-      const total = await storage.recomputeWholesaleOrderTotal(order.id);
-      res.json({ success: true, totalAmount: total.toFixed(2) });
+      // The line, the total and, on a delivered order, the stock its new quantity takes
+      // or gives back, as one unit (2026-12-21: this edit used to leave stock alone).
+      const saved = await storage.saveWholesaleOrderLineEdit(order.id, item.id, updates, req.user?.id);
+      if (!saved) return res.status(404).json({ message: "Invoice line not found" });
+      res.json({ success: true, totalAmount: saved.totalAmount, stockMoved: saved.stockMoved, stockWarnings: saved.stockWarnings });
     } catch (error: any) {
       console.error("Error editing invoice line:", error);
       res.status(500).json({ message: "Error editing invoice line: " + error.message });
@@ -11072,9 +11074,16 @@ If you have any questions, please don't hesitate to reach out!`,
         }
       }
 
-      // Everything validated — write the editor's fields and lines as one unit.
+      // Everything validated — write the editor's fields and lines as one unit. On a
+      // delivered order the same unit moves finished-goods stock by what the lines now
+      // take (2026-12-21): the response says what moved, and warns when a product went
+      // below zero, which is allowed here as it is on a delivery.
+      let stockMoved: Array<{ productId: string; name: string; quantity: number }> = [];
       if (Object.keys(editFields).length || validatedItems) {
-        updated = await storage.saveWholesaleOrderEdit(req.params.id, { fields: editFields, lines: validatedItems }) || updated;
+        const saved = await storage.saveWholesaleOrderEdit(req.params.id, { fields: editFields, lines: validatedItems }, (req as any).user?.id);
+        updated = saved.order || updated;
+        stockMoved = saved.stockMoved;
+        stockWarnings = stockWarnings.concat(saved.stockWarnings);
       }
 
       // A saved route that drove to this order is no longer right once the order
@@ -11101,7 +11110,7 @@ If you have any questions, please don't hesitate to reach out!`,
         }
       }
 
-      res.json({ ...updated, stockWarnings, routesCleared });
+      res.json({ ...updated, stockWarnings, stockMoved, routesCleared });
     } catch (error: any) {
       res.status(500).json({ message: "Error updating order: " + error.message });
     }

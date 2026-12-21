@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Printer, ArrowLeft, Landmark, Link2, Loader2, Mail, Pencil } from "lucide-react";
 import { useLocation } from "wouter";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { stockMovedNote } from "@/lib/stock-moved";
 import { useToast } from "@/hooks/use-toast";
 import type { User } from "@shared/schema";
 import { dueDayInWords } from "@shared/invoice-due";
@@ -100,10 +101,12 @@ export default function WholesaleInvoice() {
         quantity: parseInt(lineQty, 10),
         unitPrice: Number(linePrice),
       }),
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       setEditingLine(null);
       refreshInvoice();
-      toast({ title: "Invoice line updated" });
+      // On a delivered invoice a new quantity moves finished-goods stock by the
+      // difference; the toast says so, and passes on a below-zero warning.
+      toast({ title: "Invoice line updated", description: stockMovedNote(data) });
     },
     onError: (e: any) => toast({ title: "Couldn't update line", description: e.message, variant: "destructive" }),
   });

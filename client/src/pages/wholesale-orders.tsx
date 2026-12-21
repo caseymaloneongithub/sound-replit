@@ -23,6 +23,7 @@ import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
 import { CUSTOMER_STORES_KEY, CustomerFilter, filterCustomers, useCustomerFilter, type CustomerStoreNames } from "@/components/customers/customer-filter";
 import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
+import { stockMovedNote } from "@/lib/stock-moved";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { format } from "date-fns";
@@ -347,9 +348,11 @@ export default function WholesaleOrders() {
       });
     },
     onSuccess: (data: any) => {
+      // Changing a delivered order's lines moves finished-goods stock with them; the
+      // toast says by how much, and passes on a below-zero warning without blocking.
       toast({
         title: "Order Updated",
-        description: routeNote(data) ?? "Order has been updated successfully",
+        description: [routeNote(data), stockMovedNote(data)].filter(Boolean).join(" ") || "Order has been updated successfully",
       });
       queryClient.invalidateQueries({ queryKey: ["/api/wholesale/orders"] });
       queryClient.invalidateQueries({ queryKey: ["/api/wholesale/all-order-items"] });

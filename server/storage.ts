@@ -113,6 +113,7 @@ import {
   type OrderCoverageKey,
 } from "@shared/material-health";
 import { wasteMultiplier } from "@shared/material-waste";
+import { WHOLESALE_STOCK_OUT_STATUSES } from "@shared/wholesale-deleted-orders";
 import { createPool } from "./db-pool";
 import type { Pool as PgPool } from "pg";
 import session from "express-session";
@@ -126,6 +127,36 @@ export const pool = createPool(); // Neon's driver, or node-postgres for a local
 const PostgresSessionStore = connectPg(session);
 
 type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * How a wholesale order line finds its finished-goods product: the line's own product
+ * (legacy rows), else the product of the line's flavor in its unit type's container.
+ * One row per line; no product (samples) comes back as a null product_id. The one text
+ * for it, because a delivery (applyWholesaleOrderStock) and an edit of a delivered
+ * order's lines (wholesaleStockFollowsLines) must take the same product for the same line.
+ */
+const WHOLESALE_LINE_PRODUCTS_SQL = `
+  SELECT COALESCE(oi.product_id, p.id) AS product_id, oi.quantity,
+         COALESCE(f.name, '?') AS flavor_name, COALESCE(ut.name, '?') AS unit_name,
+         p2.name AS product_name
+  FROM wholesale_order_items oi
+  LEFT JOIN wholesale_unit_types ut ON ut.id = oi.unit_type_id
+  LEFT JOIN flavors f ON f.id = oi.flavor_id
+  LEFT JOIN products p ON p.flavor_id = oi.flavor_id AND p.container = ut.container
+  LEFT JOIN products p2 ON p2.id = COALESCE(oi.product_id, p.id)`;
+
+/** What an order's lines take off the shelf, product by product, and its lines that have no product. */
+type WholesaleLinesTake = { byProduct: Map<string, number>; noProduct: Map<string, number> };
+
+/**
+ * What an edit of an order's lines did to finished-goods stock: each product's change on
+ * the shelf (+ came back, - left), and anything the person editing should hear about.
+ * Both are empty when the order's stock is not taken, which is every order not yet delivered.
+ */
+export type WholesaleStockMove = {
+  stockMoved: Array<{ productId: string; name: string; quantity: number }>;
+  stockWarnings: string[];
+};
 
 /** One delivery against a purchase-order line, as the Purchase Orders page shows it. */
 export type PurchaseOrderReceipt = { id: string; units: number; receivedAt: string; receivedBy: string | null };
@@ -328,7 +359,8 @@ export interface IStorage {
   saveWholesaleOrderEdit(orderId: string, edit: {
     fields?: { fulfillmentMethod?: 'delivery' | 'pickup'; locationId?: string | null; poNumber?: string | null; notes?: string | null };
     lines?: Array<{ unitTypeId: string; flavorId: string; quantity: number; unitPrice: string }>;
-  }): Promise<WholesaleOrder | undefined>;
+  }, userId?: string): Promise<{ order: WholesaleOrder | undefined } & WholesaleStockMove>;
+  saveWholesaleOrderLineEdit(orderId: string, itemId: string, updates: { quantity?: number; unitPrice?: string }, userId?: string): Promise<({ totalAmount: string } & WholesaleStockMove) | undefined>;
   deleteRoutesContainingOrder(orderId: string): Promise<number>;
 
   getAllWholesalePricing(): Promise<WholesalePricing[]>;
@@ -3925,17 +3957,23 @@ export class PostgresStorage implements IStorage {
    * lines are merged the way createWholesaleOrderItem merges them, and the total
    * is recomputed through the same sum as recomputeWholesaleOrderTotal so invoice
    * adjustments survive.
+   *
+   * Finished-goods stock is part of the same transaction (2026-12-21): when the lines
+   * of a delivered order change, the shelf and the ledger move with them
+   * (wholesaleStockFollowsLines), or none of the save is kept.
    */
   async saveWholesaleOrderEdit(orderId: string, edit: {
     fields?: { fulfillmentMethod?: 'delivery' | 'pickup'; locationId?: string | null; poNumber?: string | null; notes?: string | null };
     lines?: Array<{ unitTypeId: string; flavorId: string; quantity: number; unitPrice: string }>;
-  }): Promise<WholesaleOrder | undefined> {
+  }, userId?: string): Promise<{ order: WholesaleOrder | undefined } & WholesaleStockMove> {
     return db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'wholesale_order_items:' + orderId}))`);
+      const held = edit.lines ? await this.holdWholesaleOrderLines(tx, orderId) : null;
+      let stock: WholesaleStockMove = { stockMoved: [], stockWarnings: [] };
       if (edit.fields && Object.keys(edit.fields).length) {
         await tx.update(wholesaleOrders).set({ ...edit.fields, updatedAt: new Date() }).where(eq(wholesaleOrders.id, orderId));
       }
-      if (edit.lines) {
+      if (edit.lines && held) {
         await tx.delete(wholesaleOrderItems).where(eq(wholesaleOrderItems.orderId, orderId));
         const merged = new Map<string, { unitTypeId: string; flavorId: string; quantity: number; unitPrice: string }>();
         for (const line of edit.lines) {
@@ -3947,17 +3985,156 @@ export class PostgresStorage implements IStorage {
         if (merged.size) {
           await tx.insert(wholesaleOrderItems).values(Array.from(merged.values()).map((line) => ({ orderId, ...line })));
         }
-        const [row] = (await tx.execute(sql`
-          SELECT
-            COALESCE((SELECT SUM(quantity * unit_price) FROM wholesale_order_items WHERE order_id = ${orderId}), 0)
-            + COALESCE((SELECT SUM(amount) FROM wholesale_order_adjustments WHERE order_id = ${orderId}), 0)
-            AS total
-        `)).rows as Array<{ total: string }>;
-        await tx.update(wholesaleOrders).set({ totalAmount: Number(row.total).toFixed(2), updatedAt: new Date() }).where(eq(wholesaleOrders.id, orderId));
+        await this.recomputeWholesaleOrderTotal(tx, orderId);
+        stock = await this.wholesaleStockFollowsLines(tx, orderId, held, userId);
       }
       const [order] = await tx.select().from(wholesaleOrders).where(eq(wholesaleOrders.id, orderId));
-      return order;
+      return { order, ...stock };
     });
+  }
+
+  /**
+   * The invoice page's edit of one line, its quantity and/or unit price, as one
+   * transaction: the line, the invoice total and, on a delivered order, the stock the new
+   * quantity takes or gives back (wholesaleStockFollowsLines). It used to be two separate
+   * writes with no lock. It takes the order editor's lock, so the two editors, and a fee
+   * added or taken off the invoice, cannot write through each other. Undefined when the
+   * order has no such line: the order editor replaces every line, so a line the invoice
+   * page loaded may be gone by now.
+   */
+  async saveWholesaleOrderLineEdit(orderId: string, itemId: string, updates: { quantity?: number; unitPrice?: string }, userId?: string): Promise<({ totalAmount: string } & WholesaleStockMove) | undefined> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'wholesale_order_items:' + orderId}))`);
+      const held = await this.holdWholesaleOrderLines(tx, orderId);
+      const [line] = await tx.update(wholesaleOrderItems).set(updates)
+        .where(and(eq(wholesaleOrderItems.id, itemId), eq(wholesaleOrderItems.orderId, orderId)))
+        .returning({ id: wholesaleOrderItems.id });
+      if (!line) return undefined;
+      const total = await this.recomputeWholesaleOrderTotal(tx, orderId);
+      const stock = await this.wholesaleStockFollowsLines(tx, orderId, held, userId);
+      return { totalAmount: total.toFixed(2), ...stock };
+    });
+  }
+
+  /** What an order's lines take off the shelf as they stand, read inside the caller's transaction. */
+  private async wholesaleLinesTake(tx: DbTx, orderId: string): Promise<WholesaleLinesTake> {
+    const rows = (await tx.execute(sql`${sql.raw(WHOLESALE_LINE_PRODUCTS_SQL)} WHERE oi.order_id = ${orderId}`)).rows as Array<{ product_id: string | null; quantity: number; flavor_name: string; unit_name: string }>;
+    const take: WholesaleLinesTake = { byProduct: new Map(), noProduct: new Map() };
+    for (const row of rows) {
+      const into = row.product_id ? take.byProduct : take.noProduct;
+      const key = row.product_id ?? `${row.flavor_name} ${row.unit_name}`;
+      into.set(key, (into.get(key) ?? 0) + Number(row.quantity));
+    }
+    return take;
+  }
+
+  /**
+   * The first step of any change to an order's lines, inside the change's transaction:
+   * hold the order's row, and read what its lines take off the shelf before they change.
+   *
+   * The row lock is the one applyWholesaleOrderStock takes before it reads the ledger, so
+   * a Delivered tap (or a walk back) and a line edit run one after the other, never
+   * through each other. Without it a delivery could take stock for the lines as they were
+   * while the edit was replacing them, and nothing afterwards would bring the two together.
+   * Deleting an order returns its stock and marks it deleted under this lock as well, in
+   * one transaction (server/wholesale-deleted-orders.ts), so an edit comes wholly before
+   * a delete or wholly after it.
+   */
+  private async holdWholesaleOrderLines(tx: DbTx, orderId: string): Promise<{ status: string | null; deleted: boolean; before: WholesaleLinesTake }> {
+    const [row] = (await tx.execute(sql`SELECT status, deleted_at FROM wholesale_orders WHERE id = ${orderId} FOR UPDATE`)).rows as Array<{ status: string; deleted_at: unknown }>;
+    return { status: row?.status ?? null, deleted: !!row?.deleted_at, before: await this.wholesaleLinesTake(tx, orderId) };
+  }
+
+  /**
+   * Finished-goods stock follows a change to an order's lines (2026-12-21), in the
+   * transaction that changed them. Until then only a status change moved stock: an
+   * invoice delivered with 120 cases and corrected to 110 left the shelf 120 lower and the
+   * ledger saying 120, and a later walk back returned 120.
+   *
+   * When the change alters what the lines take, and the order's stock is taken, the
+   * order's ledger is brought to its lines. Each product moves by what the lines take now
+   * less what the ledger says the order holds, with a ledger row for it, so afterwards the
+   * two say the same, product by product. That is what walking the order back, editing it
+   * and delivering it again would leave, in one step; and for an order whose ledger
+   * matched its lines, which is every delivered order on the live database when this was
+   * written, each product moves by exactly the edit's difference.
+   *
+   * "Its stock is taken" is the ledger's own answer first (a negative net, as
+   * applyWholesaleOrderStock reads it). A status that says delivered counts too: a
+   * delivered order can hold nothing (samples only, which have no finished-goods product,
+   * or lines edited down to those) and must still take the cases added to it. An order
+   * not yet delivered is left exactly as before: nothing moves until it is. Nor is stock
+   * taken for a deleted order, which is applyWholesaleOrderStock's rule too.
+   *
+   * A change that leaves each product's quantity where it was (a price, the same cases
+   * typed as two rows) moves nothing. Stock may go below zero, with a warning: the same
+   * owner decision as for a delivery, since the cases have already left.
+   */
+  private async wholesaleStockFollowsLines(
+    tx: DbTx,
+    orderId: string,
+    held: { status: string | null; deleted: boolean; before: WholesaleLinesTake },
+    userId?: string,
+  ): Promise<WholesaleStockMove> {
+    const result: WholesaleStockMove = { stockMoved: [], stockWarnings: [] };
+    const after = await this.wholesaleLinesTake(tx, orderId);
+    const same = (a: Map<string, number>, b: Map<string, number>) => a.size === b.size && Array.from(a).every(([key, n]) => b.get(key) === n);
+    const productsChanged = !same(held.before.byProduct, after.byProduct);
+    if (!productsChanged && same(held.before.noProduct, after.noProduct)) return result;
+
+    const ledger = (await tx.execute(sql`
+      SELECT product_id, (-SUM(quantity))::int AS holds FROM inventory_adjustments
+      WHERE order_id = ${orderId} AND order_type = 'wholesale' AND reason IN ('fulfillment', 'fulfillment-restore')
+      GROUP BY product_id
+    `)).rows as Array<{ product_id: string; holds: number }>;
+    const holds = new Map(ledger.map((r) => [r.product_id, Number(r.holds)] as [string, number]));
+    const taken = ledger.reduce((sum, r) => sum + Number(r.holds), 0) > 0
+      || (!held.deleted && WHOLESALE_STOCK_OUT_STATUSES.includes(held.status ?? ''));
+    if (!taken) return result;
+
+    // A line with no finished-goods product is said out loud, as a delivery says it.
+    for (const [label, quantity] of Array.from(after.noProduct)) {
+      if (held.before.noProduct.get(label) !== quantity) result.stockWarnings.push(`${quantity}× ${label}: no finished-goods product — stock not adjusted`);
+    }
+    if (!productsChanged) return result;
+
+    // More to leave the shelf is positive, cases coming back negative.
+    const more = new Map<string, number>();
+    for (const id of Array.from(new Set(Array.from(after.byProduct.keys()).concat(Array.from(holds.keys()))))) {
+      const difference = (after.byProduct.get(id) ?? 0) - (holds.get(id) ?? 0);
+      if (difference !== 0) more.set(id, difference);
+    }
+    if (more.size === 0) return result;
+
+    // The products' rows are locked as a delivery locks them, then written from what was read.
+    const ids = Array.from(more.keys());
+    const shelf = await tx.select({ id: products.id, name: products.name, stock: products.stockQuantity })
+      .from(products).where(inArray(products.id, ids)).for('update');
+    const onShelf = new Map(shelf.map((p) => [p.id, p] as [string, typeof p]));
+    for (const id of ids) {
+      const difference = more.get(id)!;
+      const product = onShelf.get(id);
+      if (!product) {
+        result.stockWarnings.push(`${id}: product row missing — stock not adjusted`);
+        continue;
+      }
+      const next = product.stock - difference;
+      await tx.update(products).set({ stockQuantity: next, inStock: next > 0 }).where(eq(products.id, id));
+      await tx.insert(inventoryAdjustments).values({
+        productId: id,
+        quantity: -difference,
+        reason: difference > 0 ? 'fulfillment' : 'fulfillment-restore',
+        staffUserId: userId ?? null,
+        orderId,
+        orderType: 'wholesale',
+        notes: `Order lines edited: the order held ${holds.get(id) ?? 0}, now holds ${after.byProduct.get(id) ?? 0}`,
+      });
+      if (difference > 0 && next < 0) {
+        result.stockWarnings.push(`${product.name}: now ${next} on hand (had ${product.stock}, the change took ${difference} more)`);
+      }
+      result.stockMoved.push({ productId: id, name: product.name, quantity: -difference });
+    }
+    return result;
   }
 
   /** Remove every saved route that had this order as a stop (stops cascade). Returns how many. */
@@ -3971,32 +4148,53 @@ export class PostgresStorage implements IStorage {
     return routeIds.length;
   }
 
-  async recomputeWholesaleOrderTotal(orderId: string): Promise<number> {
-    const [row] = (await db.execute(sql`
+  /**
+   * The one sum for an invoice total, lines plus signed adjustments, written inside the
+   * caller's transaction. Whatever changes an order's lines or its adjustments holds the
+   * order's lines lock (the advisory lock its callers take first) from before its change
+   * until this has run, so a total is never worked out from lines or fees that another
+   * change is in the middle of replacing.
+   */
+  private async recomputeWholesaleOrderTotal(tx: DbTx, orderId: string): Promise<number> {
+    const [row] = (await tx.execute(sql`
       SELECT
         COALESCE((SELECT SUM(quantity * unit_price) FROM wholesale_order_items WHERE order_id = ${orderId}), 0)
         + COALESCE((SELECT SUM(amount) FROM wholesale_order_adjustments WHERE order_id = ${orderId}), 0)
         AS total
     `)).rows as Array<{ total: string }>;
     const total = Number(row.total);
-    await db.update(wholesaleOrders).set({ totalAmount: total.toFixed(2), updatedAt: new Date() }).where(eq(wholesaleOrders.id, orderId));
+    await tx.update(wholesaleOrders).set({ totalAmount: total.toFixed(2), updatedAt: new Date() }).where(eq(wholesaleOrders.id, orderId));
     return total;
   }
 
+  /**
+   * A fee or credit and the invoice total it changes are one transaction, under the lock
+   * a change to the order's lines takes (2026-12-23). They were separate writes with no
+   * lock, and a line edit now holds the order's row for as long as it runs: a fee removed
+   * meanwhile summed the lines as they were, waited for the edit, and wrote that total
+   * over the edit's, leaving the invoice total apart from its lines.
+   */
   async createWholesaleOrderAdjustment(data: { orderId: string; label: string; amount: string; createdByUserId?: string | null }) {
-    const [created] = await db.insert(wholesaleOrderAdjustments).values(data).returning();
-    const total = await this.recomputeWholesaleOrderTotal(data.orderId);
-    return { adjustment: created, total };
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'wholesale_order_items:' + data.orderId}))`);
+      const [created] = await tx.insert(wholesaleOrderAdjustments).values(data).returning();
+      const total = await this.recomputeWholesaleOrderTotal(tx, data.orderId);
+      return { adjustment: created, total };
+    });
   }
 
+  /** Taking a fee or credit off again: one transaction under the same lock, as adding it is. */
   async deleteWholesaleOrderAdjustment(id: string, orderId: string): Promise<number | null> {
-    // Scoped to the order so a stray id can't delete another invoice's adjustment.
-    const deleted = await db
-      .delete(wholesaleOrderAdjustments)
-      .where(and(eq(wholesaleOrderAdjustments.id, id), eq(wholesaleOrderAdjustments.orderId, orderId)))
-      .returning();
-    if (deleted.length === 0) return null;
-    return await this.recomputeWholesaleOrderTotal(orderId);
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'wholesale_order_items:' + orderId}))`);
+      // Scoped to the order so a stray id can't delete another invoice's adjustment.
+      const deleted = await tx
+        .delete(wholesaleOrderAdjustments)
+        .where(and(eq(wholesaleOrderAdjustments.id, id), eq(wholesaleOrderAdjustments.orderId, orderId)))
+        .returning();
+      if (deleted.length === 0) return null;
+      return this.recomputeWholesaleOrderTotal(tx, orderId);
+    });
   }
 
   async getWholesaleOrderWithDetails(id: string): Promise<{
@@ -5491,18 +5689,7 @@ export class PostgresStorage implements IStorage {
       }
 
       if (action === 'apply') {
-        const lines = await client.query(
-          `SELECT COALESCE(oi.product_id, p.id) AS product_id, oi.quantity,
-                  COALESCE(f.name, '?') AS flavor_name, COALESCE(ut.name, '?') AS unit_name,
-                  p2.name AS product_name
-           FROM wholesale_order_items oi
-           LEFT JOIN wholesale_unit_types ut ON ut.id = oi.unit_type_id
-           LEFT JOIN flavors f ON f.id = oi.flavor_id
-           LEFT JOIN products p ON p.flavor_id = oi.flavor_id AND p.container = ut.container
-           LEFT JOIN products p2 ON p2.id = COALESCE(oi.product_id, p.id)
-           WHERE oi.order_id = $1`,
-          [orderId]
-        );
+        const lines = await client.query(`${WHOLESALE_LINE_PRODUCTS_SQL} WHERE oi.order_id = $1`, [orderId]);
         const needed = new Map<string, number>();
         const label = new Map<string, string>();
         for (const row of lines.rows) {
