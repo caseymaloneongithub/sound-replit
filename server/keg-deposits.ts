@@ -87,7 +87,7 @@ export type KegDeposit = {
   coveredInStripe: boolean;
 };
 
-type Op = { kind: string; status: string; amount: string };
+export type Op = { kind: string; status: string; amount: string };
 const settled = (ops: Op[], kind: string) => ops.some((op) => op.kind === kind && op.status === "done");
 /** What refunds made in Stripe outside the app have actually returned: the ones gone through. */
 const throughInStripe = (ops: Op[]) =>
@@ -103,6 +103,25 @@ function wayReturned(ops: Op[]): "card" | "stripe" | "other" {
   if (settled(ops, "deposit")) return "card";
   if (settled(ops, CASH_KIND)) return "other";
   return ops.some((op) => op.kind === "stripe") ? "stripe" : "other";
+}
+
+/**
+ * Of the refunds made in Stripe outside the app that have gone through on an order, the
+ * part the order's paid amount has NOT taken in (review, 2026-12-22: the customer's page
+ * counted money as kept that had gone back this way).
+ *
+ * Such a refund leaves the order's books alone: it may be a goodwill credit as easily as a
+ * cancellation, so staff decide (server/refund-notices.ts). Whoever reads "what this
+ * customer has paid and we have kept" takes it off themselves. The one part already taken
+ * off is a keg deposit recorded as returned by such a refund, which came off the paid
+ * amount when it was recorded (recordDepositHandedBack).
+ */
+export function refundedOutsideBooks(
+  order: { depositAmount: string | null; depositRefundedAt: Date | null },
+  ops: Op[],
+): number {
+  const recordedAgainst = order.depositRefundedAt && wayReturned(ops) === "stripe" ? money(Number(order.depositAmount ?? 0)) : 0;
+  return Math.max(0, money(throughInStripe(ops) - recordedAgainst));
 }
 
 /** Held deposits come all at once, the longest out first; returned ones a page at a time, newest first. */

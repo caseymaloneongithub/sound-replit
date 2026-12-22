@@ -16,12 +16,15 @@ import { FileText, Eye, Check, Mail, CalendarIcon, Loader2, DollarSign, Clock, A
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
-import { format, addDays, differenceInDays, isPast } from "date-fns";
+import { format, addDays, startOfDay } from "date-fns";
 import { Link } from "wouter";
 import { DELETED_ORDERS_KEY } from "@/components/wholesale/deleted-orders";
-import { CustomerFilter, filterCustomers, useCustomerFilter } from "@/components/customers/customer-filter";
+import { CUSTOMER_STORES_KEY, CustomerFilter, filterCustomers, useCustomerFilter, type CustomerStoreNames } from "@/components/customers/customer-filter";
 import { WholesaleCustomerLink, wholesaleCustomerPath } from "@/components/customers/customer-link";
 import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
+import { breweryToday } from "@shared/material-health";
+import { dueDayInWords, dueStanding, invoiceDueDay, isOverdue } from "@shared/invoice-due";
+import { localMidnightOf } from "@shared/picked-day";
 
 type InvoiceSortKey = 'due' | 'number';
 
@@ -137,7 +140,10 @@ export default function WholesaleInvoices() {
   const [customerId, setCustomerId] = useCustomerFilter();
   const who = (customerId && customers.find(c => c.id === customerId)?.businessName) || "this customer";
   const shownOrders = customerId ? orders.filter(o => o.customerId === customerId) : orders;
-  const filterChoices = filterCustomers(customers, orders);
+  // Every store's name, so the filter finds a customer by a store with no orders in this
+  // list. Without it (not loaded yet, or not read) the stores on the rows still work.
+  const { data: storeNames } = useQuery<CustomerStoreNames>({ queryKey: CUSTOMER_STORES_KEY });
+  const filterChoices = filterCustomers(customers, orders, storeNames?.stores);
 
   // A deleted order's invoice is on none of these tabs. Say how many there are and where
   // they are kept, so an invoice that can't be found here has somewhere to be looked for
@@ -173,8 +179,10 @@ export default function WholesaleInvoices() {
     if (sort.key === 'number') return sign * byNumber(a, b);
     // By due date, invoices with no due date sink to the bottom either way;
     // the same due date lists by number.
-    if (!a.dueDate || !b.dueDate) return (a.dueDate ? -1 : b.dueDate ? 1 : 0) || byNumber(a, b);
-    return sign * (new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime()) || byNumber(a, b);
+    const dueA = invoiceDueDay(a.dueDate);
+    const dueB = invoiceDueDay(b.dueDate);
+    if (!dueA || !dueB) return (dueA ? -1 : dueB ? 1 : 0) || byNumber(a, b);
+    return sign * dueA.localeCompare(dueB) || byNumber(a, b);
   };
   // A header that sorts the lists; the arrow shows the order in force.
   const sortHeader = (key: InvoiceSortKey, label: string) => {
@@ -200,10 +208,13 @@ export default function WholesaleInvoices() {
   const sortedOrders = [...shownOrders].sort(compareInvoices);
   const unpaidInvoices = sortedOrders.filter(o => !o.paidAt);
   const paidInvoices = sortedOrders.filter(o => o.paidAt);
-  const overdueInvoices = unpaidInvoices.filter(o => {
-    if (!o.dueDate) return false;
-    return isPast(new Date(o.dueDate));
-  });
+  // Overdue from the day after the due day, by the brewery's calendar: the one rule the
+  // customer's page, the customer's own Orders page and the reminder emails go by too
+  // (shared/invoice-due.ts; review, 2026-12-22). This page used to set the stored moment
+  // against the clock, so an invoice due today was already in this figure and the same
+  // customer read as more overdue here than on their own page.
+  const today = breweryToday();
+  const overdueInvoices = unpaidInvoices.filter(o => isOverdue(o, today));
 
   const markPaidMutation = useMutation({
     mutationFn: async (orderId: string) => {
@@ -291,7 +302,9 @@ export default function WholesaleInvoices() {
     setSelectedOrderId(orderId);
     // Get existing due date or default to 30 days from today
     const order = orders.find(o => o.id === orderId);
-    const due = order?.dueDate ? new Date(order.dueDate) : addDays(new Date(), 30);
+    // A new due date is a day, 30 days from today: midnight here, as the calendar gives a
+    // picked day, so it reads back everywhere as the day this dialog shows.
+    const due = order?.dueDate ? new Date(order.dueDate) : addDays(startOfDay(new Date()), 30);
     setDueDate(due);
     // Recipients come from the server's one rule (wholesale-recipients.ts) via
     // the preview — never computed here.
@@ -313,10 +326,13 @@ export default function WholesaleInvoices() {
     setSelectedOrderId(orderId);
     // Get existing due date or default to 30 days from today
     const order = orders.find(o => o.id === orderId);
-    if (order?.dueDate) {
-      setDueDate(new Date(order.dueDate));
+    const dueDay = invoiceDueDay(order?.dueDate);
+    if (dueDay) {
+      // The day it is due, not the stored moment: read in a time zone to the west of where
+      // it was picked, the moment is the evening before.
+      setDueDate(localMidnightOf(dueDay));
     } else {
-      setDueDate(addDays(new Date(), 30));
+      setDueDate(addDays(startOfDay(new Date()), 30));
     }
     setSetDueDateDialogOpen(true);
   };
@@ -335,7 +351,11 @@ export default function WholesaleInvoices() {
 
   const confirmSetDueDate = () => {
     if (selectedOrderId && dueDate) {
-      setDueDateMutation.mutate({ orderId: selectedOrderId, dueDateValue: dueDate });
+      // The same day picked again keeps the date exactly as stored: the reminders count a
+      // new stored date as a new due date and would start over.
+      const stored = orders.find(o => o.id === selectedOrderId)?.dueDate;
+      const unchanged = !!stored && invoiceDueDay(stored) === format(dueDate, "yyyy-MM-dd");
+      setDueDateMutation.mutate({ orderId: selectedOrderId, dueDateValue: unchanged ? new Date(stored!) : dueDate });
     }
   };
 
@@ -343,14 +363,10 @@ export default function WholesaleInvoices() {
     if (order.paidAt) {
       return { label: "Paid", variant: "default" as const };
     }
-    if (order.dueDate && isPast(new Date(order.dueDate))) {
-      const daysOverdue = differenceInDays(new Date(), new Date(order.dueDate));
-      return { label: `${daysOverdue} days overdue`, variant: "destructive" as const };
-    }
-    if (order.dueDate) {
-      const daysUntilDue = differenceInDays(new Date(order.dueDate), new Date());
-      return { label: `Due in ${daysUntilDue} days`, variant: "secondary" as const };
-    }
+    // "3 days overdue", "Due today", "Due in 1 day": whole calendar days, in the same
+    // words as the customer's page.
+    const standing = dueStanding(order.dueDate, today);
+    if (standing) return { label: standing.label, variant: standing.overdue ? "destructive" as const : "secondary" as const };
     return { label: "Pending", variant: "outline" as const };
   };
 
@@ -390,7 +406,7 @@ export default function WholesaleInvoices() {
           ); })()}
         </TableCell>
         <TableCell>
-          {order.dueDate ? format(new Date(order.dueDate), "MMM dd, yyyy") : "Not set"}
+          {dueDayInWords(order.dueDate, "MMM dd, yyyy") ?? "Not set"}
         </TableCell>
         <TableCell className="text-right font-semibold">
           ${Number(order.totalAmount).toFixed(2)}
@@ -849,7 +865,7 @@ export default function WholesaleInvoices() {
           {selectedOrderId && orders.find(o => o.id === selectedOrderId)?.dueDate && (
             <div className="py-4">
               <p className="text-sm text-muted-foreground">
-                Due date: <span className="font-medium text-foreground">{format(new Date(orders.find(o => o.id === selectedOrderId)!.dueDate!), "PPP")}</span>
+                Due date: <span className="font-medium text-foreground">{dueDayInWords(orders.find(o => o.id === selectedOrderId)!.dueDate, "MMMM d, yyyy")}</span>
               </p>
             </div>
           )}

@@ -3,13 +3,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { FileText, Landmark, RotateCcw, ChevronDown, ChevronRight } from "lucide-react";
-import { format, differenceInDays, isPast } from "date-fns";
+import { format } from "date-fns";
 import type { WholesaleCustomer } from "@shared/schema";
 import { WholesaleCustomerLayout } from "@/components/wholesale/wholesale-customer-layout";
 import { useState } from "react";
 import { useLocation } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { saveWholesaleCart } from "@/lib/wholesale-cart";
+import { dueStanding } from "@shared/invoice-due";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 type WholesaleOrder = {
@@ -82,15 +83,16 @@ function PaymentStatusBadge({ order }: { order: WholesaleOrder }) {
     );
   }
 
-  if (!order.dueDate) {
+  // Overdue from the day after the due day, by the brewery's calendar: the rule the staff
+  // screens and the reminder emails go by (shared/invoice-due.ts). This badge used to set
+  // the stored moment against the clock, so an invoice read "Overdue" here on the very day
+  // the reminder email called it due today.
+  const standing = dueStanding(order.dueDate);
+  if (!standing) {
     return null;
   }
 
-  const dueDate = new Date(order.dueDate);
-  const today = new Date();
-  const daysUntilDue = differenceInDays(dueDate, today);
-
-  if (isPast(dueDate)) {
+  if (standing.overdue) {
     return (
       <Badge variant="destructive">
         Overdue
@@ -100,7 +102,7 @@ function PaymentStatusBadge({ order }: { order: WholesaleOrder }) {
 
   return (
     <Badge className="bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200 hover:bg-yellow-100 dark:hover:bg-yellow-900">
-      Due in {daysUntilDue} {daysUntilDue === 1 ? 'day' : 'days'}
+      {standing.label}
     </Badge>
   );
 }

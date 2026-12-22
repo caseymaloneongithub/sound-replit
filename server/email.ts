@@ -1,5 +1,6 @@
 import nodemailer from 'nodemailer';
 import { format } from 'date-fns';
+import { dueDayInWords } from '@shared/invoice-due';
 import PDFDocument from 'pdfkit';
 import { existsSync } from 'fs';
 import { join } from 'path';
@@ -2013,7 +2014,7 @@ interface WholesaleOrderConfirmationParams {
 export function buildWholesaleOrderConfirmationEmail(params: WholesaleOrderConfirmationParams): { subject: string; text: string; html: string } {
   const orderDateFormatted = format(params.orderDate, 'MMMM d, yyyy');
   const deliveryDateFormatted = params.deliveryDate ? format(params.deliveryDate, 'MMMM d, yyyy') : null;
-  const dueDateFormatted = params.dueDate ? format(params.dueDate, 'MMMM d, yyyy') : null;
+  const dueDateFormatted = dueDayInWords(params.dueDate, 'MMMM d, yyyy');
   // No "Dear <name>," line (owner, 2026-10-07): the email opens on the thank-you
   // paragraph, like the plain-text version always has.
   const locationLine = params.location
@@ -2473,7 +2474,10 @@ export function renderInvoicePage(doc: PDFKit.PDFDocument, params: WholesaleInvo
     if (params.poNumber) metaRow('PO Number:', params.poNumber);
     metaRow('Invoice Date:', format(params.orderDate, 'MMMM d, yyyy'));
     if (params.deliveryDate) metaRow('Delivery Date:', format(params.deliveryDate, 'MMMM d, yyyy'));
-    if (params.dueDate) metaRow('Payment Due:', format(params.dueDate, 'MMMM d, yyyy'));
+    // The day it is due, by the one rule the pages and the reminders read it with
+    // (shared/invoice-due.ts): never the stored moment in this server's own time zone.
+    const dueDay = dueDayInWords(params.dueDate, 'MMMM d, yyyy');
+    if (dueDay) metaRow('Payment Due:', dueDay);
     doc.rect(RIGHT - 265, metaY - 3, 265, 18).fill(HEADER_BG);
     doc.fillColor(TEXT_COLOR);
     metaY += 1;
@@ -2724,7 +2728,7 @@ export async function generateDeliveryPacketPDF(input: {
 export function buildWholesaleInvoiceEmail(params: WholesaleInvoiceEmailParams): { subject: string; text: string; html: string } {
   const orderDateFormatted = format(params.orderDate, 'MMM dd, yyyy');
   const deliveryDateFormatted = params.deliveryDate ? format(params.deliveryDate, 'MMM dd, yyyy') : null;
-  const dueDateFormatted = params.dueDate ? format(params.dueDate, 'MMM dd, yyyy') : null;
+  const dueDateFormatted = dueDayInWords(params.dueDate, 'MMM dd, yyyy');
 
   // Build items table HTML
   const itemsHtml = params.items.map(item => {
@@ -2973,7 +2977,8 @@ export function buildInvoiceReminderEmail(params: InvoiceReminderEmailParams): {
   const wording = overdueWording(params.daysOverdue);
   const subject = `Invoice ${params.invoiceNumber} is ${wording} — Puget Sound Kombucha Co.`;
   const amount = `$${params.amount.toFixed(2)}`;
-  const due = params.dueDate.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/Los_Angeles' });
+  // The same day the invoice itself names (shared/invoice-due.ts).
+  const due = dueDayInWords(params.dueDate, 'MMMM d, yyyy') ?? '';
   // The PO rides with the invoice number wherever it's named: accounts payable
   // files by it (owner, 2026-10-29).
   const openingWith = (po: string) => params.daysOverdue <= 0

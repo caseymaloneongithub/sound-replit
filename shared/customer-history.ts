@@ -260,8 +260,16 @@ export type RetailHistoryOrder = {
   total: number;
   /** The total less any keg deposit already handed back. */
   owed: number;
-  /** What the customer has paid, less refunds. */
+  /**
+   * What the customer has paid, less refunds, as the order's own books have it. A refund
+   * made in the Stripe dashboard is not in it: those leave the books alone, so the order
+   * goes on reading as paid (it may have been a goodwill credit).
+   */
   paid: number;
+  /** Refunds made in Stripe outside the app that have gone through and are not in `paid`. */
+  refundedOutside: number;
+  /** What is kept of the customer's money: paid, less refundedOutside. The figure to add up. */
+  kept: number;
   paymentState: RetailPaymentState;
   paidHow: RetailPaidHow;
   /** For a card on file: "Visa ···· 4242, by Casey". */
@@ -326,7 +334,7 @@ export type RetailSummary = {
   /** What the orders came to, cancelled ones left out, less keg deposits handed back. */
   sales: number;
   averageOrder: number | null;
-  /** Paid through the site, less refunds. */
+  /** Paid through the site and kept: less every refund, the ones made in Stripe outside the app too. */
   paid: number;
   /** Still to pay on orders not yet handed over. */
   due: number;
@@ -363,7 +371,10 @@ export function summarizeRetail(orders: RetailHistoryOrder[], refunds: RetailRef
     usualGapDays: usualGapInDays(orderedDays),
     sales,
     averageOrder: kept.length ? money(sales / kept.length) : null,
-    paid: sum(orders.map((o) => o.paid)),
+    // What is kept, not what each order's books say: a refund made in the Stripe dashboard
+    // leaves the books alone, and this figure counted it as money still held (review,
+    // 2026-12-22). What is due goes by the books: such a refund is not money owed again.
+    paid: sum(orders.map((o) => o.kept)),
     due: sum(due.map((o) => o.owed - o.paid)),
     dueCount: due.length,
     refunded: sum(done.map((r) => r.amount)),

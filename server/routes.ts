@@ -41,6 +41,7 @@ import { registerCustomerHistoryRoutes } from "./customer-history";
 import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
 import { RETAIL_DELIVERY, deliveryAddressFull } from "@shared/retail-delivery";
 import { breweryToday } from "@shared/material-health";
+import { dueDayInWords } from "@shared/invoice-due";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -8426,6 +8427,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Every store's name with its customer, for the customer filter on Wholesale Orders and
+  // Invoices. The filter took a customer's stores from the orders in the list, so a store
+  // nobody had ordered for yet found no one (review, 2026-12-22). Names only; stores no
+  // longer in use are here too, since their old orders are still in those lists. "Main
+  // Location" is what a single-store customer's one store is called, so it finds nobody.
+  app.get("/api/wholesale/customer-stores", isAuthenticated, isStaffOrAdmin, async (_req, res) => {
+    try {
+      const rows = await db
+        .select({ customerId: wholesaleLocationsTable.customerId, name: wholesaleLocationsTable.locationName })
+        .from(wholesaleLocationsTable)
+        .orderBy(wholesaleLocationsTable.locationName);
+      const stores = rows
+        .map((r) => ({ customerId: r.customerId, name: r.name.trim() }))
+        .filter((r) => r.name && r.name.toLowerCase() !== "main location");
+      res.json({ stores });
+    } catch (error: any) {
+      res.status(500).json({ message: "Error fetching store names: " + error.message });
+    }
+  });
+
   // ============================================================
   // Email campaigns (owner, 2026-09-11): admin composes a branded
   // broadcast to hand-picked retail or wholesale customers.
@@ -10867,7 +10888,7 @@ If you have any questions, please don't hesitate to reach out!`,
 
       res.json({ 
         success: true, 
-        message: `Due date set to ${dueDateValue.toLocaleDateString()}`,
+        message: `Due date set to ${dueDayInWords(dueDateValue) ?? dueDateValue.toLocaleDateString()}`,
       });
     } catch (error: any) {
       console.error("Error setting due date:", error);
@@ -12063,6 +12084,17 @@ If you have any questions, please don't hesitate to reach out!`,
         }
 
         console.log('[CANCEL ORDER] Refund created:', refund.id, 'for order:', order.orderNumber);
+        // An order edited before it was cancelled keeps what it was paid as a stored
+        // figure: bring it down now the money has gone back, or the customer's page and the
+        // sales export go on counting it as kept (review, 2026-12-22). The refund has been
+        // made whatever becomes of this, so a failure here is logged and never answered as
+        // an error.
+        try {
+          const { cancellationRefundMade } = await import('./refund-failures');
+          await cancellationRefundMade(order.id, refund.id);
+        } catch (booksError: any) {
+          console.error('[CANCEL ORDER] Refund made, but the paid amount kept on', order.orderNumber, "couldn't be brought down:", booksError?.message);
+        }
         // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").
         void emailRetailRefund({ orderId: order.id, amount: refund.amount / 100, reason: 'cancelled', refundId: refund.id });
 

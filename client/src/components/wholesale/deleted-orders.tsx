@@ -25,6 +25,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useToast } from "@/hooks/use-toast";
 import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
+import { dueDayInWords } from "@shared/invoice-due";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { WHOLESALE_STOCK_OUT_STATUSES, isOpenWholesaleStatus, type ComesBack, type DeletedWholesaleOrder, type PutBackResult } from "@shared/wholesale-deleted-orders";
 
@@ -106,9 +107,12 @@ function paymentSentence(order: Pick<DeletedWholesaleOrder, "payment" | "paidAt"
 function reminderSentence(back: ComesBack, isBack: boolean): string | null {
   const r = back.reminders;
   if (!r) return null;
+  // The due day as every other screen reads it (shared/invoice-due.ts), not the stored
+  // moment in this device's time zone.
+  const dueDay = dueDayInWords(r.dueDate) ?? day(r.dueDate);
   const due = r.daysOverdue > 0
-    ? `was due ${day(r.dueDate)}, ${r.daysOverdue} ${r.daysOverdue === 1 ? "day" : "days"} ago`
-    : r.daysOverdue === 0 ? "is due today" : `is due ${day(r.dueDate)}`;
+    ? `was due ${dueDay}, ${r.daysOverdue} ${r.daysOverdue === 1 ? "day" : "days"} ago`
+    : r.daysOverdue === 0 ? "is due today" : `is due ${dueDay}`;
   return `Its invoice was emailed and it ${due}, so the overdue reminders take it up again: the customer is emailed the next one ${onDay(r.nextDay)}, in the morning. ` +
     (isBack
       ? "To stop that, mark it paid or give it a later due date before then."

@@ -41,8 +41,8 @@ import {
   wholesaleUnitTypes,
 } from "@shared/schema";
 import { breweryToday } from "@shared/material-health";
+import { daysPastDue, invoiceDueDay } from "@shared/invoice-due";
 import {
-  daysBetween,
   money,
   retailPaymentState,
   summarizeRetail,
@@ -62,6 +62,7 @@ import {
   type WholesalePaidHow,
 } from "@shared/customer-history";
 import { amountOwed, effectiveAmountPaid, isPaidOrder } from "./retail-order-edits";
+import { refundedOutsideBooks } from "./keg-deposits";
 import { pickedDay } from "./sales-export";
 import { RETAIL_DELIVERY, deliveryAddressLine } from "@shared/retail-delivery";
 
@@ -166,7 +167,7 @@ export async function wholesaleCustomerHistory(customerId: string, today = brewe
         unitPrice: Number(i.unitPrice),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    const dueDay = pickedDay(o.dueDate);
+    const dueDay = invoiceDueDay(o.dueDate);
     return {
       id: o.id,
       invoiceNumber: o.invoiceNumber,
@@ -184,7 +185,7 @@ export async function wholesaleCustomerHistory(customerId: string, today = brewe
       total: Number(o.totalAmount),
       invoiceSentDay: dayOf(o.invoiceSentAt),
       dueDay,
-      daysPastDue: !o.paidAt && dueDay ? daysBetween(dueDay, today) : null,
+      daysPastDue: o.paidAt ? null : daysPastDue(o.dueDate, today),
       paidDay: dayOf(o.paidAt),
       paidHow: paidHowOf(o),
       paidRecordedBy: o.paidAt && o.paidByUserId ? names.get(o.paidByUserId) ?? null : null,
@@ -345,10 +346,14 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
     return { how: "at_pickup", detail: null };
   };
 
+  const refundsByOrder = groupBy(refundRows, (r) => r.orderId);
   const orders: RetailHistoryOrder[] = rows.map((o) => {
     const lines = (linesByOrder.get(o.id) ?? []).sort((a, b) => a.name.localeCompare(b.name));
     const owed = amountOwed(o);
     const paid = money(effectiveAmountPaid(o));
+    // A refund made in the Stripe dashboard leaves the order's books alone, so `paid` goes
+    // on counting it. What is kept takes it off (review, 2026-12-22).
+    const refundedOutside = refundedOutsideBooks(o, refundsByOrder.get(o.id) ?? []);
     const shipped = o.fulfillmentMethod === "ship";
     const delivery = o.fulfillmentMethod === RETAIL_DELIVERY;
     const { how, detail } = paidHowOf(o);
@@ -369,6 +374,8 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
       total: Number(o.totalAmount),
       owed,
       paid,
+      refundedOutside,
+      kept: money(Math.max(0, paid - refundedOutside)),
       paymentState: retailPaymentState(o.status, paid, owed),
       paidHow: how,
       paidDetail: detail,

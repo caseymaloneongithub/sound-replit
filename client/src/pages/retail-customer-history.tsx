@@ -50,6 +50,11 @@ function paymentBadge(o: RetailHistoryOrder): { label: string; cls: string } {
     const where = delivery(o) ? "on delivery" : "at pickup";
     return handedOver(o) ? { label: `Paid ${where}`, cls: QUIET } : { label: `${dollars(o.owed - o.paid)} due ${where}`, cls: AMBER };
   }
+  // A refund made in the Stripe dashboard leaves the order's books alone, so it still
+  // reads as paid: say where the money went.
+  if (o.paymentState === "paid" && o.refundedOutside > 0.005) {
+    return o.kept > 0.005 ? { label: "Paid, part refunded", cls: GOOD } : { label: "Refunded in Stripe", cls: QUIET };
+  }
   if (o.paymentState === "paid") return { label: "Paid", cls: GOOD };
   if (o.paymentState === "partly_paid") return { label: "Partly paid", cls: AMBER };
   if (o.paymentState === "unpaid") return { label: "Unpaid", cls: AMBER };
@@ -338,6 +343,7 @@ export default function RetailCustomerHistoryPage() {
                                   <p className="text-sm text-muted-foreground">
                                     {paidHowInWords(o)}
                                     {o.paid > 0 && `. ${dollars(o.paid)} paid`}
+                                    {o.paid > 0 && o.refundedOutside > 0.005 && `, ${dollars(o.paid - o.kept)} of it refunded in Stripe`}
                                     {o.depositReturnedDay && `. Keg deposit returned ${showDay(o.depositReturnedDay)}`}
                                     .
                                   </p>
@@ -436,7 +442,12 @@ export default function RetailCustomerHistoryPage() {
                           <TableCell>{paidHowInWords(o)}</TableCell>
                           <TableCell className="text-right tabular-nums">{dollars(o.total)}</TableCell>
                           <TableCell className="text-right tabular-nums">
-                            {o.paidHow === "at_pickup" && o.paid <= 0 ? <span className="text-muted-foreground">Not recorded</span> : dollars(o.paid)}
+                            {o.paidHow === "at_pickup" && o.paid <= 0 ? <span className="text-muted-foreground">Not recorded</span> : dollars(o.kept)}
+                            {o.paid > 0 && o.refundedOutside > 0.005 && (
+                              <div className="text-xs font-normal text-muted-foreground" data-testid={`text-refunded-outside-${o.id}`}>
+                                {dollars(o.paid)} paid, {dollars(o.paid - o.kept)} refunded in Stripe
+                              </div>
+                            )}
                           </TableCell>
                         </TableRow>
                       ))}

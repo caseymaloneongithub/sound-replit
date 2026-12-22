@@ -178,20 +178,39 @@ export function useCustomerFilter(): [string | null, (id: string | null) => void
   return [value, change];
 }
 
-/** What a list's rows give the filter: each customer with its stores and its count. */
+/** Every store's name with the customer it belongs to: GET /api/wholesale/customer-stores. */
+export type CustomerStoreNames = { stores: Array<{ customerId: string; name: string }> };
+export const CUSTOMER_STORES_KEY = ["/api/wholesale/customer-stores"];
+
+/**
+ * What a list gives the filter: each customer with its stores and its count of the list's
+ * rows.
+ *
+ * The stores are every store the customer has (`allStores`), so a store nobody has ordered
+ * for yet still finds its customer (review, 2026-12-22: the stores came only from the rows,
+ * and such a store's name answered "No customer matches"). The stores named on the rows
+ * are added as well, so the filter works before `allStores` has loaded and if it can't be
+ * read. "Main Location" is what a single-store customer's one store is called: it would
+ * find everybody, so it is left out.
+ */
 export function filterCustomers(
   customers: Array<{ id: string; businessName: string; contactName?: string | null }>,
   rows: Array<{ customerId: string; locationName?: string | null }>,
+  allStores: CustomerStoreNames["stores"] = [],
 ): FilterCustomer[] {
   const counts = new Map<string, number>();
   const stores = new Map<string, Set<string>>();
+  const addStore = (customerId: string, name: string | null | undefined) => {
+    const store = name?.trim();
+    if (!store || store.toLowerCase() === "main location") return;
+    if (!stores.has(customerId)) stores.set(customerId, new Set());
+    stores.get(customerId)!.add(store);
+  };
   for (const row of rows) {
     counts.set(row.customerId, (counts.get(row.customerId) ?? 0) + 1);
-    if (row.locationName && row.locationName !== "Main Location") {
-      if (!stores.has(row.customerId)) stores.set(row.customerId, new Set());
-      stores.get(row.customerId)!.add(row.locationName);
-    }
+    addStore(row.customerId, row.locationName);
   }
+  for (const store of allStores) addStore(store.customerId, store.name);
   return customers.map((c) => ({
     id: c.id,
     businessName: c.businessName,

@@ -39,6 +39,7 @@ import {
   wholesaleUnitTypes,
 } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { pickedDay as sharedPickedDay } from "@shared/picked-day";
 import { frequencyToDays } from "@shared/subscription-frequency";
 import { db } from "./db";
 import { resolveUnitPrice } from "./billing-cron";
@@ -95,11 +96,11 @@ const pacificDay = (d: Date | null | undefined) => (d ? formatInTimeZone(d, TZ, 
  * as 00:00 UTC of that date (review, 2026-11-30: a pickup typed as November 30 came out as
  * the 29th). So a value on the hour from 00:00 to 10:00 UTC is its UTC date; anything else
  * was stamped with the time of day and is read as Pacific time.
+ *
+ * The rule itself is in shared/picked-day.ts, where the pages read it too.
  */
 export function pickedDay(d: Date | null | undefined): string | null {
-  if (!d) return null;
-  const onTheHour = d.getUTCMinutes() === 0 && d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0;
-  return onTheHour && d.getUTCHours() <= 10 ? d.toISOString().slice(0, 10) : pacificDay(d);
+  return sharedPickedDay(d);
 }
 
 function cellText(kind: Kind, v: Cell): string {

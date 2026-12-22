@@ -15,6 +15,7 @@ import { formatInTimeZone } from "date-fns-tz";
 import { wholesaleOrders, type WholesaleOrder } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { breweryToday } from "@shared/material-health";
+import { daysPastDue, invoiceDueDay } from "@shared/invoice-due";
 import { sendInvoiceReminderEmail, overdueWording } from "./email";
 import { wholesaleOrderRecipients } from "./wholesale-recipients";
 import { wholesalePayLink } from "./wholesale-pay-link";
@@ -33,9 +34,15 @@ export function reminderStageFor(daysOverdue: number): number | null {
 
 const utcDay = (date: string) => Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)));
 
-/** Whole brewery-calendar days from the due date to `today` ("YYYY-MM-DD"). */
+/**
+ * Whole calendar days from the day an invoice is due to `today` ("YYYY-MM-DD"). The due
+ * day is read by the one rule every screen and the invoice itself go by
+ * (shared/invoice-due.ts; review, 2026-12-22). Reading the stored moment as Pacific time
+ * put a day picked an hour to the east on the evening before: the reminder called an
+ * invoice "due today" on the day before the one its own PDF names.
+ */
 export function daysOverdueOn(dueDate: Date, today: string): number {
-  return Math.round((utcDay(today) - utcDay(breweryToday(dueDate))) / DAY_MS);
+  return daysPastDue(dueDate, today) ?? 0;
 }
 
 /** What the reminders read of an invoice. */
@@ -93,7 +100,7 @@ export function nextReminder(order: RemindedInvoice, now: Date = new Date()): { 
   // that day, or at the next run when that day has already passed.
   const last = lastStageSent(order, dueDate);
   const daysOverdue = last < 0 ? 0 : 7 * (Math.floor(last / 7) + 1);
-  const earliest = new Date(utcDay(breweryToday(dueDate)) + daysOverdue * DAY_MS).toISOString().slice(0, 10);
+  const earliest = new Date(utcDay(invoiceDueDay(dueDate) ?? breweryToday(dueDate)) + daysOverdue * DAY_MS).toISOString().slice(0, 10);
   const day = earliest > firstRun ? earliest : firstRun;
   return { day, atNextRun: day === firstRun };
 }

@@ -14,6 +14,7 @@ import { useLocation } from "wouter";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import type { User } from "@shared/schema";
+import { dueDayInWords } from "@shared/invoice-due";
 import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 export default function WholesaleInvoice() {
@@ -416,7 +417,7 @@ export default function WholesaleInvoice() {
               )}
               {order.dueDate && (
                 <div className="text-muted-foreground">
-                  Payment Due: <span className="font-semibold text-foreground">{format(new Date(order.dueDate), "MMM dd, yyyy")}</span>
+                  Payment Due: <span className="font-semibold text-foreground">{dueDayInWords(order.dueDate, "MMM dd, yyyy")}</span>
                 </div>
               )}
             </div>

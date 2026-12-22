@@ -20,7 +20,7 @@ import { Eye, CalendarIcon, FileText, ArrowUpDown, Loader2, ChevronRight, Chevro
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { DeletedOrdersPanel, DeletedInvoiceNotice, DeletedOrdersUnread, DELETED_ORDERS_KEY, searchKey } from "@/components/wholesale/deleted-orders";
 import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
-import { CustomerFilter, filterCustomers, useCustomerFilter } from "@/components/customers/customer-filter";
+import { CUSTOMER_STORES_KEY, CustomerFilter, filterCustomers, useCustomerFilter, type CustomerStoreNames } from "@/components/customers/customer-filter";
 import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -185,9 +185,12 @@ export default function WholesaleOrders() {
       + deletedOrders.filter(d => d.customerId !== customerId && deletedMatches(d)).length
     : 0;
   const who = (customerId && customerNames.get(customerId)) || 'this customer';
-  // Each customer with how many orders are theirs and the stores they order for, which
-  // is what the filter suggests from.
-  const filterChoices = filterCustomers(customers, orders);
+  // Each customer with how many orders are theirs and their stores, which is what the
+  // filter suggests from. The stores are every store the customer has, so a store with
+  // no orders in this list still finds its customer; until that list has loaded, or if
+  // it can't be read, the stores on the rows still work.
+  const { data: storeNames } = useQuery<CustomerStoreNames>({ queryKey: CUSTOMER_STORES_KEY });
+  const filterChoices = filterCustomers(customers, orders, storeNames?.stores);
   const narrowed = !!query || !!customerId;
 
   const { data: unitTypes = [] } = useQuery<(WholesaleUnitType & { flavors?: Flavor[] })[]>({

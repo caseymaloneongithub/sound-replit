@@ -21,8 +21,7 @@
  *
  * Everything that reads or writes this goes through here and server/retail-deliveries.ts.
  */
-import { formatInTimeZone } from "date-fns-tz";
-import { PICKUP_POLICY } from "./pickup-policy";
+import { pickedDay, ymdInWords } from "./picked-day";
 
 export const RETAIL_DELIVERY = "delivery" as const;
 
@@ -100,22 +99,15 @@ export function sameDeliveryPlace(a: Partial<DeliveryAddress>, b: Partial<Delive
  * (00:00 UTC). All of those are on the hour between 00:00 and 10:00 UTC of the day meant,
  * so such a value is read as its UTC date: read in Pacific time, a day picked in Arizona
  * is the evening before. Anything else carries a time of day and is read in Pacific
- * time. The sales export's rule (pickedDay in server/sales-export.ts).
+ * time. The one rule for every picked day on the site (shared/picked-day.ts).
  */
 export function retailScheduledDay(pickupDate: Date | string | null | undefined): string | null {
-  if (!pickupDate) return null;
-  const at = new Date(pickupDate);
-  if (Number.isNaN(at.getTime())) return null;
-  const onTheHour = at.getUTCMinutes() === 0 && at.getUTCSeconds() === 0 && at.getUTCMilliseconds() === 0;
-  return onTheHour && at.getUTCHours() <= 10
-    ? at.toISOString().slice(0, 10)
-    : formatInTimeZone(at, PICKUP_POLICY.timezone, "yyyy-MM-dd");
+  return pickedDay(pickupDate);
 }
 
 /** A YYYY-MM-DD day in words ("Wed, Dec 23"). Read at noon UTC, so no time zone moves it. */
 export function dayInWords(ymd: string, pattern = "EEE, MMM d"): string {
-  const at = new Date(`${ymd}T12:00:00Z`);
-  return Number.isNaN(at.getTime()) ? ymd : formatInTimeZone(at, "UTC", pattern);
+  return ymdInWords(ymd, pattern);
 }
 
 /** The statuses an order can be put on a delivery day in: open, whatever its step. */
