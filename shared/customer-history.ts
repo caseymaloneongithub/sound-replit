@@ -225,9 +225,22 @@ export type WholesaleCustomerHistory = {
 /** 'paid' | 'partly_paid' | 'unpaid', or null for a cancelled order with nothing kept. */
 export type RetailPaymentState = "paid" | "partly_paid" | "unpaid" | null;
 
-/** Whether a retail order is paid: the same rule as the nightly sales export. */
-export function retailPaymentState(status: string, paid: number, owed: number): RetailPaymentState {
-  if (status === "cancelled" && paid <= 0) return null;
+/**
+ * Whether a retail order is paid: one rule, for the customer's page and for the nightly
+ * sales export (server/sales-export.ts). Retail is paid at checkout, so anything else is
+ * the exception: an order entered by staff, or one edited after it was paid.
+ *
+ * It goes by the order's own books, `paid` against `owed`: a refund made in the Stripe
+ * dashboard leaves the books alone and is not money owed again, so the order stays paid.
+ *
+ * A cancelled order with nothing kept has no payment state at all, and that one question
+ * is asked of `kept`, what is left once the refunds made in Stripe are taken off. A
+ * cancellation's refund leaves on the books exactly what had gone back that way before it
+ * (cancellationRefundMade, server/refund-failures.ts), so by the books alone an order
+ * with nothing left of its payment read as partly paid (2026-12-22).
+ */
+export function retailPaymentState(status: string, paid: number, owed: number, kept: number): RetailPaymentState {
+  if (status === "cancelled" && kept <= 0) return null;
   if (paid >= owed - 0.005) return "paid";
   return paid > 0 ? "partly_paid" : "unpaid";
 }

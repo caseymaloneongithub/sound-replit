@@ -354,6 +354,7 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
     // A refund made in the Stripe dashboard leaves the order's books alone, so `paid` goes
     // on counting it. What is kept takes it off (review, 2026-12-22).
     const refundedOutside = refundedOutsideBooks(o, refundsByOrder.get(o.id) ?? []);
+    const kept = money(Math.max(0, paid - refundedOutside));
     const shipped = o.fulfillmentMethod === "ship";
     const delivery = o.fulfillmentMethod === RETAIL_DELIVERY;
     const { how, detail } = paidHowOf(o);
@@ -375,8 +376,9 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
       owed,
       paid,
       refundedOutside,
-      kept: money(Math.max(0, paid - refundedOutside)),
-      paymentState: retailPaymentState(o.status, paid, owed),
+      kept,
+      // By the books, but for a cancelled order with nothing kept: see retailPaymentState.
+      paymentState: retailPaymentState(o.status, paid, owed, kept),
       paidHow: how,
       paidDetail: detail,
       pickupDay: shipped ? null : pickedDay(o.pickupDate),

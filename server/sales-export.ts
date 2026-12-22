@@ -25,6 +25,7 @@ import {
   products as earlierProducts,
   retailOrderItems,
   retailOrderItemsV2,
+  retailOrderRefunds,
   retailOrders,
   retailProductFlavors,
   retailProducts,
@@ -38,11 +39,13 @@ import {
   wholesaleUnitTypeFlavors,
   wholesaleUnitTypes,
 } from "@shared/schema";
+import { retailPaymentState } from "@shared/customer-history";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { pickedDay as sharedPickedDay } from "@shared/picked-day";
 import { frequencyToDays } from "@shared/subscription-frequency";
 import { db } from "./db";
 import { resolveUnitPrice } from "./billing-cron";
+import { refundedOutsideBooks } from "./keg-deposits";
 import { amountOwed, effectiveAmountPaid } from "./retail-order-edits";
 
 const TZ = PICKUP_POLICY.timezone;
@@ -168,6 +171,12 @@ async function readSite() {
         })
         .from(retailOrders)
         .where(isNull(retailOrders.deletedAt));
+      // Every refund recorded on a retail order, in one read. The ones made in Stripe
+      // outside the app are not in an order's paid amount and come off it in orderRows;
+      // the other kinds say whether a keg deposit went back by one of those.
+      const refunds = await tx
+        .select({ orderId: retailOrderRefunds.orderId, kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount })
+        .from(retailOrderRefunds);
       const retailLines = await tx
         .select({
           id: retailOrderItemsV2.id,
@@ -278,7 +287,7 @@ async function readSite() {
         .from(wholesaleUnitTypes);
       const unitTypeFlavors = await tx.select({ unitTypeId: wholesaleUnitTypeFlavors.unitTypeId, flavorId: wholesaleUnitTypeFlavors.flavorId }).from(wholesaleUnitTypeFlavors);
       const flavorRows = await tx.select({ id: flavors.id, name: flavors.name, isActive: flavors.isActive, displayOrder: flavors.displayOrder }).from(flavors);
-      return { retail, retailLines, legacyLines, legacyProducts, legacyTypes, wholesale, wholesaleLines, adjustments, customers, locations, subs, subItems, products, productFlavors, unitTypes, unitTypeFlavors, flavorRows };
+      return { retail, refunds, retailLines, legacyLines, legacyProducts, legacyTypes, wholesale, wholesaleLines, adjustments, customers, locations, subs, subItems, products, productFlavors, unitTypes, unitTypeFlavors, flavorRows };
     },
     { accessMode: "read only", isolationLevel: "repeatable read" },
   );
@@ -354,17 +363,6 @@ function spread(order: Omit<OrderLine, "lineCount" | "lineNumber" | "productId" 
   return sorted.map((l, i) => ({ ...order, lineCount: sorted.length, lineNumber: i + 1, ...l, lineTotal: money(l.quantity * l.unitPrice) }));
 }
 
-/**
- * Whether a retail order is paid. Retail is paid at checkout, so anything else is the
- * exception: an order entered by staff, or one edited after it was paid. A cancelled
- * order with nothing kept has no payment state at all.
- */
-function retailPaymentState(status: string, paid: number, owed: number): string | null {
-  if (status === "cancelled" && paid <= 0) return null;
-  if (paid >= owed - 0.005) return "paid";
-  return paid > 0 ? "partly_paid" : "unpaid";
-}
-
 /** The name a retail product is sold under: its own name, or its unit when it has none. */
 const retailProductName = (p: Site["products"][number]) => p.productName?.trim() || p.unitType;
 
@@ -418,11 +416,20 @@ function orderRows(site: Site, subscriptionOf: (order: Site["retail"][number]) =
   const retailLines = groupBy(site.retailLines, (l) => l.orderId);
   const wholesaleLines = groupBy(site.wholesaleLines, (l) => l.orderId);
   const adjustments = groupBy(site.adjustments, (a) => a.orderId);
+  const refunds = groupBy(site.refunds, (r) => r.orderId);
   const rows: OrderLine[] = [];
 
   for (const o of site.retail) {
     const owed = amountOwed(o);
+    // What the order's own books say it has been paid, less the refunds the site made.
     const paid = money(effectiveAmountPaid(o));
+    // A refund made in the Stripe dashboard leaves those books alone (it may be a goodwill
+    // credit as easily as a cancellation: server/refund-notices.ts), so they go on counting
+    // money that has gone back. `amount_paid` is what is kept, the figure the customer's
+    // page adds up (2026-12-22: $100 paid with $40 refunded in Stripe was exported as $100
+    // paid, under a guide that calls the column net of refunds). Whether the order is paid
+    // still goes by the books: such a refund is not money owed again.
+    const kept = money(Math.max(0, paid - refundedOutsideBooks(o, refunds.get(o.id) ?? [])));
     const lines = (retailLines.get(o.id) ?? []).map((l): Line => {
       const p = product.get(l.retailProductId);
       const flavorId = l.selectedFlavorId ?? p?.flavorId ?? null;
@@ -466,8 +473,8 @@ function orderRows(site: Site, subscriptionOf: (order: Site["retail"][number]) =
           // A coupon code's discount (2026-12-07) comes off the order, so it is a credit here.
           adjustments: money(-num(o.discountAmount)),
           total: num(o.totalAmount),
-          amountPaid: paid,
-          paymentState: retailPaymentState(o.status, paid, owed),
+          amountPaid: kept,
+          paymentState: retailPaymentState(o.status, paid, owed, kept),
           dueDay: null,
           paidDay: null,
         },
@@ -622,11 +629,18 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
       { name: "order_shipping", kind: "dollars", about: "Shipping charged to the customer: carrier and packaging. Retail orders that ship only.", get: (r) => r.shipping },
       { name: "order_adjustments", kind: "dollars", about: "Wholesale: fees and credits added to the invoice, such as a pallet fee or a credit for a damaged case. Retail: a coupon code's discount, as a negative amount. Negative for a net credit.", get: (r) => r.adjustments },
       { name: "order_total", kind: "dollars", about: "What the order comes to, all in.", get: (r) => r.total },
-      { name: "amount_paid", kind: "dollars", about: "What has been paid so far. Retail: net of refunds, and a returned keg deposit no longer counts. Wholesale: the invoice total once it is paid, 0 until then.", get: (r) => r.amountPaid },
+      {
+        name: "amount_paid",
+        kind: "dollars",
+        about:
+          "What has been paid so far and kept. Retail: refunds are taken off, those made directly in Stripe as well as the site's own (one made in Stripe counts once it has gone through), and a returned keg deposit no longer counts. So it can be less than the order comes to on an order whose `payment_state` is `paid`. Wholesale: the invoice total once it is paid, 0 until then.",
+        get: (r) => r.amountPaid,
+      },
       {
         name: "payment_state",
         kind: "text",
-        about: "Whether the order is paid. Blank for a cancelled order on which nothing was kept.",
+        about:
+          "Whether the order is paid. Retail: a refund made directly in Stripe does not change it, since it can be a goodwill credit and is not money owed again. An order paid in full stays `paid`, and `amount_paid` shows what was kept. Blank for a cancelled order on which nothing was kept.",
         values: [
           ["paid", "paid in full"],
           ["partly_paid", "retail: something is still owed after an edit to the order"],
@@ -844,7 +858,7 @@ function subscriptionsTable(rows: SubscriptionRow[]): Table<SubscriptionRow> {
       { name: "orders_count", kind: "whole number", about: "How many orders it has produced, the first one included, cancelled ones left out. Counts the orders in orders.csv that carry this `subscription_id`.", get: (r) => r.ordersCount },
       { name: "first_order_date", kind: "date", about: "The day of its first order on this site. Blank if it has none yet.", get: (r) => r.firstOrderDay },
       { name: "last_order_date", kind: "date", about: "The day of its most recent order: the last renewal that went through.", get: (r) => r.lastOrderDay },
-      { name: "paid_to_date", kind: "dollars", about: "What those orders brought in: the sum of their `amount_paid`, tax included.", get: (r) => r.paidToDate },
+      { name: "paid_to_date", kind: "dollars", about: "What those orders brought in, refunds taken off: the sum of their `amount_paid`, tax included.", get: (r) => r.paidToDate },
     ],
   };
 }
@@ -1055,7 +1069,7 @@ function guide(generatedAt: Date, orders: Table<OrderLine>, subscriptions: Table
     "## Common questions",
     "",
     "- **Sales in a period:** in orders.csv, keep rows where `counts_as_sale` is true and `order_date` is in the period, and sum `line_total`. That is product sales before tax, deposits, shipping and invoice adjustments, retail coupon discounts included. Split by `channel` for retail against wholesale.",
-    "- **Billed and received, all in:** keep rows where `line_number` is 1 and `counts_as_sale` is true, and sum `order_total` for what was billed or `amount_paid` for what has come in.",
+    "- **Billed and received, all in:** keep rows where `line_number` is 1 and `counts_as_sale` is true, and sum `order_total` for what was billed or `amount_paid` for what has come in, refunds already taken off.",
     "- **Units by flavor or package:** sum `quantity` by `flavor` and `container`, where `counts_as_sale` is true.",
     "- **Biggest wholesale accounts:** `channel` = `wholesale`, sum `line_total` by `customer_name`.",
     "- **Open wholesale invoices:** `channel` = `wholesale`, `line_number` = 1, `payment_state` not `paid`. Overdue when `due_date` is before today.",
@@ -1071,6 +1085,7 @@ function guide(generatedAt: Date, orders: Table<OrderLine>, subscriptions: Table
     "",
     "- Customers' personal details, as above.",
     "- Orders that staff deleted, and retail carts that were never checked out.",
+    "- Refunds as rows of their own. A retail refund is seen only in a lower `amount_paid`.",
     "- Costs, inventory, production and anything else that is not a sale.",
     "- Any sale that never went through the website.",
     "",
