@@ -326,7 +326,7 @@ export const opsEvents = pgTable("ops_events", {
 export const retailOrderRefunds = pgTable("retail_order_refunds", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => retailOrders.id),
-  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts) | 'cancellation' (the refund made by cancelling an order: 'done' once Stripe accepts it, 'failed' if Stripe fails it, never pending; server/refund-failures.ts) | 'paid_back' (a cancelled order's money recorded as paid back to the customer outside Stripe: no refund, always 'done'; server/cancelled-order-money.ts)
+  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts) | 'cancellation' (the refund made by cancelling an order: 'done' once Stripe accepts it, 'failed' if Stripe fails it, never pending; server/refund-failures.ts) | 'paid_back' (a cancelled order's money recorded as paid back to the customer outside Stripe: no refund, always 'done'; server/cancelled-order-money.ts) | 'overpayment_paid_back' (the same for what an order that isn't cancelled shows as overpaid)
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
   idempotencyKey: text("idempotency_key").notNull().unique(),
   stripeRefundId: text("stripe_refund_id"),

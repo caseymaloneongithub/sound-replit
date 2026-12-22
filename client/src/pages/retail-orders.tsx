@@ -63,7 +63,19 @@ interface RetailOrderWithItems extends RetailOrder {
    * not been refunded or paid back since (server/cancelled-order-money.ts).
    */
   notRefunded?: string;
+  /**
+   * On an order that reads Overpaid only, and only when there is some: what Stripe shows
+   * refunded on it outside the app, which the order's paid amount has not taken in. Shown
+   * where money is recorded as paid back, so that refund isn't recorded a second time.
+   */
+  refundedInStripe?: string;
 }
+
+/** What an order that isn't cancelled shows as overpaid: what it has been paid, less what it owes. */
+const overpaidOn = (o: RetailOrderWithItems) =>
+  Math.max(0, Number((Number(o.amountPaid ?? 0) - Number(o.amountOwed ?? o.totalAmount)).toFixed(2)));
+/** What can be recorded as paid back on an order: a cancelled order's money still held, or what any other shows as overpaid. */
+const canBePaidBack = (o: RetailOrderWithItems) => (o.status === 'cancelled' ? Number(o.notRefunded ?? 0) : overpaidOn(o));
 
 const isOpenStatus = (s: string) => s === 'pending' || s === 'ready_for_pickup' || s === 'packed';
 const invalidateOrders = () => queryClient.invalidateQueries({ predicate: q => String(q.queryKey[0]).startsWith('/api/retail/orders') });
@@ -148,7 +160,8 @@ export default function RetailOrders() {
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const [activeTab, setActiveTab] = useState('pending');
   const [expandedOrders, setExpandedOrders] = useState<Set<string>>(new Set());
-  // The cancelled order whose money is being recorded as paid back (RecordPaidBackDialog).
+  // The order whose money is being recorded as paid back outside Stripe: a cancelled order's
+  // payment, or what an open one shows as overpaid (RecordPaidBackDialog).
   const [payingBack, setPayingBack] = useState<RetailOrderWithItems | null>(null);
   const [tabPages, setTabPages] = useState<Record<string, number>>({
     pending: 1,
@@ -758,7 +771,7 @@ export default function RetailOrders() {
                                         <span>Total:</span>
                                         <span>${Number(order.totalAmount).toFixed(2)}</span>
                                       </div>
-                                      <PaymentBalance order={order} canRefund={isAdmin} />
+                                      <PaymentBalance order={order} canRefund={isAdmin} onRecordPaidBack={() => setPayingBack(order)} />
                                       {order.notRefunded && (
                                         <div className="pt-1 space-y-0.5" data-testid={`summary-not-refunded-${order.id}`}>
                                           <div className="flex justify-between font-medium text-cedar">
@@ -1305,6 +1318,12 @@ function AddItemRow({ orderId, products }: { orderId: string; products: EditorPr
  * a check (owner's task, 2026-12-22; server/cancelled-order-money.ts). It records what was
  * done and moves no money. A refund made in Stripe needs none of this: the site hears of it
  * from Stripe and takes it off by itself.
+ *
+ * The same for an order that isn't cancelled and reads Overpaid (owner, 2026-12-22): the
+ * difference after an edit, paid back another way because the card couldn't take the
+ * refund. There a refund made in Stripe is not taken off by itself, and must not be
+ * recorded here either: it would be counted twice. The dialog says so, with the amount
+ * where the order has one.
  */
 function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems | null; onClose: () => void }) {
   const { toast } = useToast();
@@ -1318,11 +1337,12 @@ function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems 
   useEffect(() => {
     if (!order) return;
     setShown(order);
-    setAmount(Number(order.notRefunded ?? 0).toFixed(2));
+    setAmount(canBePaidBack(order).toFixed(2));
     setKey(crypto.randomUUID());
   }, [order]);
   const o = order ?? shown;
-  const held = Number(o?.notRefunded ?? 0);
+  const cancelled = o?.status === 'cancelled';
+  const held = o ? canBePaidBack(o) : 0;
   const typed = amount.trim();
   const cents = /^\d+(\.\d{1,2})?$/.test(typed) ? Math.round(Number(typed) * 100) : NaN;
   const tooMuch = cents > Math.round(held * 100);
@@ -1350,13 +1370,17 @@ function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems 
             <DialogHeader>
               <DialogTitle>Record money paid back on #{o.orderNumber}</DialogTitle>
               <DialogDescription>
-                ${held.toFixed(2)} was taken for this cancelled order and has not been refunded.
+                {cancelled
+                  ? <>${held.toFixed(2)} was taken for this cancelled order and has not been refunded.</>
+                  : <>This order shows ${held.toFixed(2)} as overpaid: the customer paid more than it now comes to.</>}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-4 text-sm">
               <p>
-                Paid the customer back in cash, by check, or another way that didn't go through Stripe? Record it here.
-                Nothing is refunded and the customer gets no email.
+                {cancelled
+                  ? "Paid the customer back in cash, by check, or another way that didn't go through Stripe? Record it here."
+                  : "Paid the customer the difference in cash, by check, or another way that didn't go through Stripe? Record it here."}
+                {" "}Nothing is refunded and the customer gets no email.
               </p>
               <div className="space-y-1.5">
                 <Label htmlFor="paid-back-amount">Amount paid back</Label>
@@ -1374,13 +1398,24 @@ function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems 
                 </div>
                 {tooMuch && (
                   <p className="text-xs text-destructive" data-testid="text-paid-back-too-much">
-                    Only ${held.toFixed(2)} is still held on this order.
+                    Only ${held.toFixed(2)} is {cancelled ? "still held" : "overpaid"} on this order.
                   </p>
                 )}
               </div>
-              <p className="text-muted-foreground">
-                A refund made in Stripe doesn't need recording: the site takes it off by itself.
-              </p>
+              {cancelled ? (
+                <p className="text-muted-foreground">
+                  A refund made in Stripe doesn't need recording: the site takes it off by itself.
+                </p>
+              ) : o.refundedInStripe ? (
+                <p className="font-medium text-destructive" data-testid="text-paid-back-stripe-refund">
+                  Stripe shows ${Number(o.refundedInStripe).toFixed(2)} refunded on this order outside the app. Don't record that
+                  refund here: it would be counted twice. Record only money that went back another way.
+                </p>
+              ) : (
+                <p className="text-muted-foreground">
+                  Only for money that didn't go through Stripe. A refund made in Stripe is not recorded here.
+                </p>
+              )}
             </div>
             <DialogFooter>
               <Button variant="ghost" disabled={record.isPending} onClick={onClose} data-testid="button-cancel-paid-back">Cancel</Button>
@@ -1398,7 +1433,7 @@ function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems 
 /** Paid-so-far against the current total. After an edit on a paid order this
  *  is where the money question is answered: a balance the customer settles at
  *  pickup, or an overpayment staff refund with one explicit click. */
-function PaymentBalance({ order, canRefund }: { order: RetailOrderWithItems; canRefund: boolean }) {
+function PaymentBalance({ order, canRefund, onRecordPaidBack }: { order: RetailOrderWithItems; canRefund: boolean; onRecordPaidBack?: () => void }) {
   const { toast } = useToast();
   const paid = Number(order.amountPaid ?? 0);
   // Against what's owed (a returned deposit comes off both sides), not the raw total.
@@ -1466,6 +1501,24 @@ function PaymentBalance({ order, canRefund }: { order: RetailOrderWithItems; can
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+      )}
+      {/* The difference paid back another way, where the card can't take the refund (owner,
+          2026-12-22): recorded, no money moved. Also the only way for an order paid by a
+          Stripe invoice, which has no card payment here to refund. Recording it is money,
+          so an admin's. */}
+      {canRefund && onRecordPaidBack && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="w-full"
+          title="Record that this money went back to the customer outside Stripe"
+          disabled={refundMutation.isPending}
+          onClick={onRecordPaidBack}
+          data-testid={`button-record-overpaid-paid-back-${order.id}`}
+        >
+          <HandCoins className="w-3.5 h-3.5 mr-1" />
+          Record as paid back
+        </Button>
       )}
     </div>
   );

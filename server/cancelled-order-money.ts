@@ -25,6 +25,13 @@
  *
  * An order cancelled before this was written has no stored figure and still reads as
  * nothing kept: the site can't tell whether it was refunded. The customer's page says so.
+ *
+ * The same record is kept for an order that isn't cancelled and reads Overpaid (owner,
+ * 2026-12-22): the difference after an edit, where the card couldn't take the refund and
+ * the customer was paid another way. Until then nothing could record that, and the order
+ * went on reading Overpaid for good. It is the off-Stripe twin of "Refund to card": up to
+ * what the order shows as overpaid, off the paid amount, with a row of its own kind
+ * ('overpayment_paid_back'). recordPaidBack does both.
  */
 import type { Express, RequestHandler } from "express";
 import { and, eq, inArray, isNull } from "drizzle-orm";
@@ -33,8 +40,8 @@ import { db } from "./db";
 import { retailOrders, retailOrderRefunds } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { recordEvent } from "./ops-events";
-import { effectiveAmountPaid, OrderEditError } from "./retail-order-edits";
-import { PAID_BACK_KIND, refundedOutsideBooks, type Op } from "./keg-deposits";
+import { effectiveAmountPaid, OrderEditError, overpaidAmount } from "./retail-order-edits";
+import { OVERPAYMENT_PAID_BACK_KIND, PAID_BACK_KIND, refundedOutsideBooks, type Op } from "./keg-deposits";
 
 const cents = (n: number) => Math.round(n * 100);
 const usd = (n: number) => `$${n.toFixed(2)}`;
@@ -100,25 +107,56 @@ export async function nothingLeftToRefund(orderId: string): Promise<void> {
   });
 }
 
+/**
+ * For "Record as paid back" on an order that reads Overpaid: what Stripe shows refunded on
+ * it outside the app that the order's books have not taken in. Such a refund leaves the
+ * order reading Overpaid (it may be a goodwill credit as easily as the difference, so staff
+ * decide: server/refund-notices.ts). Recorded as paid back as well, it would be counted
+ * twice: off what is kept, and again off a later cancellation's refund. The page says so
+ * before an admin records anything. Order id to amount, for the orders that have some.
+ */
+export async function refundedInStripeOnOverpaid(orders: Array<OrderMoney & { id: string }>): Promise<Map<string, number>> {
+  const overpaid = orders.filter((o) => o.status !== "cancelled" && overpaidAmount(o) > 0);
+  const refunded = new Map<string, number>();
+  if (overpaid.length === 0) return refunded;
+  const rows = await db
+    .select({ orderId: retailOrderRefunds.orderId, kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount })
+    .from(retailOrderRefunds)
+    .where(inArray(retailOrderRefunds.orderId, overpaid.map((o) => o.id)));
+  for (const o of overpaid) {
+    const outside = refundedOutsideBooks(o, rows.filter((r) => r.orderId === o.id));
+    if (outside > 0) refunded.set(o.id, outside);
+  }
+  return refunded;
+}
+
 export type PaidBack = {
   orderNumber: string;
   /** What was recorded. */
   amount: number;
-  /** What is still not refunded on the order afterwards. */
+  /** What is still not refunded on a cancelled order afterwards, or still overpaid on any other. */
   left: number;
+  /** The money was a cancelled order's payment. False: it was what an order showed as overpaid. */
+  cancelled: boolean;
   /** This request had been recorded already: nothing was written again. */
   already: boolean;
 };
 
 /**
- * Record that a cancelled order's money, or part of it, went back to the customer outside
- * Stripe: cash, a check, any way the site can't see. Nothing is refunded and nobody is
- * emailed. The paid amount comes down by it, and a 'paid_back' row keeps the day, the
- * amount and who recorded it, which the customer's page lists with the refunds.
+ * Record that money went back to the customer outside Stripe: cash, a check, any way the
+ * site can't see. Nothing is refunded and nobody is emailed. The order's paid amount comes
+ * down by it, and a row keeps the day, the amount and who recorded it, which the customer's
+ * page lists with the refunds. Two kinds of money can be recorded:
+ *
+ * - on a cancelled order, what was taken for it and is still held, or part of it
+ *   ('paid_back');
+ * - on any other order, what it shows as overpaid, or part of it
+ *   ('overpayment_paid_back'). That is the same figure "Refund to card" would send, read
+ *   under the same lock, so the two can't both hand one overpayment back.
  *
  * Under the order's lock. `key` is the page's own for this one request (a uuid made when
  * its dialog opens): asked twice, by a second click or a retry, it is recorded once.
- * `amount` null means all that is held.
+ * `amount` null means all of it.
  *
  * Refused while a refund is still on its way, the app's own or one made in Stripe: either
  * can still go through, and the customer would have the money twice.
@@ -136,21 +174,25 @@ export async function recordPaidBack(orderId: string, amount: number | null, key
       .select({ kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount, idempotencyKey: retailOrderRefunds.idempotencyKey })
       .from(retailOrderRefunds)
       .where(eq(retailOrderRefunds.orderId, orderId));
-    const held = notRefundedOnCancelled(order, ops);
+    const cancelled = order.status === "cancelled";
+    // What can be recorded: a cancelled order's money still held, or what any other order
+    // shows as overpaid.
+    const held = cancelled ? notRefundedOnCancelled(order, ops) : Math.max(0, overpaidAmount(order));
     const mine = ops.find((op) => op.idempotencyKey === idempotencyKey);
-    if (mine) return { orderNumber: order.orderNumber, amount: Number(mine.amount), left: held, already: true };
+    if (mine) return { orderNumber: order.orderNumber, amount: Number(mine.amount), left: held, cancelled: mine.kind === PAID_BACK_KIND, already: true };
 
-    if (order.status !== "cancelled") {
-      throw new OrderEditError(400, "That order isn't cancelled. Money paid back on an open order is a refund: use the order's own refund buttons.");
-    }
     if (ops.some((op) => op.status === "pending")) {
       throw new OrderEditError(409, "A refund is still on its way on this order, and it can still go through. Record this once that refund has gone through or failed.");
     }
-    if (held <= 0) throw new OrderEditError(409, "Nothing is recorded as still held on this order.");
+    if (held <= 0) {
+      throw new OrderEditError(409, cancelled
+        ? "Nothing is recorded as still held on this order."
+        : "Nothing shows as overpaid on this order, so there is nothing to record as paid back.");
+    }
     const paidBack = amount ?? held;
     if (!(paidBack > 0)) throw new OrderEditError(400, "Enter the amount that was paid back.");
     if (cents(paidBack) > cents(held)) {
-      throw new OrderEditError(400, `Only ${usd(held)} is still held on this order.`);
+      throw new OrderEditError(400, cancelled ? `Only ${usd(held)} is still held on this order.` : `Only ${usd(held)} is overpaid on this order.`);
     }
 
     const now = new Date();
@@ -158,7 +200,7 @@ export async function recordPaidBack(orderId: string, amount: number | null, key
       .insert(retailOrderRefunds)
       .values({
         orderId,
-        kind: PAID_BACK_KIND,
+        kind: cancelled ? PAID_BACK_KIND : OVERPAYMENT_PAID_BACK_KIND,
         amount: paidBack.toFixed(2),
         idempotencyKey,
         status: "done",
@@ -167,25 +209,32 @@ export async function recordPaidBack(orderId: string, amount: number | null, key
       })
       .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
       .returning({ id: retailOrderRefunds.id });
-    if (!written) return { orderNumber: order.orderNumber, amount: paidBack, left: held, already: true };
+    if (!written) return { orderNumber: order.orderNumber, amount: paidBack, left: held, cancelled, already: true };
 
     const day = now.toLocaleDateString("en-US", { timeZone: PICKUP_POLICY.timezone });
+    const note = cancelled
+      ? `${usd(paidBack)} recorded as paid back to the customer outside Stripe (${day})`
+      : `Overpayment of ${usd(paidBack)} recorded as paid back to the customer outside Stripe (${day})`;
     await tx
       .update(retailOrders)
       .set({
         amountPaid: (Math.max(0, cents(effectiveAmountPaid(order)) - cents(paidBack)) / 100).toFixed(2),
-        notes: `${order.notes ? order.notes + " — " : ""}${usd(paidBack)} recorded as paid back to the customer outside Stripe (${day})`,
+        notes: `${order.notes ? order.notes + " — " : ""}${note}`,
         updatedAt: now,
       })
       .where(eq(retailOrders.id, orderId));
-    return { orderNumber: order.orderNumber, amount: paidBack, left: (cents(held) - cents(paidBack)) / 100, already: false };
+    return { orderNumber: order.orderNumber, amount: paidBack, left: (cents(held) - cents(paidBack)) / 100, cancelled, already: false };
   });
   if (!done.already) {
     void recordEvent({
       severity: "info",
       kind: "refund.paid_back",
-      message: `${usd(done.amount)} on cancelled order ${done.orderNumber} recorded as paid back to the customer outside Stripe`,
-      detail: { byUserId, amount: done.amount, stillNotRefunded: done.left },
+      message: done.cancelled
+        ? `${usd(done.amount)} on cancelled order ${done.orderNumber} recorded as paid back to the customer outside Stripe`
+        : `Overpayment of ${usd(done.amount)} on order ${done.orderNumber} recorded as paid back to the customer outside Stripe`,
+      detail: done.cancelled
+        ? { byUserId, amount: done.amount, stillNotRefunded: done.left }
+        : { byUserId, amount: done.amount, overpayment: true, stillOverpaid: done.left },
       ref: { type: "retail_order", id: orderId },
     });
   }
@@ -195,7 +244,7 @@ export async function recordPaidBack(orderId: string, amount: number | null, key
 export function registerCancelledOrderMoneyRoutes(app: Express, deps: { isAuthenticated: RequestHandler; isAdmin: RequestHandler }) {
   const { isAuthenticated, isAdmin } = deps;
   const body = z.object({
-    // Dollars, to the cent. Left out: all that is held.
+    // Dollars, to the cent. Left out: all that is held, or all that is overpaid.
     amount: z.number().positive().max(100000).refine((n) => Math.abs(n * 100 - Math.round(n * 100)) < 1e-6).optional(),
     key: z.string().uuid(),
   });
@@ -207,16 +256,17 @@ export function registerCancelledOrderMoneyRoutes(app: Express, deps: { isAuthen
       if (!parsed.success) return res.status(400).json({ message: "Enter the amount that was paid back, in dollars and cents." });
       const actor = (req.originalUser || req.user)?.id ?? null;
       const done = await recordPaidBack(req.params.id, parsed.data.amount ?? null, parsed.data.key, actor);
+      const still = done.cancelled ? "still not refunded" : "still overpaid";
       res.json({
         success: true,
         ...done,
         message: done.left > 0
-          ? `${usd(done.amount)} recorded as paid back on #${done.orderNumber}. ${usd(done.left)} is still not refunded.`
+          ? `${usd(done.amount)} recorded as paid back on #${done.orderNumber}. ${usd(done.left)} is ${still}.`
           : `${usd(done.amount)} recorded as paid back on #${done.orderNumber}.`,
       });
     } catch (e: any) {
       if (e instanceof OrderEditError) return res.status(e.status).json({ message: e.message });
-      console.error("Cancelled order money: couldn't record it as paid back:", e);
+      console.error("Paid back outside Stripe: couldn't record it:", e);
       res.status(500).json({ message: "Couldn't record that. Nothing was changed: try again." });
     }
   });

@@ -36,7 +36,7 @@ import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFo
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
-import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund } from "./cancelled-order-money";
+import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund, refundedInStripeOnOverpaid } from "./cancelled-order-money";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
 import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
@@ -7195,6 +7195,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // card, a short Stripe balance) is followed up too (2026-12-10): the order is put
         // back as it stood, noted, and staff are alerted (server/refund-failures.ts). Each
         // of the two looks only at its own kind of refund, so both are asked.
+        //
+        // One of the app's own that Stripe is holding as pending on a short balance is said
+        // in Site Events from there as well, and again when it goes through (2026-12-22,
+        // server/refund-pending.ts).
         case 'refund.updated':
         case 'refund.failed': {
           const refund = event.data.object as Stripe.Refund;
@@ -11558,12 +11562,17 @@ If you have any questions, please don't hesitate to reach out!`,
       // since (owner's task, 2026-12-22; server/cancelled-order-money.ts). Sent only for
       // the orders that have some.
       const notRefunded = await notRefundedByOrder(orders);
+      // An order that reads Overpaid and has a refund made in Stripe outside the app, which
+      // its books haven't taken in: "Record as paid back" warns against recording that one
+      // (server/cancelled-order-money.ts). Sent only for the orders that have some.
+      const refundedInStripe = await refundedInStripeOnOverpaid(orders);
       const ordersWithItems = orders.map(order => ({
         ...order,
         amountPaid: effectiveAmountPaid(order).toFixed(2),
         // Total less any deposit already handed back — what the balance is against.
         amountOwed: amountOwed(order).toFixed(2),
         ...(notRefunded.has(order.id) ? { notRefunded: notRefunded.get(order.id)!.toFixed(2) } : {}),
+        ...(refundedInStripe.has(order.id) ? { refundedInStripe: refundedInStripe.get(order.id)!.toFixed(2) } : {}),
         items: itemsByOrderId[order.id] || [],
         lineCount: (itemsByOrderId[order.id]?.length ?? 0) + (legacyByOrder.get(order.id) ?? 0),
       }));
@@ -12151,6 +12160,13 @@ If you have any questions, please don't hesitate to reach out!`,
         }
         // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").
         void emailRetailRefund({ orderId: order.id, amount: refund.amount / 100, reason: 'cancelled', refundId: refund.id });
+        // Stripe accepted the refund and is holding it until the account's balance covers
+        // it. It is recorded and emailed as made all the same; staff hear in Site Events
+        // that the money hasn't gone yet (server/refund-pending.ts). Never fails the answer.
+        const { heldForBalance, refundHeldPending } = await import('./refund-pending');
+        if (heldForBalance(refund)) {
+          await refundHeldPending({ orderId: order.id, refundId: refund.id, kind: 'cancellation', amount: refund.amount / 100, customerEmailed: true });
+        }
 
         res.json({ 
           success: true, 

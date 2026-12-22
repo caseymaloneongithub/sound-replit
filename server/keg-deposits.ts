@@ -46,6 +46,14 @@ const CASH_KIND = "cash";
  * own readers here pass it by; handedBackOutsideStripe counts it.
  */
 export const PAID_BACK_KIND = "paid_back";
+/**
+ * The same record for an order that isn't cancelled: what it shows as overpaid (the
+ * difference after an edit) recorded as paid back to the customer outside Stripe, where the
+ * card couldn't take the refund (owner, 2026-12-22). Always 'done', never Stripe's. A kind
+ * of its own so the customer's page can say what the money was. Stripe still holds the whole
+ * charge afterwards, as with cash, so handedBackOutsideStripe counts it too.
+ */
+export const OVERPAYMENT_PAID_BACK_KIND = "overpayment_paid_back";
 
 const hasDeposit = and(isNull(retailOrders.deletedAt), gt(retailOrders.depositAmount, "0"));
 /** Still with the brewery: not returned, and not on a cancelled order (cancel-with-refund
@@ -316,11 +324,15 @@ export async function recordDepositHandedBack(orderId: string, how: HandBackWay,
  * (server/cancelled-order-money.ts). An admin can open a cancelled order again and cancel it
  * with a refund, and Stripe would be asked for money the customer already has. `paidBack`
  * is that part, so the answers can say what the money was.
+ *
+ * And an overpayment recorded as paid back outside Stripe on an order that was open
+ * (OVERPAYMENT_PAID_BACK_KIND): cancelled with a refund later, the order's charge is still
+ * whole at Stripe, and the customer already has that part of it. It is in `paidBack` too.
  */
 export type HandedBackOutsideStripe = {
   /** All of it: what a refund of "what is left of the charge" leaves out. */
   total: number;
-  /** The part that is a cancelled order's money recorded as paid back, not a keg deposit. */
+  /** The part that isn't a keg deposit: a cancelled order's money, or an overpayment, recorded as paid back. */
   paidBack: number;
 };
 export async function handedBackOutsideStripe(orderId: string): Promise<HandedBackOutsideStripe> {
@@ -336,7 +348,7 @@ export async function handedBackOutsideStripe(orderId: string): Promise<HandedBa
   const doneOf = (kind: string) => money(ops.filter((op) => op.kind === kind && op.status === "done").reduce((sum, op) => sum + Number(op.amount), 0));
   const cash = doneOf(CASH_KIND);
   const deposit = cash > 0 ? cash : order.depositRefundedAt && wayReturned(ops) === "other" ? money(Number(order.depositAmount ?? 0)) : 0;
-  const paidBack = doneOf(PAID_BACK_KIND);
+  const paidBack = money(doneOf(PAID_BACK_KIND) + doneOf(OVERPAYMENT_PAID_BACK_KIND));
   return { total: money(deposit + paidBack), paidBack };
 }
 

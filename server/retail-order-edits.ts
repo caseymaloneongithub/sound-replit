@@ -30,6 +30,7 @@ import { db } from "./db";
 import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds, retailProducts } from "@shared/schema";
 import { recordEvent, recordEventInTransaction } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
+import { heldForBalance, refundHeldPending } from "./refund-pending";
 import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
 import { RECORD_PAID_BACK, REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
@@ -292,15 +293,16 @@ export type RefundGateway = { refunds: { create: Stripe["refunds"]["create"]; li
 /** Stripe metadata key that ties a refund back to the operation that made it. */
 const OP_METADATA_KEY = "retail_refund_op";
 
-type StripeRefundSummary = { id: string; amount: number; created: number; status: string | null; failure_reason: string | null; metadata?: Record<string, string> | null };
+type StripeRefundSummary = { id: string; amount: number; created: number; status: string | null; failure_reason: string | null; pending_reason: string | null; metadata?: Record<string, string> | null };
 
 /**
  * A refund as settling needs it. `status` is Stripe's own, when Stripe was asked: null for
  * one read back from this database, which another call has already settled.
+ * `pending_reason` is why Stripe is holding one that is pending (server/refund-pending.ts).
  */
-type OpRefund = { id: string; status: string | null; failure_reason: string | null };
-const asOpRefund = (r: { id: string; status?: string | null; failure_reason?: string | null }): OpRefund =>
-  ({ id: r.id, status: r.status ?? null, failure_reason: r.failure_reason ?? null });
+type OpRefund = { id: string; status: string | null; failure_reason: string | null; pending_reason: string | null };
+const asOpRefund = (r: { id: string; status?: string | null; failure_reason?: string | null; pending_reason?: string | null }): OpRefund =>
+  ({ id: r.id, status: r.status ?? null, failure_reason: r.failure_reason ?? null, pending_reason: r.pending_reason ?? null });
 
 /** Every refund Stripe has against the charge. The list is the authoritative
  *  record — idempotency keys are only kept ~24 hours, so a key alone can't
@@ -310,7 +312,7 @@ async function listRefunds(stripe: RefundGateway, paymentIntentId: string): Prom
   let startingAfter: string | undefined;
   for (let page = 0; page < 10; page++) {
     const batch = await stripe.refunds.list({ payment_intent: paymentIntentId, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) });
-    out.push(...batch.data.map((r) => ({ id: r.id, amount: r.amount, created: r.created, status: r.status ?? null, failure_reason: r.failure_reason ?? null, metadata: r.metadata })));
+    out.push(...batch.data.map((r) => ({ id: r.id, amount: r.amount, created: r.created, status: r.status ?? null, failure_reason: r.failure_reason ?? null, pending_reason: r.pending_reason ?? null, metadata: r.metadata })));
     if (!batch.has_more || batch.data.length === 0) break;
     startingAfter = batch.data[batch.data.length - 1].id;
   }
@@ -360,7 +362,7 @@ async function findRefundForOp(stripe: RefundGateway, paymentIntentId: string, o
  *  two staff retrying the same stalled refund must end up sharing one. */
 async function refundAlreadyRecorded(op: OpRow): Promise<OpRefund | null> {
   const [row] = await db.select({ status: retailOrderRefunds.status, refundId: retailOrderRefunds.stripeRefundId }).from(retailOrderRefunds).where(eq(retailOrderRefunds.id, op.id));
-  return row?.status === "done" && row.refundId ? { id: row.refundId, status: null, failure_reason: null } : null;
+  return row?.status === "done" && row.refundId ? { id: row.refundId, status: null, failure_reason: null, pending_reason: null } : null;
 }
 
 /** The Node SDK reports an idempotency-key parameter mismatch as
@@ -619,6 +621,12 @@ export async function runRetailRefund(stripe: RefundGateway, orderId: string, ki
     // The customer hears about it (owner, 2026-12-04). Only the call that settled the
     // operation sends, so a refund is emailed once.
     void emailRetailRefund({ orderId, amount, reason: op.row.kind === "deposit" ? "deposit" : "overpayment", refundId });
+    // Stripe accepted the refund and is holding it until the account's balance covers it.
+    // It is recorded and emailed as made all the same (above); staff hear that the money
+    // hasn't gone yet (server/refund-pending.ts). Never fails the refund's answer.
+    if (heldForBalance(refund!)) {
+      await refundHeldPending({ orderId, refundId, kind: op.row.kind as RefundKind, amount, customerEmailed: true });
+    }
   }
 
   return { refundId, amount, kind: op.row.kind as RefundKind, reconciled: op.reconciled };
@@ -655,7 +663,8 @@ export function refundFailureAnswer(error: any, asked: RefundKind): { status: nu
         message: "Stripe won't send another refund to the card that paid this order, because an earlier refund to it failed. Nothing was refunded. " +
           (asked === "deposit"
             ? "Hand the deposit back another way, then record it under Keg Deposits with Record as handed back."
-            : "Pay the customer the difference another way. The app can't record that yet, so the order will go on showing as overpaid."),
+            // The page that asked is the order's own summary, where that button sits.
+            : "Pay the customer the difference another way. Then record it with Record as paid back, under the refund button: until then the order goes on showing as overpaid."),
       };
     }
     const said = String(error?.message ?? "").trim().replace(/\.+$/, "");

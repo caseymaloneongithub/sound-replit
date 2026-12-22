@@ -305,7 +305,7 @@ export type RetailRefund = {
   orderId: string;
   orderNumber: string;
   day: string;
-  /** 'overpayment' | 'deposit' | 'stripe' | 'cash' | 'cancellation' | 'paid_back' */
+  /** 'overpayment' | 'deposit' | 'stripe' | 'cash' | 'cancellation' | 'paid_back' | 'overpayment_paid_back' */
   kind: string;
   amount: number;
   /** 'pending' | 'done' | 'failed' */

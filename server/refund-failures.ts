@@ -18,7 +18,8 @@
  *   the order is undone under the same order lock: the amount goes back onto what the
  *   order has been paid, and a deposit is no longer stamped as returned. The order is then
  *   where it stood before the refund: a deposit held (Keg Deposits, where it can be handed
- *   back another way and recorded), or an overpayment. The operation's row is the exact
+ *   back another way and recorded), or an overpayment (the order's summary, where it can be
+ *   recorded as paid back another way). The operation's row is the exact
  *   record of what settling did, which is what makes undoing it safe. One that had not
  *   been settled yet changed nothing, so it is only closed as failed. Refunding the card
  *   again is not what the alert advises: in a test Stripe turned a second refund down at
@@ -44,6 +45,10 @@
  *
  * Not done here: the customer is not emailed that the refund failed (staff contact them,
  * the alert says so), and nothing is refunded again by itself.
+ *
+ * A refund that hasn't failed is also looked at from here, for one thing: whether Stripe is
+ * holding it as pending on a short balance, which Site Events then says, and later that it
+ * went through (heldOrSent; server/refund-pending.ts).
  */
 import type Stripe from "stripe";
 import { and, eq } from "drizzle-orm";
@@ -51,9 +56,10 @@ import { db } from "./db";
 import { refundedOutsideBooks } from "./keg-deposits";
 import { retailOrderRefunds, retailOrders } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
-import { RECORD_PAID_BACK } from "@shared/refund-wording";
+import { RECORD_OVERPAYMENT_PAID_BACK, RECORD_PAID_BACK } from "@shared/refund-wording";
 import { recordEventInTransaction } from "./ops-events";
 import { CANCEL_REFUND_METADATA_KEY, OPERATION_REFUND_METADATA_KEY } from "./refund-notices";
+import { heldForBalance, heldRefundWentThrough, refundHeldPending } from "./refund-pending";
 
 /**
  * A cancellation's refund on its order's record: 'done' from the moment Stripe accepts it,
@@ -133,10 +139,12 @@ function nextStep(o: { deposit: boolean; settled: boolean; cancelled: boolean; a
       ` ${cardAgain(o.reason)} hand the deposit back another way and record it there.` +
       balanceWasShort(o.reason);
   }
-  // Nothing in the app records a difference paid back outside Stripe, and the alert says so:
-  // the order goes on showing it as overpaid.
+  // Paid another way, the difference is on record only once an admin puts it there: until
+  // then the order goes on showing it as overpaid (recordPaidBack,
+  // server/cancelled-order-money.ts). Before 2026-12-22 nothing could record it, and the
+  // alert said so.
   return (o.settled ? ` The order shows the ${dollars(o.amount)} as overpaid again.` : ` The order still shows the ${dollars(o.amount)} as overpaid.`) +
-    ` ${cardAgain(o.reason)} pay the customer another way. The app can't record that yet, so the order will go on showing the ${dollars(o.amount)} as overpaid.` +
+    ` ${cardAgain(o.reason)} pay the customer another way. ${RECORD_OVERPAYMENT_PAID_BACK}` +
     balanceWasShort(o.reason);
 }
 
@@ -165,11 +173,76 @@ export async function followUpAppRefund(refund: Stripe.Refund): Promise<RefundFo
         console.log(`[REFUND] cancellation refund ${refund.id} of ${dollars(refund.amount / 100)} put on its order's record from Stripe's notice`);
       }
     }
+    await heldOrSent(refund, operationId, cancelledOrderId);
     return "nothing";
   }
   if (operationId) return operationRefundFailed(operationId, refund);
   if (cancelledOrderId) return cancellationRefundFailed(cancelledOrderId, refund);
   return "nothing";
+}
+
+/**
+ * One of the app's refunds that stands, as Stripe reports it. Two things are said in Site
+ * Events from here (server/refund-pending.ts), and nothing else is done:
+ *
+ * - Stripe is holding it as pending because the account's balance doesn't cover it. Said
+ *   only of a refund the books already show as made, which is what the notice says of it:
+ *   a settled operation with this refund, or a cancellation's row. The call that made the
+ *   refund says it too, from Stripe's own answer; whichever is first writes it. An operation
+ *   still being settled is left to that call.
+ * - A refund that was held has gone through.
+ *
+ * Never throws: Stripe's event is answered whether or not this could be written.
+ */
+async function heldOrSent(refund: Stripe.Refund, operationId: string | undefined, cancelledOrderId: string | undefined): Promise<void> {
+  try {
+    if (refund.status === "succeeded") {
+      await heldRefundWentThrough(refund);
+      return;
+    }
+    if (!heldForBalance(refund)) return;
+    if (operationId) {
+      const [op] = await db
+        .select({
+          orderId: retailOrderRefunds.orderId,
+          kind: retailOrderRefunds.kind,
+          status: retailOrderRefunds.status,
+          amount: retailOrderRefunds.amount,
+          stripeRefundId: retailOrderRefunds.stripeRefundId,
+        })
+        .from(retailOrderRefunds)
+        .where(eq(retailOrderRefunds.id, operationId));
+      if (!op || op.status !== "done" || op.stripeRefundId !== refund.id) return;
+      if (op.kind !== "deposit" && op.kind !== "overpayment") return;
+      // The call that settled it emailed the customer.
+      await refundHeldPending({ orderId: op.orderId, refundId: refund.id, kind: op.kind, amount: Number(op.amount), customerEmailed: true });
+      return;
+    }
+    if (cancelledOrderId) {
+      const [row] = await db
+        .select({ amount: retailOrderRefunds.amount, createdByUserId: retailOrderRefunds.createdByUserId })
+        .from(retailOrderRefunds)
+        .where(and(
+          eq(retailOrderRefunds.orderId, cancelledOrderId),
+          eq(retailOrderRefunds.kind, CANCELLATION_KIND),
+          eq(retailOrderRefunds.stripeRefundId, refund.id),
+          eq(retailOrderRefunds.status, "done"),
+        ));
+      if (!row) return;
+      // The cancel route emails the customer once it has Stripe's answer, and puts its
+      // admin's name on the row. A row written from Stripe's notice alone has no name yet,
+      // and nothing says the customer was emailed.
+      await refundHeldPending({
+        orderId: cancelledOrderId,
+        refundId: refund.id,
+        kind: "cancellation",
+        amount: Number(row.amount),
+        customerEmailed: !!row.createdByUserId,
+      });
+    }
+  } catch (e: any) {
+    console.error(`[REFUND] Stripe's word on refund ${refund.id} (${refund.status}) couldn't be checked for a hold: ${e?.message}`);
+  }
 }
 
 type Outcome = { result: RefundFollowUp; afterCommit?: () => void };

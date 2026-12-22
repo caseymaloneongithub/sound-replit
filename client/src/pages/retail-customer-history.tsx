@@ -88,6 +88,7 @@ const REFUND_KINDS: Record<string, string> = {
   stripe: "Refund made in Stripe",
   cancellation: "Cancelled order refunded",
   paid_back: "Cancelled order paid back outside Stripe",
+  overpayment_paid_back: "Overpayment paid back outside Stripe",
 };
 const REFUND_STATUS: Record<string, { label: string; cls: string }> = {
   done: { label: "Done", cls: GOOD },

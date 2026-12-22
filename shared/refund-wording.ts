@@ -19,3 +19,12 @@ export const REFUND_NOT_CONFIRMED =
  * is only on record once an admin puts it there (server/cancelled-order-money.ts).
  */
 export const RECORD_PAID_BACK = "Then record it on the order, under Retail Orders, Cancelled.";
+
+/**
+ * The same for an order that isn't cancelled, where the money is what the order shows as
+ * overpaid: the difference after an edit, which the card couldn't take back. The order goes
+ * on reading Overpaid until that is on record (recordPaidBack, server/cancelled-order-money.ts).
+ * It names no tab: the order may be open or fulfilled by then.
+ */
+export const RECORD_OVERPAYMENT_PAID_BACK =
+  "Then record it on the order: under Retail Orders, open the order and use Record as paid back, under Overpaid.";
