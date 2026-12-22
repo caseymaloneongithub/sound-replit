@@ -12,6 +12,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
+import { useStayCurrent } from "@/lib/page-build";
 import { mapsLink, type MapsLink } from "@/lib/maps-links";
 import {
   Navigation, Check, ChevronLeft, ChevronRight, Loader2, MapPinned, Undo2, LayoutDashboard, Route as RouteIcon,
@@ -70,6 +71,8 @@ interface DriverStop {
 
 interface DriverDay {
   date: string;
+  // The build of the pages the server is serving; null in development.
+  pageBuild?: string | null;
   route: {
     id: string;
     totalDistanceMeters: number | null;
@@ -86,6 +89,15 @@ interface DriverDay {
 
 /** A delivery that has been made: a wholesale order delivered, a retail order fulfilled. */
 const isDelivered = (s: DriverStop) => (s.type === "order" ? s.status === "delivered" : s.type === "retail" ? !!s.delivered : false);
+
+/**
+ * Why a tap did not go through. A request that never reached the server (a dead spot on
+ * the road) fails in the browser's own words, "Failed to fetch" or "Load failed", which
+ * tell a driver nothing. The day reloads once the signal is back and shows where the
+ * stop really stands.
+ */
+const tapError = (e: unknown, serverSaid: string) =>
+  e instanceof TypeError ? "No connection. Try again when you have signal." : serverSaid;
 
 const miles = (m: number) => `${(m / 1609.34).toFixed(1)} mi`;
 const minutes = (s: number) => {
@@ -154,7 +166,7 @@ export default function DriverMode() {
   // a delivery") — a stray tap must not move stock either way.
   const [confirming, setConfirming] = useState<{ stop: DriverStop; action: "delivered" | "undo" | "visited" | "unvisit" } | null>(null);
 
-  const { data: day, isLoading, isError, error } = useQuery<DriverDay>({
+  const { data: day, isLoading, isError, error, dataUpdatedAt } = useQuery<DriverDay>({
     queryKey: ["/api/driver/day", dateKey],
     // The office may re-optimize or re-schedule while the van is out.
     refetchInterval: 60_000,
@@ -184,7 +196,7 @@ export default function DriverMode() {
     },
     onError: (e: any, _vars, context) => {
       if (context?.before) queryClient.setQueryData(context.queryKey, context.before);
-      toast({ title: "Couldn't update the order", description: e.message, variant: "destructive" });
+      toast({ title: "Couldn't update the order", description: tapError(e, e.message), variant: "destructive" });
     },
     onSuccess: (data: any, { status }) => {
       const warnings: string[] = Array.isArray(data?.stockWarnings) ? data.stockWarnings : [];
@@ -226,7 +238,7 @@ export default function DriverMode() {
     },
     onError: (e: unknown, _vars, context) => {
       if (context?.before) queryClient.setQueryData(context.queryKey, context.before);
-      toast({ title: "Couldn't update the order", description: apiErrorMessage(e, "Try again in a moment."), variant: "destructive" });
+      toast({ title: "Couldn't update the order", description: tapError(e, apiErrorMessage(e, "Try again in a moment.")), variant: "destructive" });
     },
     onSuccess: (_data, { delivered }) => {
       toast({ title: delivered ? "Delivered" : "Delivery undone" });
@@ -263,7 +275,7 @@ export default function DriverMode() {
     },
     onError: (e: any, _vars, context) => {
       if (context?.before) queryClient.setQueryData(context.queryKey, context.before);
-      toast({ title: "Couldn't update the visit", description: e.message, variant: "destructive" });
+      toast({ title: "Couldn't update the visit", description: tapError(e, e.message), variant: "destructive" });
     },
     onSuccess: (_data, { visited }) => {
       toast({ title: visited ? "Visited" : "Visit undone" });
@@ -273,6 +285,15 @@ export default function DriverMode() {
       queryClient.invalidateQueries({ queryKey: ["/api/crm/leads"] });
     },
   });
+
+  // A page opened before a deploy runs the code it was loaded with: on 2026-12-22 that
+  // was a Driver Mode with no Delivered button on retail stops. It reloads itself when
+  // the server names a newer build, but not under a prompt or a save.
+  const outOfDate = useStayCurrent(
+    day?.pageBuild,
+    dataUpdatedAt,
+    !!confirming || setStatus.isPending || setRetailDelivered.isPending || setVisited.isPending,
+  );
 
   const stops = day?.stops ?? [];
   const stopDone = (s: DriverStop) =>
@@ -307,12 +328,27 @@ export default function DriverMode() {
       </header>
 
       <main className="px-3 py-3 space-y-3 max-w-xl mx-auto">
+        {outOfDate && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950 dark:border-amber-800 px-3 py-2 text-sm flex items-center justify-between gap-3" data-testid="notice-out-of-date">
+            <span>A newer version of this page is ready.</span>
+            <Button variant="outline" className="h-11 shrink-0" onClick={() => window.location.reload()} data-testid="button-reload-page">
+              Reload
+            </Button>
+          </div>
+        )}
         {isLoading ? (
           <div className="flex items-center gap-2 p-6 text-muted-foreground"><Loader2 className="w-4 h-4 animate-spin" /> Loading the day…</div>
-        ) : isError ? (
+        ) : isError && !day ? (
           <p className="p-6 text-destructive">Couldn't load the day: {(error as any)?.message}</p>
         ) : !day ? null : (
           <>
+            {/* A refresh that fails (a dead spot on the road) keeps the day as it was last
+                loaded: the addresses, the notes and what to unload are needed most there. */}
+            {isError && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950 dark:border-amber-800 px-3 py-2 text-sm" data-testid="notice-day-not-refreshed">
+                Couldn't refresh the day. Showing it as of {format(new Date(dataUpdatedAt), "h:mm a")}.
+              </div>
+            )}
             {/* Route line: what this list is and where it came from. */}
             <div className="rounded-lg border bg-card px-3 py-2 text-sm" data-testid="text-route-status">
               {day.route ? (

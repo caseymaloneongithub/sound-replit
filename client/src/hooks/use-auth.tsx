@@ -29,15 +29,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     isLoading,
   } = useQuery<User | null, Error>({
     queryKey: ["/api/user"],
+    // Only the server's own answer says that nobody is signed in. A request that could
+    // not be made or answered (a phone with no signal, the server restarting for a
+    // deploy) says nothing about the session, so it is thrown, and the query keeps the
+    // person it last knew. Answering null for it sent a signed-in driver from Driver
+    // Mode to the sign-in page whenever this request failed, and signing in again
+    // lands on the Orders Board (found 2026-12-22).
     queryFn: async () => {
-      try {
-        const res = await fetch("/api/user", { credentials: "include" });
-        if (res.status === 401) return null;
-        if (!res.ok) throw new Error("Failed to fetch user");
-        return await res.json();
-      } catch (error) {
-        return null;
-      }
+      const res = await fetch("/api/user", { credentials: "include" });
+      if (res.status === 401) return null;
+      if (!res.ok) throw new Error("Failed to fetch user");
+      return await res.json();
     },
   });
 

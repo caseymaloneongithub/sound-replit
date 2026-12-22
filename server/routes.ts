@@ -40,6 +40,7 @@ import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrd
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
 import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
+import { servedPageBuild } from "./page-build";
 import { RETAIL_DELIVERY, deliveryAddressFull } from "@shared/retail-delivery";
 import { breweryToday } from "@shared/material-health";
 import { dueDayInWords } from "@shared/invoice-due";
@@ -14911,6 +14912,9 @@ If you have any questions, please don't hesitate to reach out!`,
       const visits = stops.filter((s) => s.type === 'visit');
       res.json({
         date,
+        // Which build of the pages is current, so a Driver Mode left open across a deploy
+        // reloads itself rather than run the day on old code (shared/page-build.ts).
+        pageBuild: servedPageBuild(),
         route: route
           ? {
               id: route.id,
