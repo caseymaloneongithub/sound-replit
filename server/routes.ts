@@ -7174,7 +7174,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           // A refund made outside the app (the Stripe dashboard, or anything else with
           // the account's key) is recorded on its order and emailed to the customer.
           // The app's own refunds carry metadata and are skipped (server/refund-notices.ts),
-          // unless Stripe has failed one already: see refund.failed below.
+          // unless Stripe has failed one already: see refund.failed below. A cancellation's
+          // own refund is put on its order's record here if the cancel route hasn't done it
+          // (2026-12-22, server/refund-failures.ts): nobody is emailed for that.
           const refund = event.data.object as Stripe.Refund;
           const { recordOutsideRefund } = await import('./refund-notices');
           await recordOutsideRefund(refund);
@@ -12084,16 +12086,17 @@ If you have any questions, please don't hesitate to reach out!`,
         }
 
         console.log('[CANCEL ORDER] Refund created:', refund.id, 'for order:', order.orderNumber);
-        // An order edited before it was cancelled keeps what it was paid as a stored
-        // figure: bring it down now the money has gone back, or the customer's page and the
-        // sales export go on counting it as kept (review, 2026-12-22). The refund has been
-        // made whatever becomes of this, so a failure here is logged and never answered as
-        // an error.
+        // The refund goes on the order's record, where the customer's page lists it and
+        // counts it as handed back (owner's task, 2026-12-22: it was nowhere in the books).
+        // With it, an order edited before it was cancelled has the paid amount it keeps as
+        // a stored figure brought down, now the money has gone back (review, 2026-12-22).
+        // The refund has been made whatever becomes of this, so a failure here is logged and
+        // never answered as an error: Stripe's own notice of the refund writes it then.
         try {
           const { cancellationRefundMade } = await import('./refund-failures');
-          await cancellationRefundMade(order.id, refund.id);
+          await cancellationRefundMade(order.id, refund, req.user?.id ?? null);
         } catch (booksError: any) {
-          console.error('[CANCEL ORDER] Refund made, but the paid amount kept on', order.orderNumber, "couldn't be brought down:", booksError?.message);
+          console.error('[CANCEL ORDER] Refund made, but it could not be put on the record of', order.orderNumber, 'yet:', booksError?.message);
         }
         // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").
         void emailRetailRefund({ orderId: order.id, amount: refund.amount / 100, reason: 'cancelled', refundId: refund.id });

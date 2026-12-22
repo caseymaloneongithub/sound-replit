@@ -24,11 +24,13 @@
  *   again is not what the alert advises: in a test Stripe turned a second refund down at
  *   once (see cardAgain), which the refund routes report and which changes nothing.
  * - A cancellation's refund has no operation, and its order can't be un-cancelled (the
- *   stock went back on the shelf). The order is left cancelled. The failed refund is
- *   recorded as a 'cancellation' row, status 'failed', which also keeps it to once. An
- *   order edited before it was cancelled carries its paid amount as a stored figure, which
- *   the refund brought down when Stripe accepted it (cancellationRefundMade): the figure
- *   goes back up, since the money is held again.
+ *   stock went back on the shelf). The order is left cancelled. The refund has a row of
+ *   its own, kind 'cancellation', written as made when Stripe accepted it
+ *   (cancellationRefundMade): that row is marked failed, or written as failed where
+ *   Stripe's word that it failed got here first. A failed row stays failed, which also
+ *   keeps this to once. An order edited before it was cancelled carries its paid amount as
+ *   a stored figure, which the refund brought down when Stripe accepted it: the figure goes
+ *   back up, since the money is held again.
  *
  * Either way the order gets a note saying the customer wasn't refunded, and Site Events an
  * alert (kind refund.app_failed) saying what to do. The operation or row, the order and
@@ -44,7 +46,7 @@
  * the alert says so), and nothing is refunded again by itself.
  */
 import type Stripe from "stripe";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "./db";
 import { refundedOutsideBooks } from "./keg-deposits";
 import { retailOrderRefunds, retailOrders } from "@shared/schema";
@@ -52,8 +54,21 @@ import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { recordEventInTransaction } from "./ops-events";
 import { CANCEL_REFUND_METADATA_KEY, OPERATION_REFUND_METADATA_KEY } from "./refund-notices";
 
-/** The 'failed' row that records a cancellation's refund Stripe failed. Never pending, never done. */
+/**
+ * A cancellation's refund on its order's record: 'done' from the moment Stripe accepts it,
+ * 'failed' if Stripe fails it, then or later. Never pending. One row per Stripe refund.
+ *
+ * Until 2026-12-22 only a failed one had a row, so a refund that went through was nowhere
+ * in the books: the customer's page listed no refund for a cancelled order and left it out
+ * of what had been handed back (owner's task, that day).
+ */
 export const CANCELLATION_KIND = "cancellation";
+/**
+ * The row's key. Rows written before 2026-12-22 (failed ones only) carry
+ * `cancel-refund-failed:<refund>`, so a refund's row is looked for by Stripe's refund id,
+ * which both have.
+ */
+const cancellationKey = (refundId: string) => `cancel-refund:${refundId}`;
 
 export type RefundFollowUp =
   /** Not one of the app's refunds, or Stripe hasn't failed it: nothing to do. */
@@ -126,16 +141,30 @@ const paymentIntentOf = (refund: Pick<Stripe.Refund, "payment_intent">) =>
   typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id ?? null;
 
 /**
- * Stripe's word on a refund: refund.created, refund.updated or refund.failed. Does nothing
- * unless the refund is one of the app's own and Stripe has failed or canceled it. Safe to
- * call for every refund event, any number of times.
+ * Stripe's word on a refund: refund.created, refund.updated or refund.failed. Follows up
+ * one of the app's own that Stripe has failed or canceled. Safe to call for every refund
+ * event, any number of times.
+ *
+ * One thing is done for a refund that stands: a cancellation's refund is put on its order's
+ * record if it isn't there. The cancel-with-refund route writes it the moment Stripe
+ * answers, so this finds it written. It is for the times the route couldn't: Stripe's
+ * answer never reached it (the admin was told the refund wasn't confirmed), or the server
+ * stopped in between. Nobody is emailed from here: the route does that.
  */
 export async function followUpAppRefund(refund: Stripe.Refund): Promise<RefundFollowUp> {
-  if (!neverArrived(refund.status)) return "nothing";
   const metadata = refund.metadata ?? {};
   const operationId = metadata[OPERATION_REFUND_METADATA_KEY];
-  if (operationId) return operationRefundFailed(operationId, refund);
   const cancelledOrderId = metadata[CANCEL_REFUND_METADATA_KEY];
+  if (!neverArrived(refund.status)) {
+    if (!operationId && cancelledOrderId) {
+      const recorded = await cancellationRefundMade(cancelledOrderId, refund);
+      if (recorded === "recorded") {
+        console.log(`[REFUND] cancellation refund ${refund.id} of ${dollars(refund.amount / 100)} put on its order's record from Stripe's notice`);
+      }
+    }
+    return "nothing";
+  }
+  if (operationId) return operationRefundFailed(operationId, refund);
   if (cancelledOrderId) return cancellationRefundFailed(cancelledOrderId, refund);
   return "nothing";
 }
@@ -263,35 +292,91 @@ async function operationRefundFailed(operationId: string, refund: FailedRefund):
   return outcome.result;
 }
 
+export type CancellationRefundRecorded =
+  /** Not this database's to record: no such order here, or not cancelled, or on another payment. */
+  | "unknown"
+  /** On the order's record already, as made or as failed. */
+  | "already"
+  /** Written just now. */
+  | "recorded";
+
 /**
- * A cancellation's refund that Stripe has accepted: what the cancelled order's stored paid
- * amount says from then on (review, 2026-12-22).
+ * A cancellation's refund that Stripe has accepted goes on the order's record: a
+ * 'cancellation' row, 'done', with what went back to the card and Stripe's refund id. Once
+ * per refund, whoever gets here first: the cancel-with-refund route the moment Stripe
+ * answers it, or Stripe's own notice of the refund (followUpAppRefund). The row is what the
+ * customer's page lists under Refunds and counts as handed back.
  *
- * An order edited before it was cancelled carries what it has been paid as a stored
- * figure, and cancelling changed only its status: the customer's page and the sales export
- * went on counting the money as kept after it had gone back. The refund is everything left
- * of the payment, so all that stays on the books is what they never took in, a refund made
- * in Stripe outside the app, which readers take off themselves (refundedOutsideBooks). For
- * nearly every order that is nothing. An order never edited has no stored figure and reads
- * as nothing kept once cancelled; it is left alone.
+ * With the row goes what the cancelled order's stored paid amount says from then on (review,
+ * 2026-12-22). An order edited before it was cancelled carries what it has been paid as a
+ * stored figure, and cancelling changed only its status: the customer's page and the sales
+ * export went on counting the money as kept after it had gone back. The refund is everything
+ * left of the payment, so all that stays on the books is what they never took in, a refund
+ * made in Stripe outside the app, which readers take off themselves (refundedOutsideBooks).
+ * For nearly every order that is nothing. An order never edited has no stored figure and
+ * reads as nothing kept once cancelled; its figure is left alone.
  *
- * Set under the order's lock, and not at all once Stripe has failed this refund: the
- * figure has then been put back (cancellationRefundFailed), and the two can arrive in
- * either order.
+ * All under the order's lock, and nothing at all once the refund has a row: it has been
+ * recorded, or Stripe has failed it and the paid figure has been put back
+ * (cancellationRefundFailed). The two can arrive in either order.
+ *
+ * `byUserId` is the admin who cancelled the order, where the caller knows. Stripe's notice
+ * doesn't: if that wrote the row first, the route adds who it was.
  */
-export async function cancellationRefundMade(orderId: string, stripeRefundId: string): Promise<void> {
-  await db.transaction(async (tx) => {
+export async function cancellationRefundMade(
+  orderId: string,
+  refund: Pick<Stripe.Refund, "id" | "amount" | "payment_intent" | "created">,
+  byUserId: string | null = null,
+): Promise<CancellationRefundRecorded> {
+  return db.transaction(async (tx): Promise<CancellationRefundRecorded> => {
     const [order] = await tx.select().from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
-    if (!order || order.status !== "cancelled" || order.amountPaid == null) return;
+    // Another copy of the site (a test database) cancelled an order with this id, or the
+    // order here isn't cancelled, or was paid by a different payment: not this database's
+    // refund. The route cancels the order before it asks Stripe, so its own always passes.
+    if (!order || order.status !== "cancelled" || !order.stripePaymentIntentId || order.stripePaymentIntentId !== paymentIntentOf(refund)) {
+      return "unknown";
+    }
     const ops = await tx
-      .select({ kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount, stripeRefundId: retailOrderRefunds.stripeRefundId })
+      .select({
+        id: retailOrderRefunds.id,
+        kind: retailOrderRefunds.kind,
+        status: retailOrderRefunds.status,
+        amount: retailOrderRefunds.amount,
+        stripeRefundId: retailOrderRefunds.stripeRefundId,
+        createdByUserId: retailOrderRefunds.createdByUserId,
+      })
       .from(retailOrderRefunds)
       .where(eq(retailOrderRefunds.orderId, orderId));
-    if (ops.some((op) => op.kind === CANCELLATION_KIND && op.stripeRefundId === stripeRefundId)) return;
-    await tx
-      .update(retailOrders)
-      .set({ amountPaid: refundedOutsideBooks(order, ops).toFixed(2), updatedAt: new Date() })
-      .where(eq(retailOrders.id, orderId));
+    const row = ops.find((op) => op.kind === CANCELLATION_KIND && op.stripeRefundId === refund.id);
+    if (row) {
+      if (row.status === "done" && byUserId && !row.createdByUserId) {
+        await tx.update(retailOrderRefunds).set({ createdByUserId: byUserId }).where(eq(retailOrderRefunds.id, row.id));
+      }
+      return "already";
+    }
+    const [written] = await tx
+      .insert(retailOrderRefunds)
+      .values({
+        orderId: order.id,
+        kind: CANCELLATION_KIND,
+        amount: (refund.amount / 100).toFixed(2),
+        idempotencyKey: cancellationKey(refund.id),
+        stripeRefundId: refund.id,
+        status: "done",
+        createdByUserId: byUserId,
+        // The day Stripe made the refund: its notice can come long after.
+        completedAt: refund.created ? new Date(refund.created * 1000) : new Date(),
+      })
+      .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
+      .returning({ id: retailOrderRefunds.id });
+    if (!written) return "already";
+    if (order.amountPaid != null) {
+      await tx
+        .update(retailOrders)
+        .set({ amountPaid: refundedOutsideBooks(order, ops).toFixed(2), updatedAt: new Date() })
+        .where(eq(retailOrders.id, orderId));
+    }
+    return "recorded";
   });
 }
 
@@ -306,22 +391,38 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
     }
     const amount = refund.amount / 100;
     const now = new Date();
-    // Once per refund: the key is unique, and a second event waits on the order's lock
-    // above, then finds the row here.
-    const [recorded] = await tx
-      .insert(retailOrderRefunds)
-      .values({
-        orderId: order.id,
-        kind: CANCELLATION_KIND,
-        amount: amount.toFixed(2),
-        idempotencyKey: `cancel-refund-failed:${refund.id}`,
-        stripeRefundId: refund.id,
-        status: "failed",
-        completedAt: now,
-      })
-      .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
-      .returning({ id: retailOrderRefunds.id });
-    if (!recorded) return { result: "already" };
+    // The refund's row. It was written as made when Stripe accepted the refund
+    // (cancellationRefundMade) and becomes the failed one. With no row yet, Stripe's word
+    // that it failed got here first, and the row is written as failed. Once per refund
+    // either way: a failed row stays failed, and a second event waits on the order's lock
+    // above, then finds it so.
+    const [row] = await tx
+      .select({ id: retailOrderRefunds.id, status: retailOrderRefunds.status })
+      .from(retailOrderRefunds)
+      .where(and(
+        eq(retailOrderRefunds.orderId, order.id),
+        eq(retailOrderRefunds.kind, CANCELLATION_KIND),
+        eq(retailOrderRefunds.stripeRefundId, refund.id),
+      ));
+    if (row?.status === "failed") return { result: "already" };
+    if (row) {
+      await tx.update(retailOrderRefunds).set({ status: "failed", completedAt: now }).where(eq(retailOrderRefunds.id, row.id));
+    } else {
+      const [recorded] = await tx
+        .insert(retailOrderRefunds)
+        .values({
+          orderId: order.id,
+          kind: CANCELLATION_KIND,
+          amount: amount.toFixed(2),
+          idempotencyKey: cancellationKey(refund.id),
+          stripeRefundId: refund.id,
+          status: "failed",
+          completedAt: now,
+        })
+        .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
+        .returning({ id: retailOrderRefunds.id });
+      if (!recorded) return { result: "already" };
+    }
 
     const how = howItEnded(refund);
     // The money is held again. An order with a stored paid amount (one edited before it was
@@ -367,6 +468,8 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
         failureReason: refund.failure_reason ?? null,
         customerEmailed: emailed,
         undone: false,
+        // Whether the refund had been on the order's record as made.
+        wasRecordedAsMade: !!row,
         ...(o.atOnce ? { failedAtOnce: true } : {}),
       },
       ref: { type: "retail_order", id: order.id },

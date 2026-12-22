@@ -31,6 +31,13 @@ const shipped = (o: RetailHistoryOrder) => o.fulfillmentMethod === "ship";
 const delivery = (o: RetailHistoryOrder) => o.fulfillmentMethod === "delivery";
 const handedOver = (o: RetailHistoryOrder) => o.status === "fulfilled";
 const cancelled = (o: RetailHistoryOrder) => o.status === "cancelled";
+/** Paid by card through the site: at checkout, by a subscription, or a card on file. */
+const cardPaid = (o: RetailHistoryOrder) => o.paidHow === "checkout" || o.paidHow === "subscription" || o.paidHow === "card_on_file";
+/** "#12", "#12 and #15", "#12, #15 and #20". */
+const numbersInWords = (orders: RetailHistoryOrder[]) => {
+  const numbers = orders.map((o) => `#${o.orderNumber}`);
+  return numbers.length <= 1 ? numbers.join("") : `${numbers.slice(0, -1).join(", ")} and ${numbers[numbers.length - 1]}`;
+};
 
 /** Where an order stands. */
 function statusBadge(o: RetailHistoryOrder) {
@@ -193,6 +200,16 @@ export default function RetailCustomerHistoryPage() {
 
   // Payments: every order that took money, or was meant to.
   const payments = orders.filter((o) => !(cancelled(o) && o.paid <= 0 && o.paidHow !== "checkout" && o.paidHow !== "subscription" && o.paidHow !== "card_on_file"));
+
+  // Cancelled orders that were paid by card, read as nothing kept, and have no refund of
+  // any kind on record. A cancelled order's payment is taken as gone back, but the site
+  // only knows that where it made the refund itself or Stripe told it of one. These it
+  // can't vouch for: cancelled before a cancellation's refund was put on record
+  // (2026-12-22), or cancelled from the status box, which refunds nothing. The page says so
+  // under Refunds, where the refund would be looked for.
+  const noRefundOnRecord = orders.filter(
+    (o) => cancelled(o) && cardPaid(o) && o.kept <= 0.005 && !refunds.some((r) => r.orderId === o.id),
+  );
 
   return (
     <StaffLayout>
@@ -497,6 +514,13 @@ export default function RetailCustomerHistoryPage() {
                     </TableBody>
                   </Table>
                 </div>
+              )}
+              {noRefundOnRecord.length > 0 && (
+                <p className="mt-3 text-xs text-muted-foreground" data-testid="text-no-refund-on-record">
+                  {noRefundOnRecord.length === 1
+                    ? `Order ${numbersInWords(noRefundOnRecord)} was paid by card and later cancelled, and the site has no refund on record for it. It was cancelled before the site kept a record of these refunds, or cancelled without a refund: the payment in Stripe shows which.`
+                    : `Orders ${numbersInWords(noRefundOnRecord)} were paid by card and later cancelled, and the site has no refund on record for them. They were cancelled before the site kept a record of these refunds, or cancelled without a refund: the payments in Stripe show which.`}
+                </p>
               )}
             </div>
 
