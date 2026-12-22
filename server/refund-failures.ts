@@ -28,9 +28,9 @@
  *   its own, kind 'cancellation', written as made when Stripe accepted it
  *   (cancellationRefundMade): that row is marked failed, or written as failed where
  *   Stripe's word that it failed got here first. A failed row stays failed, which also
- *   keeps this to once. An order edited before it was cancelled carries its paid amount as
- *   a stored figure, which the refund brought down when Stripe accepted it: the figure goes
- *   back up, since the money is held again.
+ *   keeps this to once. The order's paid amount, written down when it was cancelled and
+ *   brought down when Stripe accepted the refund, goes back up, since the money is held
+ *   again: the order then reads as not refunded (server/cancelled-order-money.ts).
  *
  * Either way the order gets a note saying the customer wasn't refunded, and Site Events an
  * alert (kind refund.app_failed) saying what to do. The operation or row, the order and
@@ -51,6 +51,7 @@ import { db } from "./db";
 import { refundedOutsideBooks } from "./keg-deposits";
 import { retailOrderRefunds, retailOrders } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { RECORD_PAID_BACK } from "@shared/refund-wording";
 import { recordEventInTransaction } from "./ops-events";
 import { CANCEL_REFUND_METADATA_KEY, OPERATION_REFUND_METADATA_KEY } from "./refund-notices";
 
@@ -117,6 +118,8 @@ function payCancelledOrder(amount: number, reason: Reason, lead: string): string
   return (cardIsGone(reason)
     ? ` ${lead} and that card can't take a refund any more: pay the customer the ${dollars(amount)} another way.`
     : ` ${lead}, and the app can't refund it again: try the refund in the Stripe dashboard, and if Stripe refuses it, pay the customer the ${dollars(amount)} another way.`) +
+    // Until it is recorded the order reads as not refunded (server/cancelled-order-money.ts).
+    ` ${RECORD_PAID_BACK}` +
     balanceWasShort(reason);
 }
 
@@ -313,8 +316,9 @@ export type CancellationRefundRecorded =
  * export went on counting the money as kept after it had gone back. The refund is everything
  * left of the payment, so all that stays on the books is what they never took in, a refund
  * made in Stripe outside the app, which readers take off themselves (refundedOutsideBooks).
- * For nearly every order that is nothing. An order never edited has no stored figure and
- * reads as nothing kept once cancelled; its figure is left alone.
+ * For nearly every order that is nothing. Cancelling writes the figure down for every order
+ * paid through Stripe (2026-12-22: PAID_AS_CANCELLED in server/storage.ts). An order
+ * cancelled before that has none and reads as nothing kept; it is left alone.
  *
  * All under the order's lock, and nothing at all once the refund has a row: it has been
  * recorded, or Stripe has failed it and the paid figure has been put back
@@ -425,22 +429,25 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
     }
 
     const how = howItEnded(refund);
-    // The money is held again. An order with a stored paid amount (one edited before it was
-    // cancelled) had it brought down when Stripe accepted the refund: it goes back to what
-    // the refund carried, plus any refund made in Stripe that the books never took in. Set
-    // outright, not added on, so it is right whether or not the figure had been brought
-    // down yet: Stripe can fail a refund in its own answer, or by a webhook that gets here
-    // before the route has. An order never edited has no stored figure and is left alone.
-    const heldAgain = order.amountPaid == null
-      ? null
-      : amount + refundedOutsideBooks(order, await tx
-          .select({ kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount })
-          .from(retailOrderRefunds)
-          .where(eq(retailOrderRefunds.orderId, order.id)));
+    // The money is held again, and the order's paid amount says so: what the refund
+    // carried, plus any refund made in Stripe that the books never took in. Cancelling
+    // wrote the figure down and the refund brought it down when Stripe accepted it. Set
+    // outright here, not added on, so it is right whether or not it had been brought down
+    // yet: Stripe can fail a refund in its own answer, or by a webhook that gets here
+    // before the route has.
+    //
+    // An order cancelled before cancelling wrote the figure down (2026-12-22) has none and
+    // read as nothing kept. It gets one here the same way: it used to be left alone, and
+    // the customer's page listed the failed refund beside an order with nothing held
+    // (owner's task, 2026-12-22).
+    const heldAgain = amount + refundedOutsideBooks(order, await tx
+      .select({ kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount })
+      .from(retailOrderRefunds)
+      .where(eq(retailOrderRefunds.orderId, order.id)));
     await tx
       .update(retailOrders)
       .set({
-        ...(heldAgain != null ? { amountPaid: heldAgain.toFixed(2) } : {}),
+        amountPaid: heldAgain.toFixed(2),
         notes: `${order.notes ? order.notes + " — " : ""}Cancellation refund of ${dollars(amount)} ${how}; the customer wasn't refunded (${brewDay(now)})`,
         updatedAt: now,
       })

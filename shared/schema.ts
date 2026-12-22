@@ -326,7 +326,7 @@ export const opsEvents = pgTable("ops_events", {
 export const retailOrderRefunds = pgTable("retail_order_refunds", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orderId: varchar("order_id").notNull().references(() => retailOrders.id),
-  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts) | 'cancellation' (the refund made by cancelling an order: 'done' once Stripe accepts it, 'failed' if Stripe fails it, never pending; server/refund-failures.ts)
+  kind: text("kind").notNull(), // 'overpayment' | 'deposit' | 'stripe' (made in Stripe, outside the app) | 'cash' (a keg deposit handed back outside Stripe: no refund, always 'done'; server/keg-deposits.ts) | 'cancellation' (the refund made by cancelling an order: 'done' once Stripe accepts it, 'failed' if Stripe fails it, never pending; server/refund-failures.ts) | 'paid_back' (a cancelled order's money recorded as paid back to the customer outside Stripe: no refund, always 'done'; server/cancelled-order-money.ts)
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
   idempotencyKey: text("idempotency_key").notNull().unique(),
   stripeRefundId: text("stripe_refund_id"),
@@ -691,6 +691,8 @@ export const retailOrders = pgTable("retail_orders", {
   // editable orders). Null = never materialized: read it through
   // effectiveAmountPaid(), which infers "paid in full at the current total"
   // from the Stripe ids; the first edit pins the value before totals move.
+  // Cancelling pins it too (2026-12-22): a cancelled order reads what it was
+  // paid until a refund takes it off (server/cancelled-order-money.ts).
   amountPaid: decimal("amount_paid", { precision: 10, scale: 2 }),
   // A coupon code (owner, 2026-12-07; shared/retail-coupons.ts). `subtotal` stays at list
   // prices and `discountAmount` comes off it before tax; deposits and shipping are never

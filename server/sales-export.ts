@@ -633,7 +633,7 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
         name: "amount_paid",
         kind: "dollars",
         about:
-          "What has been paid so far and kept. Retail: refunds are taken off, those made directly in Stripe as well as the site's own (one made in Stripe counts once it has gone through), and a returned keg deposit no longer counts. So it can be less than the order comes to on an order whose `payment_state` is `paid`. Wholesale: the invoice total once it is paid, 0 until then.",
+          "What has been paid so far and kept. Retail: refunds are taken off, those made directly in Stripe as well as the site's own (one made in Stripe counts once it has gone through), and a returned keg deposit no longer counts. So it can be less than the order comes to on an order whose `payment_state` is `paid`. A cancelled order shows an amount only while money taken for it has not been refunded or paid back. Wholesale: the invoice total once it is paid, 0 until then.",
         get: (r) => r.amountPaid,
       },
       {

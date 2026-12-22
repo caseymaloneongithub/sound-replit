@@ -57,6 +57,9 @@ function paymentBadge(o: RetailHistoryOrder): { label: string; cls: string } {
     const where = delivery(o) ? "on delivery" : "at pickup";
     return handedOver(o) ? { label: `Paid ${where}`, cls: QUIET } : { label: `${dollars(o.owed - o.paid)} due ${where}`, cls: AMBER };
   }
+  // A cancelled order with money still here: taken, and not refunded or paid back since
+  // (2026-12-22; server/cancelled-order-money.ts). Retail Orders says the same of it.
+  if (cancelled(o) && o.kept > 0.005) return { label: `${dollars(o.kept)} not refunded`, cls: AMBER };
   // A refund made in the Stripe dashboard leaves the order's books alone, so it still
   // reads as paid: say where the money went.
   if (o.paymentState === "paid" && o.refundedOutside > 0.005) {
@@ -84,6 +87,7 @@ const REFUND_KINDS: Record<string, string> = {
   cash: "Keg deposit returned in cash",
   stripe: "Refund made in Stripe",
   cancellation: "Cancelled order refunded",
+  paid_back: "Cancelled order paid back outside Stripe",
 };
 const REFUND_STATUS: Record<string, { label: string; cls: string }> = {
   done: { label: "Done", cls: GOOD },
@@ -251,6 +255,11 @@ export default function RetailCustomerHistoryPage() {
           <SummaryCard title="Paid" value={dollars(summary.paid)} tone={summary.paid > 0 ? "good" : "plain"} testId="card-paid">
             <p>Through the site, after refunds</p>
             {summary.refundCount > 0 && <p>{dollars(summary.refunded)} handed back in {count(summary.refundCount, "refund", "refunds")}</p>}
+            {summary.notRefundedCount > 0 && (
+              <p className="text-amber-700 dark:text-amber-300" data-testid="text-paid-not-refunded">
+                {dollars(summary.notRefunded)} of it is on {count(summary.notRefundedCount, "cancelled order", "cancelled orders")}, not refunded
+              </p>
+            )}
           </SummaryCard>
           <SummaryCard title={dueTitle} value={dollars(summary.due)} tone={summary.due > 0 ? "bad" : "plain"} testId="card-due">
             <p>{summary.dueCount === 0 ? "Nothing due" : `On ${count(summary.dueCount, "order", "orders")} not yet handed over`}</p>
@@ -460,6 +469,9 @@ export default function RetailCustomerHistoryPage() {
                           <TableCell className="text-right tabular-nums">{dollars(o.total)}</TableCell>
                           <TableCell className="text-right tabular-nums">
                             {o.paidHow === "at_pickup" && o.paid <= 0 ? <span className="text-muted-foreground">Not recorded</span> : dollars(o.kept)}
+                            {cancelled(o) && o.kept > 0.005 && (
+                              <div className="text-xs font-normal text-amber-700 dark:text-amber-300" data-testid={`text-payment-not-refunded-${o.id}`}>Not refunded</div>
+                            )}
                             {o.paid > 0 && o.refundedOutside > 0.005 && (
                               <div className="text-xs font-normal text-muted-foreground" data-testid={`text-refunded-outside-${o.id}`}>
                                 {dollars(o.paid)} paid, {dollars(o.paid - o.kept)} refunded in Stripe

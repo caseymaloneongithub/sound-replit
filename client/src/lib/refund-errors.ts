@@ -39,6 +39,20 @@ const CANCEL_NOT_CONFIRMED =
   "The page got no answer, so it isn't known whether the order was cancelled or refunded. Look at the order. If it isn't cancelled, try again. If it is, check its payment in Stripe: anything still left on it, beyond any keg deposit already handed back, has not been refunded and can be refunded there.";
 
 /**
+ * Said when the status box has cancelled an order that was paid for (owner's task,
+ * 2026-12-22). The status box changes the status and nothing else, so the money is still
+ * here, and the order reads as not refunded until it goes back. Nothing went wrong, so the
+ * toast isn't red; it stays up long enough to read, where "Order updated" used to flash by.
+ */
+export function cancelledNotRefundedToast(amount: number): { title: string; description: string; duration: number } {
+  const description =
+    `The $${amount.toFixed(2)} taken for this order has not been refunded: the status box only changes the status. ` +
+    "To refund it, move the order back to Pending and cancel it with the red button, which refunds the card, or refund the payment in Stripe. " +
+    "If you pay the customer back another way, record it on the Cancelled tab.";
+  return { title: "Order cancelled, not refunded", description, duration: timeToRead(description) };
+}
+
+/**
  * The same for "Cancel order with refund", which does two things: it cancels the order, then
  * refunds it. The order can end up cancelled with its refund not made, so the heading says
  * how the order stands and the sentence under it how the money does.

@@ -305,7 +305,7 @@ export type RetailRefund = {
   orderId: string;
   orderNumber: string;
   day: string;
-  /** 'overpayment' | 'deposit' | 'stripe' | 'cash' | 'cancellation' */
+  /** 'overpayment' | 'deposit' | 'stripe' | 'cash' | 'cancellation' | 'paid_back' */
   kind: string;
   amount: number;
   /** 'pending' | 'done' | 'failed' */
@@ -349,6 +349,13 @@ export type RetailSummary = {
   averageOrder: number | null;
   /** Paid through the site and kept: less every refund, the ones made in Stripe outside the app too. */
   paid: number;
+  /**
+   * The part of `paid` that sits on cancelled orders: taken, and not refunded or paid back
+   * since (2026-12-22; server/cancelled-order-money.ts). Money to hand back, or kept on
+   * purpose.
+   */
+  notRefunded: number;
+  notRefundedCount: number;
   /** Still to pay on orders not yet handed over. */
   due: number;
   dueCount: number;
@@ -373,6 +380,7 @@ export function summarizeRetail(orders: RetailHistoryOrder[], refunds: RetailRef
   const due = kept.filter((o) => stillOpen(o.status) && o.owed - o.paid > 0.005);
   const held = orders.filter(depositHeld);
   const done = refunds.filter((r) => r.status === "done");
+  const notRefunded = orders.filter((o) => o.status === "cancelled" && o.kept > 0.005);
   const sales = sum(kept.map((o) => o.owed));
   return {
     orders: kept.length,
@@ -388,6 +396,8 @@ export function summarizeRetail(orders: RetailHistoryOrder[], refunds: RetailRef
     // leaves the books alone, and this figure counted it as money still held (review,
     // 2026-12-22). What is due goes by the books: such a refund is not money owed again.
     paid: sum(orders.map((o) => o.kept)),
+    notRefunded: sum(notRefunded.map((o) => o.kept)),
+    notRefundedCount: notRefunded.length,
     due: sum(due.map((o) => o.owed - o.paid)),
     dueCount: due.length,
     refunded: sum(done.map((r) => r.amount)),

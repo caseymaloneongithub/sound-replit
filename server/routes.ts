@@ -36,6 +36,7 @@ import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFo
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
+import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund } from "./cancelled-order-money";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
 import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
@@ -11552,11 +11553,16 @@ If you have any questions, please don't hesitate to reach out!`,
       const legacyByOrder = new Map(legacyCounts.map((r) => [r.orderId, r.n]));
 
       const { effectiveAmountPaid, amountOwed } = await import('./retail-order-edits');
+      // A cancelled order with money still here: taken, and not refunded or paid back
+      // since (owner's task, 2026-12-22; server/cancelled-order-money.ts). Sent only for
+      // the orders that have some.
+      const notRefunded = await notRefundedByOrder(orders);
       const ordersWithItems = orders.map(order => ({
         ...order,
         amountPaid: effectiveAmountPaid(order).toFixed(2),
         // Total less any deposit already handed back — what the balance is against.
         amountOwed: amountOwed(order).toFixed(2),
+        ...(notRefunded.has(order.id) ? { notRefunded: notRefunded.get(order.id)!.toFixed(2) } : {}),
         items: itemsByOrderId[order.id] || [],
         lineCount: (itemsByOrderId[order.id]?.length ?? 0) + (legacyByOrder.get(order.id) ?? 0),
       }));
@@ -11955,6 +11961,19 @@ If you have any questions, please don't hesitate to reach out!`,
         }
       }
       
+      // Cancelling from the status box refunds nothing. What the order had been paid was
+      // written down as it was cancelled, and the page is told how much is still here so
+      // it can say so in place of "Order updated" (owner's task, 2026-12-22).
+      if (parsed.data.status === 'cancelled') {
+        let notRefunded = 0;
+        try {
+          notRefunded = await notRefundedOnOrder(order.id);
+        } catch (heldError: any) {
+          console.error('[RETAIL ORDER] Cancelled, but what is not refunded on', order.orderNumber, "couldn't be read:", heldError?.message);
+        }
+        return res.json({ ...order, notRefunded });
+      }
+
       res.json(order);
     } catch (error: any) {
       console.error("Error updating retail order status:", error);
@@ -11994,11 +12013,17 @@ If you have any questions, please don't hesitate to reach out!`,
       // deposit handed back in cash sent $130 to the card, $160 returned against $130
       // received (review, 2026-12-10). Read before anything changes, so a failed read
       // cancels nothing.
-      let handedBack = await handedBackOutsideStripe(order.id);
+      //
+      // The same goes for a cancelled order's money recorded as paid back outside Stripe
+      // (server/cancelled-order-money.ts), on an order opened again since: it is part of
+      // the figure, and the answers then name it as what it is, not as a keg deposit.
+      let outside = await handedBackOutsideStripe(order.id);
+      let handedBack = outside.total;
+      let handedBackIsDeposit = outside.paidBack <= 0;
 
       // What the admin is told if the refund can't be made (cancelRefundAnswer). Loaded
       // before anything changes, so nothing can come between a cancelled order and its answer.
-      const { cancelRefundAnswer, cancelRefundFailedAnswer, recordCancelRefundProblem } = await import('./retail-order-edits');
+      const { cancelRefundAnswer, cancelRefundFailedAnswer, handedBackInWords, recordCancelRefundProblem } = await import('./retail-order-edits');
 
       // Cancel order and restore inventory in a transaction FIRST
       // This ensures database consistency even if Stripe refund fails
@@ -12026,12 +12051,25 @@ If you have any questions, please don't hesitate to reach out!`,
       // that is known: both decide what a failure is answered with.
       let asked = false;
       let owedCents: number | null = null;
+      // Cancelling wrote down what the order had been paid, and it reads as not refunded
+      // until a refund takes that off. Where Stripe shows nothing left to refund, none of
+      // it is held: the figure is brought down here, as a refund that goes through brings
+      // it down (server/cancelled-order-money.ts). The answer is the same if this fails.
+      const nothingIsHeld = async () => {
+        try {
+          await nothingLeftToRefund(order.id);
+        } catch (booksError: any) {
+          console.error('[CANCEL ORDER] Nothing was left to refund, but the paid amount of', order.orderNumber, "couldn't be brought down:", booksError?.message);
+        }
+      };
       try {
         // Marked as the app's own, so the refund.created webhook doesn't record it a second time.
         const { CANCEL_REFUND_METADATA_KEY, emailRetailRefund } = await import('./refund-notices');
         // Read again now the order is cancelled: nothing more can be recorded as handed
         // back on it, so this figure is final.
-        handedBack = await handedBackOutsideStripe(order.id);
+        outside = await handedBackOutsideStripe(order.id);
+        handedBack = outside.total;
+        handedBackIsDeposit = outside.paidBack <= 0;
         // With nothing handed back, Stripe is asked for all that is left, as before.
         let amountCents: number | undefined;
         if (handedBack > 0) {
@@ -12041,21 +12079,33 @@ If you have any questions, please don't hesitate to reach out!`,
           amountCents = charge.amount_captured - charge.amount_refunded - Math.round(handedBack * 100);
           if (amountCents <= 0) {
             console.log('[CANCEL ORDER] Nothing left to refund after what was handed back, order:', order.orderNumber);
+            await nothingIsHeld();
             return res.json({
               success: true,
               refundId: null,
               refunded: 0,
               handedBack,
-              message: `Order cancelled. No refund was made: the $${handedBack.toFixed(2)} keg deposit already handed back covers what was left of the payment.`,
+              message: `Order cancelled. No refund was made: ${handedBackInWords(handedBack, handedBackIsDeposit)} covers what was left of the payment.`,
             });
           }
           owedCents = amountCents;
         }
         asked = true;
-        const refund = await stripe.refunds.create(
+        let refund = await stripe.refunds.create(
           { payment_intent: order.stripePaymentIntentId, ...(amountCents != null ? { amount: amountCents } : {}), metadata: { [CANCEL_REFUND_METADATA_KEY]: order.id } },
           { idempotencyKey: `retail-cancel-refund:${order.id}` },
         );
+        // Stripe keeps its first answer to a key for a day and gives it again: the refund as
+        // it stood when it was made. An order whose cancellation refund Stripe had failed,
+        // opened again and cancelled with a refund a second time, was answered "refunded"
+        // from that old answer and the customer emailed, with nothing refunded (found in a
+        // test, 2026-12-22). An answer that isn't fresh is read again, as the refund stands
+        // now. If that read fails, the refund is unconfirmed and is answered so below.
+        const answeredBefore = refund.lastResponse?.headers?.['idempotent-replayed'] === 'true'
+          || Date.now() / 1000 - refund.created > 60;
+        if (answeredBefore) {
+          refund = await stripe.refunds.retrieve(refund.id);
+        }
 
         // Stripe can hand back a refund it has already failed, or one that was canceled: the
         // money never reaches the customer. It is followed up as a refund Stripe fails later
@@ -12072,7 +12122,7 @@ If you have any questions, please don't hesitate to reach out!`,
           } catch (followUpError: any) {
             console.error('[CANCEL ORDER] The failed refund on', order.orderNumber, "couldn't be recorded:", followUpError?.message);
           }
-          const failed = cancelRefundFailedAnswer({ orderNumber: order.orderNumber, amount: refund.amount / 100, handedBack, alerted });
+          const failed = cancelRefundFailedAnswer({ orderNumber: order.orderNumber, amount: refund.amount / 100, handedBack, handedBackIsDeposit, alerted });
           return res.status(failed.status).json({
             message: failed.message,
             orderCancelled: true,
@@ -12107,17 +12157,20 @@ If you have any questions, please don't hesitate to reach out!`,
           refunded: refund.amount / 100,
           handedBack,
           message: handedBack > 0
-            ? `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card. The $${handedBack.toFixed(2)} keg deposit had already been handed back, so it wasn't refunded again.`
+            ? `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card. ${handedBackIsDeposit
+                ? `The $${handedBack.toFixed(2)} keg deposit had already been handed back, so it wasn't refunded again.`
+                : `The $${handedBack.toFixed(2)} already handed back outside Stripe wasn't refunded again.`}`
             : `Order cancelled and $${(refund.amount / 100).toFixed(2)} refunded to the card.` 
         });
       } catch (refundError: any) {
         // The order is cancelled and the refund wasn't made, or isn't known to have been.
         // It used to answer "Stripe refund failed. Please manually issue refund in Stripe
         // Dashboard", or "retry this endpoint", whatever had gone wrong: see cancelRefundAnswer.
-        const context = { orderNumber: order.orderNumber, asked, owedCents, handedBack };
+        const context = { orderNumber: order.orderNumber, asked, owedCents, handedBack, handedBackIsDeposit };
         const first = cancelRefundAnswer(refundError, context);
         if (first.outcome === 'nothing_left') {
           console.log('[CANCEL ORDER] Nothing left to refund, Stripe shows the payment as refunded in full, order:', order.orderNumber);
+          await nothingIsHeld();
           return res.json({ success: true, refundId: null, refunded: 0, handedBack, message: first.message });
         }
         let problem = first;
@@ -15203,6 +15256,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
   registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
+  registerCancelledOrderMoneyRoutes(app, { isAuthenticated, isAdmin });
   registerDeletedWholesaleOrderRoutes(app, { isAuthenticated, isAdmin });
   // A customer's own page: orders, deliveries, invoices and payments in one answer. Admins only.
   registerCustomerHistoryRoutes(app, { isAuthenticated, isAdmin });

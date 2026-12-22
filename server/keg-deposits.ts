@@ -39,6 +39,13 @@ export const HAND_BACK_WAYS = ["cash", "stripe"] as const;
 export type HandBackWay = (typeof HAND_BACK_WAYS)[number];
 /** The refund operation that records money handed back outside Stripe. Never pending, never Stripe's. */
 const CASH_KIND = "cash";
+/**
+ * A cancelled order's money recorded as paid back to the customer outside Stripe: cash, a
+ * check (server/cancelled-order-money.ts, 2026-12-22). Like 'cash' it is no refund of
+ * Stripe's and is always 'done'. It has nothing to do with a keg deposit, so the deposit's
+ * own readers here pass it by; handedBackOutsideStripe counts it.
+ */
+export const PAID_BACK_KIND = "paid_back";
 
 const hasDeposit = and(isNull(retailOrders.deletedAt), gt(retailOrders.depositAmount, "0"));
 /** Still with the brewery: not returned, and not on a cancelled order (cancel-with-refund
@@ -304,20 +311,33 @@ export async function recordDepositHandedBack(orderId: string, how: HandBackWay,
  * unless the order shows a card refund of it or a refund made in Stripe (wayReturned).
  * One recorded against a Stripe refund is never counted, even if that refund failed
  * afterwards: Stripe then holds the money again, and the cancellation returns it.
+ *
+ * Also counted (2026-12-22): a cancelled order's money recorded as paid back outside Stripe
+ * (server/cancelled-order-money.ts). An admin can open a cancelled order again and cancel it
+ * with a refund, and Stripe would be asked for money the customer already has. `paidBack`
+ * is that part, so the answers can say what the money was.
  */
-export async function handedBackOutsideStripe(orderId: string): Promise<number> {
+export type HandedBackOutsideStripe = {
+  /** All of it: what a refund of "what is left of the charge" leaves out. */
+  total: number;
+  /** The part that is a cancelled order's money recorded as paid back, not a keg deposit. */
+  paidBack: number;
+};
+export async function handedBackOutsideStripe(orderId: string): Promise<HandedBackOutsideStripe> {
   const [order] = await db
     .select({ depositAmount: retailOrders.depositAmount, depositRefundedAt: retailOrders.depositRefundedAt })
     .from(retailOrders)
     .where(eq(retailOrders.id, orderId));
-  if (!order) return 0;
+  if (!order) return { total: 0, paidBack: 0 };
   const ops = await db
     .select({ kind: retailOrderRefunds.kind, status: retailOrderRefunds.status, amount: retailOrderRefunds.amount })
     .from(retailOrderRefunds)
     .where(eq(retailOrderRefunds.orderId, orderId));
-  const cash = money(ops.filter((op) => op.kind === CASH_KIND && op.status === "done").reduce((sum, op) => sum + Number(op.amount), 0));
-  if (cash > 0) return cash;
-  return order.depositRefundedAt && wayReturned(ops) === "other" ? money(Number(order.depositAmount ?? 0)) : 0;
+  const doneOf = (kind: string) => money(ops.filter((op) => op.kind === kind && op.status === "done").reduce((sum, op) => sum + Number(op.amount), 0));
+  const cash = doneOf(CASH_KIND);
+  const deposit = cash > 0 ? cash : order.depositRefundedAt && wayReturned(ops) === "other" ? money(Number(order.depositAmount ?? 0)) : 0;
+  const paidBack = doneOf(PAID_BACK_KIND);
+  return { total: money(deposit + paidBack), paidBack };
 }
 
 export function registerKegDepositRoutes(

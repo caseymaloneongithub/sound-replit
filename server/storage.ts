@@ -505,6 +505,30 @@ async function holdRetailOrderFor(client: { query: (text: string, values?: any[]
   return true;
 }
 
+/**
+ * What a retail order had been paid, written down as it is cancelled (owner's task,
+ * 2026-12-22; server/cancelled-order-money.ts). SQL for the new `amount_paid` of the row
+ * `o`, read as it stands before the change.
+ *
+ * An order's paid amount is null until something pins it, and is read through
+ * effectiveAmountPaid (server/retail-order-edits.ts), which takes an order paid through
+ * Stripe as paid in full and a cancelled one as paid nothing. So cancelling alone turned
+ * "paid $50" into "nothing kept", whether or not the $50 ever went back. Pinned here, the
+ * figure stays until a refund takes it off.
+ *
+ * This is that function's rule for an order not yet cancelled: a stored figure stands; with
+ * none, an order paid through Stripe was paid what it owes (its total, less a keg deposit
+ * already handed back), and any other has nothing to write down. An order that is already
+ * cancelled is left as it is: one cancelled before this was written has no figure, and
+ * nothing says what became of its payment.
+ */
+const PAID_AS_CANCELLED = (o: string) => `
+  CASE
+    WHEN ${o}.amount_paid IS NOT NULL OR ${o}.status = 'cancelled' THEN ${o}.amount_paid
+    WHEN ${o}.stripe_payment_intent_id IS NULL AND ${o}.stripe_invoice_id IS NULL THEN NULL
+    ELSE GREATEST(0, ${o}.total_amount - CASE WHEN ${o}.deposit_refunded_at IS NOT NULL THEN COALESCE(${o}.deposit_amount, 0) ELSE 0 END)
+  END`;
+
 /** The connection applyWholesaleOrderStock holds its transaction on, as its `inSameTransaction` sees it. */
 export type StockTransactionClient = { query: (text: string, params?: any[]) => Promise<unknown> };
 
@@ -5264,7 +5288,10 @@ export class PostgresStorage implements IStorage {
            SET status = $1, updated_at = now(),
                -- Leaving Fulfilled un-fulfils it: the stamp and who set it go too
                -- (owner, 2026-10-22), or a pending order would still say "Fulfilled:".
-               fulfilled_at = NULL, fulfilled_by_user_id = NULL
+               fulfilled_at = NULL, fulfilled_by_user_id = NULL,
+               -- Cancelling from the status box refunds nothing: what the order had been
+               -- paid is written down, so it reads as still held (PAID_AS_CANCELLED).
+               amount_paid = CASE WHEN $1::text = 'cancelled' THEN ${PAID_AS_CANCELLED('ro')} ELSE ro.amount_paid END
            FROM (SELECT status AS old_status FROM retail_orders WHERE id = $2 AND deleted_at IS NULL FOR UPDATE) prev
            WHERE ro.id = $2 AND ro.deleted_at IS NULL
            RETURNING ro.*, prev.old_status`,
@@ -5345,9 +5372,11 @@ export class PostgresStorage implements IStorage {
         );
       }
 
-      // Update order status to cancelled
+      // Update order status to cancelled. What it had been paid is written down with it
+      // (PAID_AS_CANCELLED): the refund that follows brings the figure down when Stripe
+      // accepts it, and a refund that is never made leaves the money showing as held.
       await client.query(
-        'UPDATE retail_orders SET status = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL',
+        `UPDATE retail_orders SET status = $1, updated_at = $2, amount_paid = ${PAID_AS_CANCELLED('retail_orders')} WHERE id = $3 AND deleted_at IS NULL`,
         ['cancelled', new Date(), id]
       );
 

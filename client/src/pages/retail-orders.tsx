@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { Card, CardContent } from "@/components/ui/card";
@@ -7,12 +7,15 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
-import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, Pencil, Mail, Trash2, Plus } from "lucide-react";
+import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, HandCoins, Pencil, Mail, Trash2, Plus } from "lucide-react";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
-import { cancelWithRefundErrorToast, refundErrorToast } from "@/lib/refund-errors";
+import { cancelledNotRefundedToast, cancelWithRefundErrorToast, refundErrorToast } from "@/lib/refund-errors";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
@@ -55,6 +58,11 @@ interface RetailOrderWithItems extends RetailOrder {
   amountOwed: string;
   /** Lines on BOTH item tables — legacy lines aren't listed but still count. */
   lineCount: number;
+  /**
+   * On a cancelled order only, and only when there is some: what was taken for it and has
+   * not been refunded or paid back since (server/cancelled-order-money.ts).
+   */
+  notRefunded?: string;
 }
 
 const isOpenStatus = (s: string) => s === 'pending' || s === 'ready_for_pickup' || s === 'packed';
@@ -140,6 +148,8 @@ export default function RetailOrders() {
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
   const [activeTab, setActiveTab] = useState('pending');
   const [expandedOrders, setExpandedOrders] = useState<Set<string>>(new Set());
+  // The cancelled order whose money is being recorded as paid back (RecordPaidBackDialog).
+  const [payingBack, setPayingBack] = useState<RetailOrderWithItems | null>(null);
   const [tabPages, setTabPages] = useState<Record<string, number>>({
     pending: 1,
     ready_for_pickup: 1,
@@ -193,7 +203,7 @@ export default function RetailOrders() {
       }
       return await apiRequest('PATCH', `/api/retail/orders/${orderId}/status`, { status });
     },
-    onSuccess: () => {
+    onSuccess: (data: any, { status }) => {
       queryClient.invalidateQueries({ queryKey: ['/api/retail/orders/counts'] });
       invalidateDeposits();
       // Invalidate all tab queries since status change moves orders between tabs
@@ -205,6 +215,13 @@ export default function RetailOrders() {
           },
         });
       });
+      // Cancelling here refunds nothing. Where the order was paid for, say so: "Order
+      // updated" over a cancelled order reads as if the money had gone back.
+      const notRefunded = status === 'cancelled' ? Number(data?.notRefunded ?? 0) : 0;
+      if (notRefunded > 0) {
+        toast(cancelledNotRefundedToast(notRefunded));
+        return;
+      }
       toast({
         title: "Order updated",
         description: "Retail order status has been updated successfully",
@@ -503,6 +520,11 @@ export default function RetailOrders() {
                                 )}
                               </div>
                             )}
+                            {order.notRefunded && (
+                              <div className="text-xs font-medium text-cedar whitespace-nowrap" data-testid={`text-not-refunded-${order.id}`}>
+                                ${Number(order.notRefunded).toFixed(2)} not refunded
+                              </div>
+                            )}
                           </TableCell>
                           <TableCell>
                             {(() => {
@@ -616,6 +638,14 @@ export default function RetailOrders() {
                                             This will cancel order #{order.orderNumber} and refund what is left of the payment to the customer's payment method.
                                             The ${Number(order.depositAmount).toFixed(2)} keg deposit is recorded as already returned: if it was handed back in cash, the refund leaves it out.
                                           </>
+                                        ) : Number(order.amountPaid ?? 0) + 0.005 < Number(order.amountOwed ?? order.totalAmount) ? (
+                                          // Paid less than it comes to: a balance still due, or an order cancelled
+                                          // before, refunded or paid back in part, and opened again. The refund is
+                                          // what is left of the payment, never "a full refund" of the total.
+                                          <>
+                                            This will cancel order #{order.orderNumber} and refund what is left of the payment to the customer's payment method.
+                                            The order is recorded as paid ${Number(order.amountPaid ?? 0).toFixed(2)} of its ${Number(order.totalAmount).toFixed(2)}, so the refund is not the full ${Number(order.totalAmount).toFixed(2)}.
+                                          </>
                                         ) : (
                                           <>This will cancel order #{order.orderNumber} and process a full refund of ${Number(order.totalAmount).toFixed(2)} to the customer's payment method.</>
                                         )}
@@ -633,6 +663,20 @@ export default function RetailOrders() {
                                     </AlertDialogFooter>
                                   </AlertDialogContent>
                                 </AlertDialog>
+                              )}
+                              {/* Money on a cancelled order that went back outside Stripe is
+                                  recorded here. Recording it is money, so an admin's. */}
+                              {isAdmin && order.notRefunded && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  title="Record that this money went back to the customer outside Stripe"
+                                  onClick={() => setPayingBack(order)}
+                                  data-testid={`button-record-paid-back-${order.id}`}
+                                >
+                                  <HandCoins className="w-3 h-3 mr-1" />
+                                  Record as paid back
+                                </Button>
                               )}
                             </div>
                           </TableCell>
@@ -715,6 +759,17 @@ export default function RetailOrders() {
                                         <span>${Number(order.totalAmount).toFixed(2)}</span>
                                       </div>
                                       <PaymentBalance order={order} canRefund={isAdmin} />
+                                      {order.notRefunded && (
+                                        <div className="pt-1 space-y-0.5" data-testid={`summary-not-refunded-${order.id}`}>
+                                          <div className="flex justify-between font-medium text-cedar">
+                                            <span>Not refunded</span>
+                                            <span>${Number(order.notRefunded).toFixed(2)}</span>
+                                          </div>
+                                          <p className="text-xs text-muted-foreground">
+                                            Taken for this order, and not refunded or paid back since it was cancelled.
+                                          </p>
+                                        </div>
+                                      )}
                                       {order.fulfilledAt && (
                                         <div className="text-xs text-muted-foreground pt-2 border-t mt-2">
                                           Fulfilled: {new Date(order.fulfilledAt).toLocaleString()}
@@ -876,6 +931,7 @@ export default function RetailOrders() {
           )}
         </Tabs>
       </div>
+      <RecordPaidBackDialog order={payingBack} onClose={() => setPayingBack(null)} />
     </StaffLayout>
   );
 }
@@ -1241,6 +1297,101 @@ function AddItemRow({ orderId, products }: { orderId: string; products: EditorPr
         </Button>
       </div>
     </div>
+  );
+}
+
+/**
+ * A cancelled order's money, or part of it, paid back to the customer outside Stripe: cash,
+ * a check (owner's task, 2026-12-22; server/cancelled-order-money.ts). It records what was
+ * done and moves no money. A refund made in Stripe needs none of this: the site hears of it
+ * from Stripe and takes it off by itself.
+ */
+function RecordPaidBackDialog({ order, onClose }: { order: RetailOrderWithItems | null; onClose: () => void }) {
+  const { toast } = useToast();
+  // Kept while the dialog closes, so its text doesn't blank out mid-animation.
+  const [shown, setShown] = useState<RetailOrderWithItems | null>(null);
+  const [amount, setAmount] = useState("");
+  // One key for each time the dialog opens: a second click, or trying again after an
+  // answer that never came, is recorded once.
+  const [key, setKey] = useState("");
+  // Each opening starts from what is held now, whatever was typed the time before.
+  useEffect(() => {
+    if (!order) return;
+    setShown(order);
+    setAmount(Number(order.notRefunded ?? 0).toFixed(2));
+    setKey(crypto.randomUUID());
+  }, [order]);
+  const o = order ?? shown;
+  const held = Number(o?.notRefunded ?? 0);
+  const typed = amount.trim();
+  const cents = /^\d+(\.\d{1,2})?$/.test(typed) ? Math.round(Number(typed) * 100) : NaN;
+  const tooMuch = cents > Math.round(held * 100);
+  const ready = cents > 0 && !tooMuch;
+
+  const record = useMutation({
+    mutationFn: async (orderId: string) => apiRequest('POST', `/api/retail/orders/${orderId}/paid-back`, { amount: cents / 100, key }),
+    onSuccess: (res: any) => {
+      invalidateOrders();
+      onClose();
+      toast({ title: "Recorded as paid back", description: res?.message || "No card was refunded." });
+    },
+    onError: (e) => {
+      // The order may have changed since the list loaded: show it as it stands now.
+      invalidateOrders();
+      toast({ title: "Couldn't record it", description: apiErrorMessage(e, "Couldn't record that. Nothing was changed: try again."), variant: "destructive" });
+    },
+  });
+
+  return (
+    <Dialog open={!!order} onOpenChange={(open) => { if (!open && !record.isPending) onClose(); }}>
+      <DialogContent className="max-w-md">
+        {o && (
+          <>
+            <DialogHeader>
+              <DialogTitle>Record money paid back on #{o.orderNumber}</DialogTitle>
+              <DialogDescription>
+                ${held.toFixed(2)} was taken for this cancelled order and has not been refunded.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4 text-sm">
+              <p>
+                Paid the customer back in cash, by check, or another way that didn't go through Stripe? Record it here.
+                Nothing is refunded and the customer gets no email.
+              </p>
+              <div className="space-y-1.5">
+                <Label htmlFor="paid-back-amount">Amount paid back</Label>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground">$</span>
+                  <Input
+                    id="paid-back-amount"
+                    inputMode="decimal"
+                    className="w-32"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    disabled={record.isPending}
+                    data-testid="input-paid-back-amount"
+                  />
+                </div>
+                {tooMuch && (
+                  <p className="text-xs text-destructive" data-testid="text-paid-back-too-much">
+                    Only ${held.toFixed(2)} is still held on this order.
+                  </p>
+                )}
+              </div>
+              <p className="text-muted-foreground">
+                A refund made in Stripe doesn't need recording: the site takes it off by itself.
+              </p>
+            </div>
+            <DialogFooter>
+              <Button variant="ghost" disabled={record.isPending} onClick={onClose} data-testid="button-cancel-paid-back">Cancel</Button>
+              <Button disabled={!ready || !key || record.isPending} onClick={() => record.mutate(o.id)} data-testid="button-confirm-paid-back">
+                {record.isPending ? "Recording..." : "Record as paid back"}
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 

@@ -31,7 +31,7 @@ import { retailOrders, retailOrderItems, retailOrderItemsV2, retailOrderRefunds,
 import { recordEvent, recordEventInTransaction } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
 import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
-import { REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
+import { RECORD_PAID_BACK, REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
@@ -70,7 +70,13 @@ export function amountOwed(order: Pick<OrderRow, "totalAmount" | "depositAmount"
 /** What the customer has paid so far, net of refunds. Orders from before this
  *  column existed (and new ones until their first edit) carry null, meaning
  *  "paid in full for what's owed" — the same rule the migration backfilled.
- *  Unpaid orders: 0. */
+ *  Unpaid orders: 0.
+ *
+ *  Cancelling writes the figure down (2026-12-22: PAID_AS_CANCELLED in
+ *  server/storage.ts), so a cancelled order reads what it was paid until a refund
+ *  takes it off. A cancelled order with no figure was cancelled before that and
+ *  reads 0: nothing says whether its payment went back
+ *  (server/cancelled-order-money.ts). */
 export function effectiveAmountPaid(order: Pick<OrderRow, "amountPaid" | "totalAmount" | "depositAmount" | "depositRefundedAt" | "stripePaymentIntentId" | "stripeInvoiceId" | "status">): number {
   if (order.amountPaid != null) return Number(order.amountPaid);
   if (!isPaidOrder(order) || order.status === "cancelled") return 0;
@@ -716,14 +722,17 @@ export function cancelRefundAnswer(
     asked: boolean;
     /** What was to go back to the card, in cents, where that is known. */
     owedCents: number | null;
-    /** A keg deposit already handed back outside Stripe, which the refund leaves out. */
+    /** Money already handed back outside Stripe, which the refund leaves out: a keg deposit, unless `handedBackIsDeposit` is false. */
     handedBack: number;
+    /** False when some of it is a cancelled order's money recorded as paid back (handedBackInWords). */
+    handedBackIsDeposit?: boolean;
   },
 ): CancelRefundAnswer {
   const usd = (n: number) => `$${n.toFixed(2)}`;
   const day = new Date().toLocaleDateString("en-US", { timeZone: PICKUP_POLICY.timezone });
   const cancelled = `Order #${o.orderNumber} is cancelled`;
-  const keg = o.handedBack > 0 ? `the ${usd(o.handedBack)} keg deposit already handed back` : null;
+  const isDeposit = o.handedBackIsDeposit ?? true;
+  const keg = o.handedBack > 0 ? handedBackInWords(o.handedBack, isDeposit) : null;
 
   if (!o.asked) {
     const next = `Refund what is left of the payment in Stripe${keg ? `, less ${keg}` : ""}.`;
@@ -742,9 +751,11 @@ export function cancelRefundAnswer(
     }
     if (cardFailedARefundBefore(error)) {
       const why = "Stripe won't send another refund to the card that paid it, because an earlier refund to it failed";
-      const next = o.owedCents != null
+      // Paid back outside Stripe, the money is on record only once an admin records it:
+      // until then the order reads as not refunded (server/cancelled-order-money.ts).
+      const next = (o.owedCents != null
         ? `Pay the customer the ${usd(o.owedCents / 100)} another way.${keg ? ` That leaves out ${keg}.` : ""}`
-        : `Pay the customer what is left of the payment another way${keg ? `, less ${keg}` : ""}.`;
+        : `Pay the customer what is left of the payment another way${keg ? `, less ${keg}` : ""}.`) + ` ${RECORD_PAID_BACK}`;
       return {
         outcome: "refused",
         status: 409,
@@ -770,7 +781,7 @@ export function cancelRefundAnswer(
     outcome: "unconfirmed",
     status: 500,
     message: `${cancelled}, but the refund wasn't confirmed, so it may or may not have gone through. ${next}`,
-    alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${next} If nothing ${keg ? "more than the deposit " : ""}is left, the customer has the money back, though the app sent them no email about it.`,
+    alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${next} If nothing ${keg ? (isDeposit ? "more than the deposit " : "more than that ") : ""}is left, the customer has the money back, though the app sent them no email about it.`,
     note: `Cancelled, but the refund wasn't confirmed: check the payment in Stripe (${day})`,
   };
 }
@@ -782,15 +793,28 @@ export function cancelRefundAnswer(
  * server/refund-failures.ts), which notes the order and raises the alert that says what to
  * do next. `alerted` is false where that couldn't be written.
  */
-export function cancelRefundFailedAnswer(o: { orderNumber: string; amount: number; handedBack: number; alerted: boolean }): { status: number; message: string } {
+export function cancelRefundFailedAnswer(o: { orderNumber: string; amount: number; handedBack: number; handedBackIsDeposit?: boolean; alerted: boolean }): { status: number; message: string } {
   const usd = (n: number) => `$${n.toFixed(2)}`;
-  const keg = o.handedBack > 0 ? `, beyond the ${usd(o.handedBack)} keg deposit already handed back` : "";
+  const keg = o.handedBack > 0 ? `, beyond ${handedBackInWords(o.handedBack, o.handedBackIsDeposit ?? true)}` : "";
   return {
     status: 409,
     message:
       `Order #${o.orderNumber} is cancelled, but Stripe didn't complete the ${usd(o.amount)} refund: the customer has not been refunded. ` +
       (o.alerted ? "The alert in Site Events says what to do next." : `Look at the payment in Stripe to see what the customer is still owed${keg}.`),
   };
+}
+
+/**
+ * How money already handed back outside Stripe is named when a cancellation's refund leaves
+ * it out. It is a keg deposit handed back in cash, as it has always been said, unless some
+ * of it is the money of an earlier cancellation recorded as paid back
+ * (server/cancelled-order-money.ts): an order cancelled, paid back, opened again and
+ * cancelled with a refund.
+ */
+export function handedBackInWords(handedBack: number, isDeposit: boolean): string {
+  return isDeposit
+    ? `the $${handedBack.toFixed(2)} keg deposit already handed back`
+    : `the $${handedBack.toFixed(2)} already handed back outside Stripe`;
 }
 
 /**
