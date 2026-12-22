@@ -85,15 +85,23 @@ async function deleterColumnExists(): Promise<boolean> {
  * Orders Board, which takes it for the time a delivered order with no delivery date was
  * delivered (storage.getWeeklyBoardOrders), and neither deleting an order nor putting it
  * back delivered anything: an order that comes back delivered stays on the week it had.
+ *
+ * Both halves are one transaction, under the order's row lock (review, 2026-12-21). They
+ * used to be two: a failure after the first left a live order whose stock had already gone
+ * back, and a "mark delivered" landing between them left a deleted order holding stock.
+ * Now either the stock is back and the order is deleted, or nothing has changed.
  */
 export async function deleteWholesaleOrder(orderId: string, deletedByUserId: string | null): Promise<void> {
-  await storage.applyWholesaleOrderStock(orderId, "restore", deletedByUserId ?? undefined);
+  const withDeleter = await deleterColumnExists();
   const at = new Date().toISOString();
-  const by = (await deleterColumnExists()) ? sql`, deleted_by_user_id = ${deletedByUserId}` : sql``;
-  await db.execute(sql`
-    UPDATE wholesale_orders
-    SET deleted_at = ${at}::timestamp${by}
-    WHERE id = ${orderId} AND deleted_at IS NULL`);
+  await storage.applyWholesaleOrderStock(orderId, "restore", deletedByUserId ?? undefined, async (client) => {
+    await client.query(
+      withDeleter
+        ? "UPDATE wholesale_orders SET deleted_at = $2::timestamp, deleted_by_user_id = $3 WHERE id = $1 AND deleted_at IS NULL"
+        : "UPDATE wholesale_orders SET deleted_at = $2::timestamp WHERE id = $1 AND deleted_at IS NULL",
+      withDeleter ? [orderId, at, deletedByUserId] : [orderId, at],
+    );
+  });
 }
 
 type StockLedger = { net: number; moves: number };

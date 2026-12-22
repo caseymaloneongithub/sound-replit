@@ -37,6 +37,7 @@ import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
+import { breweryToday } from "@shared/material-health";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -1033,7 +1034,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }
 
   async function settleWholesaleInvoice(orderId: string, paymentIntentId?: string) {
-    const order = await storage.getWholesaleOrder(orderId);
+    // A deleted order is read too (review, 2026-12-21). The money has arrived whether or
+    // not the order still stands, and a deleted order can be put back: read the usual way
+    // it was "unknown", the payment was dropped, and an order put back later stood as
+    // unpaid, or as a bank payment still on its way, for good.
+    const [order] = await db.select().from(wholesaleOrdersTable).where(eq(wholesaleOrdersTable.id, orderId));
     if (!order) {
       console.error(`[WEBHOOK] Settlement for unknown wholesale order ${orderId}`);
       return;
@@ -1044,13 +1049,41 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const paidAt = new Date();
-    await storage.updateWholesaleOrder(orderId, {
+    const settled = {
       paidAt,
       paymentFailedAt: null,
       ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
-    });
+    };
+    // On a deleted order the payment is written without touching updated_at, as deleting
+    // an order and putting it back leave it alone: the Orders Board reads it as the time
+    // a delivered order with no delivery date was delivered, and being paid delivered
+    // nothing (server/wholesale-deleted-orders.ts). What was written says whether the
+    // order is deleted NOW, which is what decides the rest.
+    // (The column stamps itself on every update unless it is given a value, so it is
+    // given its own.)
+    const [written] = order.deletedAt
+      ? await db.update(wholesaleOrdersTable).set({ ...settled, updatedAt: sql`${wholesaleOrdersTable.updatedAt}` }).where(eq(wholesaleOrdersTable.id, orderId)).returning()
+      : [await storage.updateWholesaleOrder(orderId, settled)];
+    const deletedAt = written ? written.deletedAt : order.deletedAt;
     console.log(`[WEBHOOK] ✅ Wholesale invoice ${order.invoiceNumber} settled (funds received)`);
     void expireWholesaleCheckoutSession(orderId);
+
+    // Paid while deleted: the payment is on the order's row, and that is all that is done
+    // by itself. Whether the sale stands (put the order back) or the money goes back (a
+    // refund) is a person's call, so it is an alert, and the customer is sent no receipt
+    // for an invoice that no longer stands.
+    if (deletedAt) {
+      const payer = await storage.getWholesaleCustomer(order.customerId).catch(() => undefined);
+      console.error(`[WEBHOOK] 🚨 Payment arrived for DELETED wholesale invoice ${order.invoiceNumber}`);
+      await recordEvent({
+        severity: 'alert',
+        kind: 'wholesale.paid_while_deleted',
+        message: `A payment of $${Number(order.totalAmount).toFixed(2)} arrived for ${order.invoiceNumber}${payer ? ` (${payer.businessName})` : ''}, an order that was deleted on ${breweryToday(deletedAt)}. The payment is recorded on the deleted order. To keep the sale, put the order back under Wholesale Orders, Deleted. Otherwise refund the payment in Stripe. No receipt was emailed to the customer.`,
+        detail: { orderId, invoiceNumber: order.invoiceNumber, amount: Number(order.totalAmount), paymentIntentId: paymentIntentId ?? null },
+        ref: { type: 'wholesale_order', id: orderId },
+      });
+      return;
+    }
 
     // Receipt to the customer (owner reversal 2026-08-31 of the 2026-08-19 no-receipt
     // policy): now that locations bill their own AP inboxes, settlement sends a receipt
@@ -11042,6 +11075,9 @@ If you have any questions, please don't hesitate to reach out!`,
       }
       // The login that is really signed in, not one it is viewing the site as.
       await deleteWholesaleOrder(req.params.id, (req.originalUser || req.user)?.id ?? null);
+      // A checkout page the customer already has open must not stay payable for an order
+      // that is gone (review, 2026-12-21). Best effort, as when a check is marked paid.
+      void expireWholesaleCheckoutSession(req.params.id);
       res.json({ message: "Order deleted successfully" });
     } catch (error: any) {
       res.status(500).json({ message: "Error deleting order: " + error.message });

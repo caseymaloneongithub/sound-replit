@@ -372,7 +372,7 @@ export interface IStorage {
   cancelRetailOrderWithInventoryRestore(id: string, staffUserId: string, reason: string): Promise<void>;
   generateNextOrderNumber(): Promise<string>;
   updateWholesaleOrderFulfillment(id: string, userId: string): Promise<WholesaleOrder | undefined>;
-  applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string): Promise<{ changed: boolean; warnings: string[] }>;
+  applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }>;
   
   createPasswordResetToken(userId: string, token: string, expiresAt: Date): Promise<void>;
   getPasswordResetToken(token: string): Promise<{ id: string; userId: string; expiresAt: Date; used: boolean } | undefined>;
@@ -504,6 +504,9 @@ async function holdRetailOrderFor(client: { query: (text: string, values?: any[]
   if (!mayChange(current)) throw new RetailStatusChangeRefused(current);
   return true;
 }
+
+/** The connection applyWholesaleOrderStock holds its transaction on, as its `inSameTransaction` sees it. */
+export type StockTransactionClient = { query: (text: string, params?: any[]) => Promise<unknown> };
 
 export class PostgresStorage implements IStorage {
   sessionStore: any;
@@ -5417,17 +5420,34 @@ export class PostgresStorage implements IStorage {
    * (owner decision: warn, don't block — the physical world already happened); warnings
    * surface on the board and the dashboard flags negatives until the monthly count
    * reconciles them.
+   *
+   * `inSameTransaction` is for what must stand or fall with the stock move: deleting the
+   * order does its own write there (review, 2026-12-21: the stock went back in one
+   * transaction and the order was marked deleted in another, so a failure between the two
+   * left a live order with its stock returned, and a "mark delivered" landing between them
+   * left a deleted order holding stock). It runs on every path, under the order's row
+   * lock, just before the commit; if it throws, the stock move is rolled back with it.
+   *
+   * Stock is never taken for a deleted order: 'apply' on one does nothing and says so.
    */
-  async applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string): Promise<{ changed: boolean; warnings: string[] }> {
+  async applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }> {
     const warnings: string[] = [];
     const client = await pool.connect();
+    const commit = async () => {
+      if (inSameTransaction) await inSameTransaction(client);
+      await client.query('COMMIT');
+    };
     try {
       await client.query('BEGIN');
       // Lock the ORDER ROW before reading the ledger: two concurrent calls could
       // both see a zero net (neither had inserted yet), pass the idempotency
       // check, and each deduct. Serializing on the order row makes the second
       // caller wait, re-read the ledger the first one committed, and no-op.
-      await client.query('SELECT id FROM wholesale_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const locked = await client.query('SELECT deleted_at FROM wholesale_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      if (action === 'apply' && locked.rows[0]?.deleted_at) {
+        await commit();
+        return { changed: false, warnings: ['This order has been deleted, so no stock was taken for it.'] };
+      }
       const netRes = await client.query(
         `SELECT COALESCE(SUM(quantity), 0)::int AS net FROM inventory_adjustments
          WHERE order_id = $1 AND order_type = 'wholesale' AND reason IN ('fulfillment', 'fulfillment-restore')`,
@@ -5435,7 +5455,7 @@ export class PostgresStorage implements IStorage {
       );
       const applied = netRes.rows[0].net < 0;
       if ((action === 'apply') === applied) {
-        await client.query('COMMIT');
+        await commit();
         return { changed: false, warnings };
       }
 
@@ -5463,7 +5483,7 @@ export class PostgresStorage implements IStorage {
           label.set(row.product_id, row.product_name || `${row.flavor_name} ${row.unit_name}`);
         }
         if (needed.size === 0) {
-          await client.query('COMMIT');
+          await commit();
           return { changed: false, warnings };
         }
         const ids = Array.from(needed.keys());
@@ -5504,7 +5524,7 @@ export class PostgresStorage implements IStorage {
           );
         }
       }
-      await client.query('COMMIT');
+      await commit();
       return { changed: true, warnings };
     } catch (error) {
       await client.query('ROLLBACK');

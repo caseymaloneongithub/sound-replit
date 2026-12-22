@@ -18,7 +18,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Eye, CalendarIcon, FileText, ArrowUpDown, Loader2, ChevronRight, ChevronDown, Pencil, Plus, Trash2, Search, X } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
-import { DeletedOrdersPanel, DeletedInvoiceNotice, DELETED_ORDERS_KEY, searchKey } from "@/components/wholesale/deleted-orders";
+import { DeletedOrdersPanel, DeletedInvoiceNotice, DeletedOrdersUnread, DELETED_ORDERS_KEY, searchKey } from "@/components/wholesale/deleted-orders";
 import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -122,11 +122,25 @@ export default function WholesaleOrders() {
   // Deleted orders are kept, and an admin can see them and put one back (owner,
   // 2026-12-21: a paid invoice could not be found, and nothing said it had been deleted).
   // A staff login never asks for them: the list is admin-only on the server.
-  const { data: deletedData } = useQuery<DeletedWholesaleOrders>({
+  const {
+    data: deletedData,
+    isLoading: deletedLoading,
+    isFetching: deletedFetching,
+    refetch: refetchDeleted,
+  } = useQuery<DeletedWholesaleOrders>({
     queryKey: DELETED_ORDERS_KEY,
     enabled: isAdmin,
   });
   const deletedOrders = deletedData?.orders ?? [];
+  // Whether the deleted orders have been read at all. Until they have (the request is
+  // still out, or it failed, or the browser is offline) there is no list to search, and
+  // none is not the same as an empty one: the page used to say "deleted ones included"
+  // of a search it had not been able to make, the very answer the Deleted tab was built
+  // to rule out (review, 2026-12-21).
+  const deletedRead = deletedData !== undefined;
+  const deletedUnread = isAdmin && !deletedRead;
+  // Unread and no longer on its way: the request failed, or it waits for a connection.
+  const deletedFailed = deletedUnread && !deletedLoading;
 
   // The search narrows every tab at once. A deleted order whose invoice number matches is
   // also named above the tabs, so a search for one never just comes back empty.
@@ -936,7 +950,7 @@ export default function WholesaleOrders() {
             <Loader2 className="w-6 h-6 animate-spin" />
             <span className="text-muted-foreground">Loading orders...</span>
           </div>
-        ) : orders.length === 0 && deletedOrders.length === 0 ? (
+        ) : orders.length === 0 && deletedOrders.length === 0 && !deletedFailed ? (
           <Card>
             <CardContent className="py-12 text-center">
               <p className="text-muted-foreground">No wholesale orders found</p>
@@ -974,7 +988,7 @@ export default function WholesaleOrders() {
               <div className="space-y-2" data-testid="search-summary">
                 <p className="text-sm text-muted-foreground" data-testid="text-search-matches">
                   {matchCount === 0
-                    ? (isAdmin && visibleDeleted.length === 0
+                    ? (isAdmin && deletedRead && visibleDeleted.length === 0
                       ? `No order matches "${searchText}", deleted ones included.`
                       : `No order in the list matches "${searchText}".`)
                     : (
@@ -1001,6 +1015,20 @@ export default function WholesaleOrders() {
                   )}
                 </p>
                 {isAdmin && <DeletedInvoiceNotice matches={deletedInvoiceMatches} onShow={showDeleted} />}
+                {deletedUnread && (
+                  deletedLoading ? (
+                    <p className="text-sm text-muted-foreground" data-testid="text-deleted-search-loading">
+                      Still loading the deleted orders, so they aren't in this search yet.
+                    </p>
+                  ) : (
+                    <DeletedOrdersUnread
+                      text="The deleted orders couldn't be loaded, so this search doesn't cover them. An order that isn't in the list may have been deleted."
+                      retrying={deletedFetching}
+                      onRetry={() => refetchDeleted()}
+                      testId="text-deleted-search-unread"
+                    />
+                  )
+                )}
               </div>
             )}
           </div>
@@ -1043,6 +1071,12 @@ export default function WholesaleOrders() {
                       {visibleDeleted.length}
                     </Badge>
                   )}
+                  {/* Not a count of none: the list has not been read. */}
+                  {deletedFailed && (
+                    <Badge variant="outline" className="ml-2" aria-label="not loaded">
+                      ?
+                    </Badge>
+                  )}
                 </TabsTrigger>
               )}
             </TabsList>
@@ -1061,6 +1095,26 @@ export default function WholesaleOrders() {
 
             {isAdmin && (
               <TabsContent value="deleted">
+                {deletedUnread ? (
+                  <Card>
+                    <CardContent className="py-12">
+                      {deletedLoading ? (
+                        <div className="flex items-center justify-center gap-2" data-testid="text-deleted-loading">
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span className="text-muted-foreground">Loading deleted orders...</span>
+                        </div>
+                      ) : (
+                        <DeletedOrdersUnread
+                          text="The deleted orders couldn't be loaded. This is not an empty list: there may be deleted orders."
+                          retrying={deletedFetching}
+                          onRetry={() => refetchDeleted()}
+                          testId="text-deleted-unread"
+                          centered
+                        />
+                      )}
+                    </CardContent>
+                  </Card>
+                ) : (
                 <DeletedOrdersPanel
                   orders={visibleDeleted}
                   total={deletedOrders.length}
@@ -1073,6 +1127,7 @@ export default function WholesaleOrders() {
                     if (['pending', 'packaged', 'delivered'].includes(result.comesBack.status)) showTab(result.comesBack.status);
                   }}
                 />
+                )}
               </TabsContent>
             )}
           </Tabs>

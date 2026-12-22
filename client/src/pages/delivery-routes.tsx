@@ -276,7 +276,14 @@ export default function DeliveryRoutes() {
     },
   });
 
-  const { data: deliveryOrders = [], isLoading: ordersLoading } = useQuery<EnrichedOrder[]>({
+  // What the server last answered, or nothing yet: a day with no deliveries is an
+  // empty list, and a list that could not be read is not (review, 2026-12-21).
+  const {
+    data: deliveryOrdersRead,
+    isLoading: ordersLoading,
+    isError: ordersFailed,
+    refetch: refetchOrders,
+  } = useQuery<EnrichedOrder[]>({
     queryKey: ["/api/delivery/orders", dateKey],
     queryFn: async () => {
       const response = await fetch(
@@ -291,6 +298,7 @@ export default function DeliveryRoutes() {
     refetchOnWindowFocus: true,
     refetchInterval: 60_000,
   });
+  const deliveryOrders = deliveryOrdersRead ?? [];
 
   // Day's demand vs finished-goods stock — surfaces shortages BEFORE the route is built.
   const { data: stockCheck } = useQuery<{ rows: Array<{ label: string; needed: number; inStock: number | null; short: boolean }>; shortages: number }>({
@@ -305,12 +313,23 @@ export default function DeliveryRoutes() {
     refetchInterval: 60_000,
   });
 
-  const { data: customStops = [], isLoading: stopsLoading } = useQuery<DeliveryStop[]>({
+  const {
+    data: customStopsRead,
+    isLoading: stopsLoading,
+    isError: stopsFailed,
+    refetch: refetchStops,
+  } = useQuery<DeliveryStop[]>({
     queryKey: ["/api/delivery/stops"],
   });
+  const customStops = customStopsRead ?? [];
 
   // The leads tagged for this day's week, on offer as stops.
-  const { data: visitsData } = useQuery<{ week: string; visits: VisitOption[] }>({
+  const {
+    data: visitsData,
+    isLoading: visitsLoading,
+    isError: visitsFailed,
+    refetch: refetchVisits,
+  } = useQuery<{ week: string; visits: VisitOption[] }>({
     queryKey: ["/api/delivery/visits", dateKey],
     queryFn: async () => {
       const response = await fetch(`/api/delivery/visits/${dateKey}`);
@@ -507,9 +526,10 @@ export default function DeliveryRoutes() {
 
   // The tag counts only while it sits on a stop Optimize would route: an open
   // delivery with a pin, or a ticked visit or custom stop with one. Its name
-  // comes from the day's lists. While the list it belongs to is still loading
-  // the tag is kept and the saved route's name stands in: the server checks
-  // the tag against the day's stops either way.
+  // comes from the day's lists. Until the list it belongs to has been read,
+  // nothing on this page can say the stop is gone, so the tag is kept and the
+  // saved route's name stands in: the server checks the tag against the day's
+  // stops either way.
   const firstStopName = (() => {
     if (!firstStop) return null;
     if (firstStop.type === "order") {
@@ -527,10 +547,18 @@ export default function DeliveryRoutes() {
     const custom = customStops.find((s) => s.id === firstStop.id && s.latitude && s.longitude);
     return custom && selectedCustomStops.includes(custom.id) ? custom.name : null;
   })();
-  const firstStopListLoading = !firstStop
-    ? false
-    : firstStop.type === "order" ? ordersLoading : firstStop.type === "visit" ? !visitsData : stopsLoading;
-  const activeFirstStop = firstStop && (firstStopName != null || firstStopListLoading) ? firstStop : null;
+  // "Read" is an answer from the server, whatever it took to get one. A list
+  // that is still loading has none, and neither has one whose request failed
+  // or is waiting for a connection. Only the loading case used to count: a
+  // failed list read as an empty one, the tag was dropped, and Optimize (still
+  // on, with the saved route's own ticks put back) saved the day's route
+  // without its first stop (review, 2026-12-21).
+  const firstStopListRead = !firstStop
+    ? true
+    : firstStop.type === "order"
+      ? deliveryOrdersRead !== undefined
+      : firstStop.type === "visit" ? visitsData !== undefined : customStopsRead !== undefined;
+  const activeFirstStop = firstStop && (firstStopName != null || !firstStopListRead) ? firstStop : null;
   const firstStopLabel = firstStopName
     ?? (activeFirstStop
       ? optimizedRoute?.stops.find((s) => sameStop(activeFirstStop, { type: s.type, id: String(s.id) }))?.name ?? null
@@ -732,6 +760,18 @@ export default function DeliveryRoutes() {
                 {ordersLoading ? (
                   <div className="text-center py-8 text-muted-foreground">
                     Loading deliveries...
+                  </div>
+                ) : deliveryOrdersRead === undefined ? (
+                  // Not the same as a day with none: say so, and offer another go.
+                  <div className="flex flex-col items-center gap-3 py-8 text-center text-sm text-muted-foreground" data-testid="text-orders-load-failed">
+                    <span>
+                      {ordersFailed
+                        ? "Couldn't load this day's deliveries."
+                        : "Waiting for a connection to load this day's deliveries."}
+                    </span>
+                    <Button type="button" variant="outline" size="sm" onClick={() => refetchOrders()} data-testid="button-retry-orders">
+                      Try again
+                    </Button>
                   </div>
                 ) : deliveryOrders.length === 0 ? (
                   <div className="text-center py-8 text-muted-foreground">
@@ -1034,7 +1074,22 @@ export default function DeliveryRoutes() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                {visits.length === 0 ? (
+                {visitsLoading ? (
+                  <div className="text-center py-4 text-muted-foreground text-sm">
+                    Loading...
+                  </div>
+                ) : visitsData === undefined ? (
+                  <div className="flex flex-col items-center gap-3 py-4 text-center text-sm text-muted-foreground" data-testid="text-visits-load-failed">
+                    <span>
+                      {visitsFailed
+                        ? `Couldn't load this week's visits.${selectedVisits.length > 0 ? " The ones picked for this day's route stay picked." : ""}`
+                        : "Waiting for a connection to load this week's visits."}
+                    </span>
+                    <Button type="button" variant="outline" size="sm" onClick={() => refetchVisits()} data-testid="button-retry-visits">
+                      Try again
+                    </Button>
+                  </div>
+                ) : visits.length === 0 ? (
                   <div className="text-center py-4 text-muted-foreground text-sm">
                     No leads tagged for this week. Tag one from the Leads page.
                   </div>
@@ -1182,6 +1237,17 @@ export default function DeliveryRoutes() {
                 {stopsLoading ? (
                   <div className="text-center py-4 text-muted-foreground">
                     Loading...
+                  </div>
+                ) : customStopsRead === undefined ? (
+                  <div className="flex flex-col items-center gap-3 py-4 text-center text-sm text-muted-foreground" data-testid="text-stops-load-failed">
+                    <span>
+                      {stopsFailed
+                        ? `Couldn't load the custom stops.${selectedCustomStops.length > 0 ? " The ones picked for this day's route stay picked." : ""}`
+                        : "Waiting for a connection to load the custom stops."}
+                    </span>
+                    <Button type="button" variant="outline" size="sm" onClick={() => refetchStops()} data-testid="button-retry-stops">
+                      Try again
+                    </Button>
                   </div>
                 ) : customStops.length === 0 ? (
                   <div className="text-center py-4 text-muted-foreground text-sm">

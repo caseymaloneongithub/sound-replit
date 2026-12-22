@@ -6,7 +6,9 @@
  * DeletedOrdersPanel is the Deleted tab: each deleted order with its lines, when it was
  * deleted and by whom, and Put back. DeletedInvoiceNotice is what a search for a deleted
  * order's invoice number shows above the tabs, so the search never comes back empty with
- * nothing said. The server works out how an order would come back
+ * nothing said. DeletedOrdersUnread stands in for both when the deleted orders could not
+ * be read, which is not the same as there being none. The server works out how an order
+ * would come back
  * (server/wholesale-deleted-orders.ts); the wording of it is here, used before the click
  * and after it.
  */
@@ -139,6 +141,33 @@ export function DeletedInvoiceNotice({ matches, onShow }: { matches: DeletedWhol
           <Button variant="outline" size="sm" onClick={() => onShow(o.id)} data-testid={`button-show-deleted-${o.id}`}>Show it under Deleted</Button>
         </div>
       ))}
+    </div>
+  );
+}
+
+/**
+ * The deleted orders could not be read (the request failed, or the browser is offline).
+ * Said in so many words, with another go on offer: an unread list shown as an empty one
+ * is how a deleted invoice goes missing a second time (review, 2026-12-21).
+ */
+export function DeletedOrdersUnread({ text, retrying, onRetry, testId, centered = false }: {
+  text: string;
+  retrying: boolean;
+  onRetry: () => void;
+  testId: string;
+  centered?: boolean;
+}) {
+  return (
+    <div
+      className={`flex flex-wrap items-center gap-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100 ${centered ? "justify-center text-center" : "justify-between"}`}
+      role="status"
+      data-testid={testId}
+    >
+      <span>{text}</span>
+      <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={retrying} data-testid={`${testId}-retry`}>
+        {retrying && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+        Try again
+      </Button>
     </div>
   );
 }
