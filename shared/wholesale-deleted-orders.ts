@@ -42,6 +42,7 @@ export type ComesBack = {
 export type DeletedWholesaleOrder = {
   id: string;
   invoiceNumber: string;
+  customerId: string;
   customerName: string;
   locationName: string | null;
   fulfillmentMethod: string;

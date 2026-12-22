@@ -35,12 +35,14 @@ import WholesalePlaceOrder from "@/pages/wholesale-place-order";
 import WholesaleOrders from "@/pages/wholesale-orders";
 import WholesaleDeliveryReport from "@/pages/wholesale-delivery-report";
 import WholesaleCustomers from "@/pages/wholesale-customers";
+import WholesaleCustomerHistory from "@/pages/wholesale-customer-history";
 import WholesaleInvoice from "@/pages/wholesale-invoice";
 import WholesaleInvoices from "@/pages/wholesale-invoices";
 import WholesalePaymentSuccess from "@/pages/wholesale-payment-success";
 import RetailOrders from "@/pages/retail-orders";
 import RetailSubscriptions from "@/pages/retail-subscriptions";
 import RetailCustomers from "@/pages/retail-customers";
+import RetailCustomerHistory from "@/pages/retail-customer-history";
 import Materials from "@/pages/materials";
 import MaterialCountSheet from "@/pages/material-count-sheet";
 import MaterialCountEntry from "@/pages/material-count-entry";
@@ -136,6 +138,9 @@ function Router() {
       <StaffProtectedRoute path="/staff-portal/wholesale/orders" component={WholesaleOrders} />
       <StaffProtectedRoute path="/staff-portal/wholesale/delivery-report" component={WholesaleDeliveryReport} />
       <AdminProtectedRoute path="/staff-portal/wholesale/customers" component={WholesaleCustomers} />
+      {/* One customer's own page: orders, deliveries, invoices and payments (owner, 2026-12-21).
+          Admins only, like the lists they hang from: staff see a customer's name as plain text. */}
+      <AdminProtectedRoute path="/staff-portal/wholesale/customers/:id" component={WholesaleCustomerHistory} />
       <AdminProtectedRoute path="/staff-portal/wholesale/leads" component={LeadsPage} />
       <StaffProtectedRoute path="/staff-portal/wholesale/delivery-routes" component={DeliveryRoutes} />
       {/* Driver mode: the delivery day on a phone (owner, 2026-09-22). Short path — it's the installed app's start page. */}
@@ -162,6 +167,7 @@ function Router() {
       <StaffProtectedRoute path="/retail/orders" component={RetailOrders} />
       <AdminProtectedRoute path="/retail/subscriptions" component={RetailSubscriptions} />
       <AdminProtectedRoute path="/retail/customers" component={RetailCustomers} />
+      <AdminProtectedRoute path="/retail/customers/:id" component={RetailCustomerHistory} />
       {/* Catalog admin: every save on these pages is admin-only on the server and the
           sidebar already hides them from staff, so the pages are admin-only too
           (owner, 2026-10-20: no buttons staff can't use). */}

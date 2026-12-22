@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { WHOLESALE_STOCK_OUT_STATUSES, isOpenWholesaleStatus, type ComesBack, type DeletedWholesaleOrder, type PutBackResult } from "@shared/wholesale-deleted-orders";
@@ -135,7 +136,7 @@ export function DeletedInvoiceNotice({ matches, onShow }: { matches: DeletedWhol
         <div key={o.id} className={`${box} flex flex-wrap items-center justify-between gap-2`} data-testid={`notice-deleted-${o.id}`}>
           <span>
             <Trash2 className="mr-1.5 inline h-3.5 w-3.5 align-[-2px]" />
-            <strong>{o.invoiceNumber}</strong> ({o.customerName}, {dollars(o.totalAmount)}) was deleted on {dayAndTime(o.deletedAt)}
+            <strong>{o.invoiceNumber}</strong> (<WholesaleCustomerLink id={o.customerId}>{o.customerName}</WholesaleCustomerLink>, {dollars(o.totalAmount)}) was deleted on {dayAndTime(o.deletedAt)}
             {o.deletedBy ? ` by ${o.deletedBy}` : ". Who deleted it was not recorded"}.
           </span>
           <Button variant="outline" size="sm" onClick={() => onShow(o.id)} data-testid={`button-show-deleted-${o.id}`}>Show it under Deleted</Button>
@@ -172,11 +173,13 @@ export function DeletedOrdersUnread({ text, retrying, onRetry, testId, centered 
   );
 }
 
-export function DeletedOrdersPanel({ orders, total, deleterRecorded, statusLabel, openOrder, onPutBack }: {
-  /** The deleted orders to list: all of them, or those a search matched. */
+export function DeletedOrdersPanel({ orders, total, emptyText, deleterRecorded, statusLabel, openOrder, onPutBack }: {
+  /** The deleted orders to list: all of them, or those a search or a chosen customer leaves. */
   orders: DeletedWholesaleOrder[];
   /** How many there are before any search. */
   total: number;
+  /** What to say when there are deleted orders and none is listed. Without it: that none matches the search. */
+  emptyText?: string;
   deleterRecorded: boolean;
   statusLabel: Labeler;
   /** An order to open the lines of, when the page sends someone here for it: a new object each time it does. */
@@ -259,7 +262,7 @@ export function DeletedOrdersPanel({ orders, total, deleterRecorded, statusLabel
       {orders.length === 0 ? (
         <Card>
           <CardContent className="py-12 text-center">
-            <p className="text-muted-foreground">No deleted orders match the search.</p>
+            <p className="text-muted-foreground" data-testid="text-no-deleted-listed">{emptyText ?? "No deleted orders match the search."}</p>
           </CardContent>
         </Card>
       ) : (
@@ -297,7 +300,7 @@ export function DeletedOrdersPanel({ orders, total, deleterRecorded, statusLabel
                       </TableCell>
                       <TableCell className="min-w-[11rem]">
                         <div className="font-medium">
-                          {o.customerName}
+                          <WholesaleCustomerLink id={o.customerId}>{o.customerName}</WholesaleCustomerLink>
                           {o.locationName && o.locationName !== "Main Location" && (
                             <span className="font-normal text-muted-foreground"> — {o.locationName}</span>
                           )}

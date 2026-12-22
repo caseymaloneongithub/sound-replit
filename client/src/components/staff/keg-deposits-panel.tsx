@@ -19,10 +19,13 @@ import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { refundErrorToast } from "@/lib/refund-errors";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { RetailCustomerLink } from "@/components/customers/customer-link";
 
 type KegDeposit = {
   orderId: string;
   orderNumber: string;
+  /** The shop account the order was placed from, when there was one. */
+  userId?: string | null;
   customerName: string;
   customerEmail: string;
   customerPhone: string;
@@ -89,7 +92,7 @@ function StatCard({ label, value }: { label: string; value: string }) {
 function CustomerCell({ d }: { d: KegDeposit }) {
   return (
     <TableCell>
-      <div className="font-medium">{d.customerName}</div>
+      <div className="font-medium"><RetailCustomerLink userId={d.userId} email={d.customerEmail}>{d.customerName}</RetailCustomerLink></div>
       <div className="text-xs text-muted-foreground break-all">{d.customerEmail}</div>
       {d.customerPhone && <div className="text-xs text-muted-foreground whitespace-nowrap">{d.customerPhone}</div>}
     </TableCell>
@@ -166,7 +169,7 @@ function PhoneRow({ d, children }: { d: KegDeposit; children: ReactNode }) {
     <li className="p-4 space-y-1.5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="font-medium">{d.customerName}</div>
+          <div className="font-medium"><RetailCustomerLink userId={d.userId} email={d.customerEmail}>{d.customerName}</RetailCustomerLink></div>
           <div className="text-xs text-muted-foreground break-all">{d.customerEmail}</div>
           {d.customerPhone && <div className="text-xs text-muted-foreground">{d.customerPhone}</div>}
         </div>

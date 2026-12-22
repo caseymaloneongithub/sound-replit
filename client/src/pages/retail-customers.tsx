@@ -21,6 +21,7 @@ import { Loader2, MoreHorizontal } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
+import { RetailCustomerLink } from "@/components/customers/customer-link";
 import {
   RETAIL_SALES_TAX_RATE, dollars, leavesChargeOpen, staffOrderTotals, unsettledMessage,
   type CardOnFile, type StaffChargeFailure, type UnsettledCharge,
@@ -171,7 +172,7 @@ export default function RetailCustomers() {
                     {customers.map((customer) => (
                       <TableRow key={customer.id} data-testid={`customer-row-${customer.id}`}>
                         <TableCell className="font-medium">
-                          {customer.firstName} {customer.lastName}
+                          <RetailCustomerLink userId={customer.id}>{customer.firstName} {customer.lastName}</RetailCustomerLink>
                         </TableCell>
                         <TableCell className="text-muted-foreground">{customer.email}</TableCell>
                         <TableCell className="text-muted-foreground">{customer.phoneNumber}</TableCell>

@@ -22,6 +22,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { AddressAutofillFields } from "@/components/address-autofill";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 interface DeliveryStop {
   id: string;
@@ -796,7 +797,7 @@ export default function DeliveryRoutes() {
                         <div className="flex items-center gap-3">
                           <div>
                             <p className="font-medium">
-                              {order.customer?.businessName || "Unknown"}
+                              <WholesaleCustomerLink id={order.customer ? order.customerId : null}>{order.customer?.businessName || "Unknown"}</WholesaleCustomerLink>
                               {order.location?.locationName && order.location.locationName !== "Main Location" && (
                                 <span className="font-normal text-muted-foreground"> — {order.location.locationName}</span>
                               )}
@@ -837,7 +838,7 @@ export default function DeliveryRoutes() {
                             data-testid={`delivered-order-${order.id}`}
                           >
                             <span>
-                              {order.customer?.businessName || "Unknown"}
+                              <WholesaleCustomerLink id={order.customer ? order.customerId : null}>{order.customer?.businessName || "Unknown"}</WholesaleCustomerLink>
                               {order.location?.locationName && order.location.locationName !== "Main Location" && ` — ${order.location.locationName}`}
                             </span>
                             <Badge variant="outline">Delivered</Badge>

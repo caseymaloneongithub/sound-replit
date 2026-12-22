@@ -54,6 +54,8 @@ export async function countHeldDeposits(): Promise<number> {
 export type KegDeposit = {
   orderId: string;
   orderNumber: string;
+  /** The shop account the order was placed from: the page links the name to it. */
+  userId: string | null;
   customerName: string;
   customerEmail: string;
   customerPhone: string;
@@ -111,6 +113,7 @@ export async function listKegDeposits(which: "held" | "returned", page: { limit:
     .select({
       orderId: retailOrders.id,
       orderNumber: retailOrders.orderNumber,
+      userId: retailOrders.userId,
       customerName: retailOrders.customerName,
       customerEmail: retailOrders.customerEmail,
       customerPhone: retailOrders.customerPhone,

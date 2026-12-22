@@ -18,6 +18,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { KegDepositsPanel } from "@/components/staff/keg-deposits-panel";
 import type { RetailOrder } from "@shared/schema";
+import { RetailCustomerLink } from "@/components/customers/customer-link";
 
 interface OrderItem {
   id: string;
@@ -450,7 +451,7 @@ export default function RetailOrders() {
                             #{order.orderNumber}
                           </TableCell>
                           <TableCell data-testid={`text-customer-name-${order.id}`}>
-                            {order.customerName}
+                            <RetailCustomerLink userId={order.userId} email={order.customerEmail}>{order.customerName}</RetailCustomerLink>
                           </TableCell>
                           <TableCell>
                             <div className="text-sm">

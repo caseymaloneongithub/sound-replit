@@ -13,6 +13,7 @@ import { DeliveriesTabs, useSharedDeliveryDate } from "@/components/staff/delive
 import { format, startOfWeek, endOfWeek, addDays } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
 import { apiRequest } from "@/lib/queryClient";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 type ReportView = "daily" | "weekly";
 
@@ -243,7 +244,7 @@ export default function WholesaleDeliveryReport() {
                               <div className="flex-1">
                                 <div className="flex items-center gap-3 mb-2">
                                   <h3 className="font-semibold text-lg">
-                                    {customer?.businessName || 'Unknown Customer'}
+                                    <WholesaleCustomerLink id={customer?.id}>{customer?.businessName || 'Unknown Customer'}</WholesaleCustomerLink>
                                     {(order as any).location?.locationName && (order as any).location.locationName !== 'Main Location' && (
                                       <span className="font-normal text-muted-foreground"> — {(order as any).location.locationName}</span>
                                     )}

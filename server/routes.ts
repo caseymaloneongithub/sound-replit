@@ -37,6 +37,7 @@ import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
+import { registerCustomerHistoryRoutes } from "./customer-history";
 import { breweryToday } from "@shared/material-health";
 import {
   frequencyToDays,
@@ -10047,6 +10048,8 @@ If you have any questions, please don't hesitate to reach out!`,
         ...retail.map(o => ({
           id: o.id,
           kind: 'retail' as const,
+          // Whose order it is, for the link from the name to the customer's page (admins).
+          customer: o.userId ? { kind: 'retail' as const, id: o.userId } : null,
           title: o.customerName,
           reference: o.orderNumber,
           // Shipped orders (owner, 2026-10-05) say where they're going; the client
@@ -10098,6 +10101,7 @@ If you have any questions, please don't hesitate to reach out!`,
         ...wholesale.map(o => ({
           id: o.id,
           kind: 'wholesale' as const,
+          customer: { kind: 'wholesale' as const, id: o.customerId },
           fulfillment: (o.fulfillmentMethod === 'pickup' ? 'pickup' : 'delivery') as 'pickup' | 'delivery',
           shipping: null,
           title: o.locationName && o.locationName !== 'Main Location' ? `${o.businessName} — ${o.locationName}` : o.businessName,
@@ -15028,6 +15032,8 @@ If you have any questions, please don't hesitate to reach out!`,
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
   registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
   registerDeletedWholesaleOrderRoutes(app, { isAuthenticated, isAdmin });
+  // A customer's own page: orders, deliveries, invoices and payments in one answer. Admins only.
+  registerCustomerHistoryRoutes(app, { isAuthenticated, isAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

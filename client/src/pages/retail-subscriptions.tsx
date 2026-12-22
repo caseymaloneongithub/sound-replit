@@ -21,6 +21,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { format } from "date-fns";
 import type { RetailSubscription, RetailProduct, Flavor } from "@shared/schema";
+import { RetailCustomerLink } from "@/components/customers/customer-link";
 
 type RetailCustomer = {
   id: string;
@@ -515,7 +516,7 @@ export default function RetailSubscriptions() {
                         <div className="flex-1">
                           <div className="flex items-center gap-3 mb-2">
                             <CardTitle className="text-lg" style={{ fontFamily: 'var(--font-heading)' }}>
-                              {subscription.customerName}
+                              <RetailCustomerLink userId={subscription.userId} email={subscription.customerEmail}>{subscription.customerName}</RetailCustomerLink>
                             </CardTitle>
                             <Badge className={getStatusColor(subscription.status)}>
                               {getStatusLabel(subscription.status)}

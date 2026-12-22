@@ -202,6 +202,7 @@ export async function listDeletedWholesaleOrders(now: Date = new Date()): Promis
     return {
       id: o.id,
       invoiceNumber: o.invoiceNumber,
+      customerId: o.customerId,
       customerName: r.customerName,
       locationName: r.locationName,
       fulfillmentMethod: o.fulfillmentMethod,

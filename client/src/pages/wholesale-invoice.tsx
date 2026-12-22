@@ -14,6 +14,7 @@ import { useLocation } from "wouter";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import type { User } from "@shared/schema";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 export default function WholesaleInvoice() {
   // Mounted at both the staff path and a customer path. Customers previously landed on
@@ -304,6 +305,13 @@ export default function WholesaleInvoice() {
             </Button>
           )}
           <h1 className="text-lg font-semibold">Invoice {order.invoiceNumber}</h1>
+          {/* Whose invoice, as the way to the customer's page. In the bar, which is left
+              off paper, and for an admin only: a customer's copy has no such link. */}
+          {isAdmin && customer && (
+            <span className="hidden min-w-0 truncate text-sm text-muted-foreground sm:inline" data-testid="text-invoice-customer">
+              <WholesaleCustomerLink id={customer.id}>{customer.businessName}</WholesaleCustomerLink>
+            </span>
+          )}
           <div className="ml-auto flex items-center gap-2">
             {/* A bank debit already in flight: no pay button, or the customer pays twice. */}
             {order.paymentInitiatedAt && !order.paidAt && (

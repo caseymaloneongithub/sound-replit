@@ -20,7 +20,9 @@ import { Eye, CalendarIcon, FileText, ArrowUpDown, Loader2, ChevronRight, Chevro
 import { StaffLayout } from "@/components/staff/staff-layout";
 import { DeletedOrdersPanel, DeletedInvoiceNotice, DeletedOrdersUnread, DELETED_ORDERS_KEY, searchKey } from "@/components/wholesale/deleted-orders";
 import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { CustomerFilter, filterCustomers, useCustomerFilter } from "@/components/customers/customer-filter";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { format } from "date-fns";
@@ -42,6 +44,10 @@ function getStatusLabel(status: string): string {
     default: return status;
   }
 }
+
+// The tabs, in the order they stand. All holds every order whatever its status (owner,
+// 2026-12-21); Deleted is an admin's.
+const TABS = ['pending', 'packaged', 'delivered', 'all', 'deleted'];
 
 interface EditItem {
   unitTypeId: string;
@@ -67,14 +73,17 @@ function routeNote(data: any): string | undefined {
 export default function WholesaleOrders() {
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
-  // A link can ask for the Deleted tab: the Invoices page points there for an invoice
-  // that isn't in its lists.
-  const [activeTab, setActiveTab] = useState(() =>
-    new URLSearchParams(window.location.search).get('tab') === 'deleted' ? 'deleted' : 'pending');
+  // A link can ask for a tab: the Invoices page points at Deleted for an invoice that
+  // isn't in its lists, and a customer's page at All with that customer chosen.
+  const [activeTab, setActiveTab] = useState(() => {
+    const asked = new URLSearchParams(window.location.search).get('tab') ?? '';
+    return TABS.includes(asked) ? asked : 'pending';
+  });
   const [sortOrders, setSortOrders] = useState<Record<string, 'asc' | 'desc'>>({
     pending: 'asc',      // oldest to newest by default
     packaged: 'desc',
     delivered: 'desc',
+    all: 'desc',
   });
   // Bulk delivery-day assignment: row checkboxes feed this; cleared on tab switch
   // so a hidden selection can never be acted on from another tab.
@@ -106,16 +115,29 @@ export default function WholesaleOrders() {
 
   // Finding one order across every tab: by invoice number, customer, store or PO number.
   const [search, setSearch] = useState('');
+  // One customer's orders, on every tab (owner, 2026-12-21: "easily filter wholesale
+  // orders and invoices by customer"). Kept in the address as ?customer=, so a reload
+  // keeps it and a customer's page can link straight here.
+  const [customerId, setCustomerId] = useCustomerFilter();
   // The deleted order a search sent someone to: the Deleted tab opens its lines. A new
   // object each time, so asking for the same order again opens it again.
   const [openDeleted, setOpenDeleted] = useState<{ id: string } | null>(null);
 
-  const { data: ordersData, isLoading } = useQuery<{ orders: (WholesaleOrder & { locationName?: string | null; locationEmail?: string | null; locationContactName?: string | null; locationContactPhone?: string | null })[]; total: number }>({
+  const {
+    data: ordersData,
+    isLoading,
+    isFetching: ordersFetching,
+    error: ordersError,
+    refetch: refetchOrders,
+  } = useQuery<{ orders: (WholesaleOrder & { locationName?: string | null; locationEmail?: string | null; locationContactName?: string | null; locationContactPhone?: string | null })[]; total: number }>({
     queryKey: ["/api/wholesale/orders"],
   });
   const orders = ordersData?.orders ?? [];
+  // Asked for and not read: the request failed, or it waits for a connection. That is
+  // not a brewery with no orders, and the page must not say it is.
+  const ordersUnread = ordersData === undefined && !isLoading;
 
-  const { data: customers = [] } = useQuery<WholesaleCustomer[]>({
+  const { data: customers = [], isLoading: customersLoading } = useQuery<WholesaleCustomer[]>({
     queryKey: ["/api/wholesale/customers"],
   });
 
@@ -148,9 +170,25 @@ export default function WholesaleOrders() {
   const query = searchKey(search);
   const customerNames = new Map(customers.map(c => [c.id, c.businessName]));
   const matchesSearch = (fields: Array<string | null | undefined>) => !query || fields.some(field => searchKey(field).includes(query));
-  const visibleOrders = orders.filter(o => matchesSearch([o.invoiceNumber, customerNames.get(o.customerId), o.locationName, o.poNumber]));
-  const visibleDeleted = deletedOrders.filter(d => matchesSearch([d.invoiceNumber, d.customerName, d.locationName, d.poNumber]));
-  const deletedInvoiceMatches = query ? deletedOrders.filter(d => searchKey(d.invoiceNumber).includes(query)) : [];
+  const orderMatches = (o: (typeof orders)[number]) => matchesSearch([o.invoiceNumber, customerNames.get(o.customerId), o.locationName, o.poNumber]);
+  const deletedMatches = (d: (typeof deletedOrders)[number]) => matchesSearch([d.invoiceNumber, d.customerName, d.locationName, d.poNumber]);
+  // The chosen customer narrows every tab too, Deleted included.
+  const ofCustomer = <T extends { customerId: string }>(rows: T[]) => (customerId ? rows.filter(row => row.customerId === customerId) : rows);
+  const visibleOrders = ofCustomer(orders).filter(orderMatches);
+  const visibleDeleted = ofCustomer(deletedOrders).filter(deletedMatches);
+  const deletedInvoiceMatches = query ? ofCustomer(deletedOrders).filter(d => searchKey(d.invoiceNumber).includes(query)) : [];
+  // What the chosen customer keeps out of a typed search: other customers' orders that
+  // match it. Said under the search, so a search never comes back empty only because a
+  // customer was still chosen.
+  const hiddenByCustomer = customerId && query
+    ? orders.filter(o => o.customerId !== customerId && orderMatches(o)).length
+      + deletedOrders.filter(d => d.customerId !== customerId && deletedMatches(d)).length
+    : 0;
+  const who = (customerId && customerNames.get(customerId)) || 'this customer';
+  // Each customer with how many orders are theirs and the stores they order for, which
+  // is what the filter suggests from.
+  const filterChoices = filterCustomers(customers, orders);
+  const narrowed = !!query || !!customerId;
 
   const { data: unitTypes = [] } = useQuery<(WholesaleUnitType & { flavors?: Flavor[] })[]>({
     queryKey: ["/api/wholesale-unit-types", 'withFlavors'],
@@ -465,8 +503,9 @@ export default function WholesaleOrders() {
     });
   };
 
+  // `status` is a tab: one of the three statuses, or 'all' for every order.
   const getFilteredAndSortedOrders = (status: string) => {
-    const filtered = visibleOrders.filter(order => order.status === status);
+    const filtered = visibleOrders.filter(order => status === 'all' || order.status === status);
     const sortOrder = sortOrders[status] || 'desc';
     
     return filtered.sort((a, b) => {
@@ -479,15 +518,18 @@ export default function WholesaleOrders() {
   const renderOrdersTable = (status: string) => {
     const filteredOrders = getFilteredAndSortedOrders(status);
     const sortOrder = sortOrders[status] || 'desc';
+    // "pending orders", "Pending Orders"; on the All tab just "orders".
+    const kind = status === 'all' ? '' : `${getStatusLabel(status).toLowerCase()} `;
+    const Kind = status === 'all' ? '' : `${getStatusLabel(status)} `;
 
     if (filteredOrders.length === 0) {
       return (
         <Card>
           <CardContent className="py-12 text-center">
-            <p className="text-muted-foreground">
+            <p className="text-muted-foreground" data-testid={`text-no-orders-${status}`}>
               {query
-                ? `No ${getStatusLabel(status).toLowerCase()} orders match "${searchText}"`
-                : `No ${getStatusLabel(status).toLowerCase()} orders found`}
+                ? `No ${kind}orders${customerId ? ` for ${who}` : ''} match "${searchText}"`
+                : customerId ? `No ${kind}orders for ${who}` : `No ${kind}orders found`}
             </p>
           </CardContent>
         </Card>
@@ -499,8 +541,11 @@ export default function WholesaleOrders() {
     const totalAmount = filteredOrders.reduce((sum, order) => sum + Number(order.totalAmount), 0);
 
     // Bulk delivery-day assignment lives on the open tabs; delivered orders keep
-    // their dates (a date change there re-anchors net-30 due dates one at a time).
-    const allowBulk = status !== 'delivered';
+    // their dates (a date change there re-anchors net-30 due dates one at a time). The
+    // All tab holds delivered orders too, so it has no bulk bar and no prep list: both
+    // are the open tabs' work.
+    const isOpenTab = status === 'pending' || status === 'packaged';
+    const allowBulk = isOpenTab;
     const selectedIds = filteredOrders.filter(o => selectedForBulk.has(o.id)).map(o => o.id);
 
     // Consolidate items for all orders in this status
@@ -529,15 +574,21 @@ export default function WholesaleOrders() {
 
     return (
       <div className="space-y-4">
-        {/* Consolidated Items Summary - Grid Layout (hide for delivered orders) */}
-        {consolidatedList.length > 0 && status !== 'delivered' && (
+        {/* Consolidated Items Summary - Grid Layout (the open tabs only) */}
+        {consolidatedList.length > 0 && isOpenTab && (
           <Card>
             <CardContent className="pt-6">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="font-semibold text-lg">
                   Items to Prepare
-                  {/* Narrowed by a search, this is not the whole prep list: say so. */}
-                  {query && <span className="ml-2 text-sm font-normal text-muted-foreground">for the orders matching "{searchText}" only</span>}
+                  {/* Narrowed by a search or to one customer, this is not the whole prep list: say so. */}
+                  {narrowed && (
+                    <span className="ml-2 text-sm font-normal text-muted-foreground" data-testid={`text-prep-narrowed-${status}`}>
+                      {customerId
+                        ? (query ? `for ${who}, orders matching "${searchText}" only` : `for ${who} only`)
+                        : `for the orders matching "${searchText}" only`}
+                    </span>
+                  )}
                 </h3>
                 <Badge variant="secondary" data-testid={`badge-item-count-${status}`}>
                   {consolidatedList.length} {consolidatedList.length === 1 ? 'item type' : 'item types'}
@@ -678,8 +729,10 @@ export default function WholesaleOrders() {
             <TableBody>
               {/* Summary Row */}
               <TableRow className="bg-muted/50 font-semibold" data-testid={`row-summary-${status}`}>
-                <TableCell colSpan={allowBulk ? 7 : 6}>
-                  {query ? `${getStatusLabel(status)} Orders Matching "${searchText}"` : `Total ${getStatusLabel(status)} Orders`}
+                <TableCell colSpan={allowBulk ? 7 : 6} data-testid={`text-summary-${status}`}>
+                  {narrowed
+                    ? `${Kind}Orders${customerId ? ` for ${who}` : ''}${query ? ` Matching "${searchText}"` : ''}`
+                    : status === 'all' ? 'All Orders' : `Total ${Kind}Orders`}
                 </TableCell>
                 <TableCell className="text-right" data-testid={`text-total-amount-${status}`}>
                   {showsRevenue ? `$${totalAmount.toFixed(2)}` : null}
@@ -722,7 +775,7 @@ export default function WholesaleOrders() {
                       </TableCell>
                       <TableCell>
                         <div className="font-medium" data-testid={`text-customer-${order.id}`}>
-                          {customer?.businessName || 'Unknown Customer'}
+                          <WholesaleCustomerLink id={customer?.id}>{customer?.businessName || 'Unknown Customer'}</WholesaleCustomerLink>
                           {order.locationName && order.locationName !== 'Main Location' && (
                             <span className="font-normal text-muted-foreground"> — {order.locationName}</span>
                           )}
@@ -906,6 +959,7 @@ export default function WholesaleOrders() {
     pending: visibleOrders.filter(o => o.status === 'pending').length,
     packaged: visibleOrders.filter(o => o.status === 'packaged').length,
     delivered: visibleOrders.filter(o => o.status === 'delivered').length,
+    all: visibleOrders.length,
   };
   // Where a search's matches are, as links to the tabs that hold them.
   const matchTabs = [
@@ -917,7 +971,18 @@ export default function WholesaleOrders() {
   // The Deleted tab is an admin's. Anyone else who lands on it (a link, a login that is
   // not an admin's) sees Pending.
   const shownTab = activeTab === 'deleted' && !isAdmin ? 'pending' : activeTab;
-  const showTab = (tab: string) => { setActiveTab(tab); setSelectedForBulk(new Set()); };
+  const showTab = (tab: string) => {
+    setActiveTab(tab);
+    setSelectedForBulk(new Set());
+    // The tab is kept in the address, beside the chosen customer, so a reload shows the
+    // same list. Pending is the page's own first tab and needs no saying.
+    const url = new URL(window.location.href);
+    if (tab === 'pending') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', tab);
+    window.history.replaceState(window.history.state, '', url);
+  };
+  // A selection made before the list was narrowed is dropped, as on a tab switch.
+  const chooseCustomer = (id: string | null) => { setCustomerId(id); setSelectedForBulk(new Set()); };
   const showDeleted = (orderId?: string) => {
     if (orderId) setOpenDeleted({ id: orderId });
     showTab('deleted');
@@ -950,6 +1015,21 @@ export default function WholesaleOrders() {
             <Loader2 className="w-6 h-6 animate-spin" />
             <span className="text-muted-foreground">Loading orders...</span>
           </div>
+        ) : ordersUnread ? (
+          // Not read is not empty: say which, with a way to ask again.
+          <Card>
+            <CardContent className="flex flex-col items-center gap-3 py-12 text-center" data-testid="text-orders-unread">
+              <p className="text-muted-foreground">
+                {ordersError
+                  ? `The orders couldn't be loaded: ${apiErrorMessage(ordersError, 'the request failed')}`
+                  : 'Waiting for a connection to load the orders.'}
+              </p>
+              <Button variant="outline" size="sm" onClick={() => refetchOrders()} disabled={ordersFetching} data-testid="button-retry-orders">
+                {ordersFetching && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                Try again
+              </Button>
+            </CardContent>
+          </Card>
         ) : orders.length === 0 && deletedOrders.length === 0 && !deletedFailed ? (
           <Card>
             <CardContent className="py-12 text-center">
@@ -959,7 +1039,10 @@ export default function WholesaleOrders() {
         ) : (
           <>
           <div className="mb-6 space-y-3">
-            <div className="relative max-w-md">
+            {/* Kept to the width of the screen: the table below can be wider than it, and
+                the filter must not ride out of view with it. */}
+            <div className="flex max-w-[calc(100vw-3rem)] flex-wrap items-center gap-3">
+            <div className="relative w-full max-w-md">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
@@ -984,16 +1067,32 @@ export default function WholesaleOrders() {
                 </button>
               )}
             </div>
-            {query && (
+            <CustomerFilter
+              customers={filterChoices}
+              value={customerId}
+              onChange={chooseCustomer}
+              noun={['order', 'orders']}
+              loading={customersLoading}
+            />
+            </div>
+            {narrowed && (
               <div className="space-y-2" data-testid="search-summary">
                 <p className="text-sm text-muted-foreground" data-testid="text-search-matches">
+                  {/* Three sentences, one shape: a typed search, a chosen customer, or both. */}
                   {matchCount === 0
-                    ? (isAdmin && deletedRead && visibleDeleted.length === 0
-                      ? `No order matches "${searchText}", deleted ones included.`
-                      : `No order in the list matches "${searchText}".`)
+                    ? (() => {
+                      const everywhere = isAdmin && deletedRead && visibleDeleted.length === 0;
+                      if (!query) return everywhere ? `No orders for ${who}, deleted ones included.` : `No orders in the list for ${who}.`;
+                      const whose = customerId ? ` for ${who}` : '';
+                      return everywhere
+                        ? `No order${whose} matches "${searchText}", deleted ones included.`
+                        : `No order in the list${whose} matches "${searchText}".`;
+                    })()
                     : (
                       <>
-                        {matchCount} {matchCount === 1 ? 'order matches' : 'orders match'} "{searchText}":{' '}
+                        {matchCount} {matchCount === 1 ? 'order' : 'orders'}
+                        {customerId && ` for ${who}`}
+                        {query && <> {matchCount === 1 ? 'matches' : 'match'} "{searchText}"</>}:{' '}
                         {matchTabs.map((part, i) => (
                           <Fragment key={part.tab}>
                             {i > 0 && ', '}
@@ -1003,26 +1102,43 @@ export default function WholesaleOrders() {
                         .
                       </>
                     )}
-                  {visibleDeleted.length > 0 && (
-                    <>
-                      {' '}
-                      {tabLink('deleted', `${visibleDeleted.length} deleted ${visibleDeleted.length === 1 ? 'order' : 'orders'}`)}
-                      {' '}
-                      {matchCount === 0
-                        ? (visibleDeleted.length === 1 ? 'does' : 'do')
-                        : (visibleDeleted.length === 1 ? 'matches too' : 'match too')}.
-                    </>
-                  )}
+                  {visibleDeleted.length > 0 && (() => {
+                    const one = visibleDeleted.length === 1;
+                    const link = tabLink('deleted', `${visibleDeleted.length} deleted ${one ? 'order' : 'orders'}`);
+                    // A chosen customer alone has no verb to answer: "There is 1 deleted order."
+                    if (!query) return <>{' '}There {one ? 'is' : 'are'}{matchCount > 0 ? ' also' : ''} {link}.</>;
+                    return (
+                      <>
+                        {' '}
+                        {link}
+                        {' '}
+                        {matchCount === 0 ? (one ? 'does' : 'do') : (one ? 'matches too' : 'match too')}.
+                      </>
+                    );
+                  })()}
                 </p>
+                {hiddenByCustomer > 0 && (
+                  <p className="text-sm text-muted-foreground" data-testid="text-other-customers-match">
+                    {hiddenByCustomer} {hiddenByCustomer === 1 ? "order of another customer matches" : "orders of other customers match"} "{searchText}".{' '}
+                    <button
+                      type="button"
+                      className="underline underline-offset-2 hover:text-foreground"
+                      onClick={() => chooseCustomer(null)}
+                      data-testid="button-show-all-customers"
+                    >
+                      Show all customers
+                    </button>
+                  </p>
+                )}
                 {isAdmin && <DeletedInvoiceNotice matches={deletedInvoiceMatches} onShow={showDeleted} />}
                 {deletedUnread && (
                   deletedLoading ? (
                     <p className="text-sm text-muted-foreground" data-testid="text-deleted-search-loading">
-                      Still loading the deleted orders, so they aren't in this search yet.
+                      Still loading the deleted orders, so they aren't counted here yet.
                     </p>
                   ) : (
                     <DeletedOrdersUnread
-                      text="The deleted orders couldn't be loaded, so this search doesn't cover them. An order that isn't in the list may have been deleted."
+                      text="The deleted orders couldn't be loaded, so they aren't covered here. An order that isn't in the list may have been deleted."
                       retrying={deletedFetching}
                       onRetry={() => refetchDeleted()}
                       testId="text-deleted-search-unread"
@@ -1062,6 +1178,15 @@ export default function WholesaleOrders() {
                   </Badge>
                 )}
               </TabsTrigger>
+              {/* Every order whatever its status, newest first (owner, 2026-12-21). */}
+              <TabsTrigger value="all" data-testid="tab-all">
+                All
+                {orderCounts.all > 0 && (
+                  <Badge variant="secondary" className="ml-2">
+                    {orderCounts.all}
+                  </Badge>
+                )}
+              </TabsTrigger>
               {/* Deleted orders: an admin's to see and put back. */}
               {isAdmin && (
                 <TabsTrigger value="deleted" data-testid="tab-deleted">
@@ -1093,6 +1218,10 @@ export default function WholesaleOrders() {
               {renderOrdersTable('delivered')}
             </TabsContent>
 
+            <TabsContent value="all">
+              {renderOrdersTable('all')}
+            </TabsContent>
+
             {isAdmin && (
               <TabsContent value="deleted">
                 {deletedUnread ? (
@@ -1118,6 +1247,9 @@ export default function WholesaleOrders() {
                 <DeletedOrdersPanel
                   orders={visibleDeleted}
                   total={deletedOrders.length}
+                  emptyText={customerId
+                    ? (query ? `No deleted orders for ${who} match "${searchText}".` : `No deleted orders for ${who}.`)
+                    : undefined}
                   deleterRecorded={deletedData?.deleterRecorded ?? true}
                   statusLabel={getStatusLabel}
                   openOrder={openDeleted}
@@ -1167,7 +1299,7 @@ export default function WholesaleOrders() {
               <div>
                 <h3 className="font-semibold mb-2">Customer Information</h3>
                 <div className="grid grid-cols-2 gap-2 text-sm">
-                  <div><strong>Business:</strong> {selectedCustomer.businessName}</div>
+                  <div><strong>Business:</strong> <WholesaleCustomerLink id={selectedCustomer.id}>{selectedCustomer.businessName}</WholesaleCustomerLink></div>
                   <div><strong>Contact:</strong> {orderContact?.name}</div>
                   <div data-testid="text-order-contact-email"><strong>Email:</strong> {orderContact?.email}</div>
                   <div><strong>Phone:</strong> {orderContact?.phone}</div>

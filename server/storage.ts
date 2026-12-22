@@ -286,8 +286,8 @@ export interface IStorage {
   getWholesaleOrdersByDeliveryDate(deliveryDate: Date): Promise<WholesaleOrder[]>;
   getWholesaleOrdersByDeliveryDateRange(startDate: Date, endDate: Date): Promise<WholesaleOrder[]>;
   getWeeklyBoardOrders(start: Date, end: Date, opts?: { allOpen?: boolean; completedOnly?: boolean }): Promise<{
-    retail: Array<{ id: string; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
-    wholesale: Array<{ id: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
+    retail: Array<{ id: string; userId: string | null; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
+    wholesale: Array<{ id: string; customerId: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
   }>;
   getWholesaleOrdersByCustomerId(customerId: string): Promise<Array<WholesaleOrder & { items: Array<WholesaleOrderItem & { productName: string | null; unitTypeName: string | null; flavorName: string | null }> }>>;
   getWholesaleOrderWithDetails(id: string): Promise<{
@@ -3711,8 +3711,8 @@ export class PostgresStorage implements IStorage {
    * retail orders are excluded (nothing to prepare); soft-deleted rows are always excluded.
    */
   async getWeeklyBoardOrders(start: Date, end: Date, opts?: { allOpen?: boolean; completedOnly?: boolean }): Promise<{
-    retail: Array<{ id: string; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
-    wholesale: Array<{ id: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
+    retail: Array<{ id: string; userId: string | null; orderNumber: string; customerName: string; pickupDate: Date | null; orderDate: Date; status: string; isSubscriptionOrder: boolean; totalAmount: string; notes: string | null; fulfillmentMethod: string; shipCity: string | null; shipState: string | null; shippingQuote: unknown; shippingLabels: unknown; items: Array<{ flavorName: string; unitDescription: string; quantity: number; notes: string | null }> }>;
+    wholesale: Array<{ id: string; customerId: string; invoiceNumber: string; businessName: string; city: string | null; locationName: string | null; fulfillmentMethod: string; deliveryDate: Date | null; orderDate: Date; status: string; totalAmount: string; notes: string | null; items: Array<{ unitTypeName: string; flavorName: string; quantity: number }> }>;
   }> {
     // --- Retail (by pickupDate) ---
     // On the ACTIVE week (allOpen), open orders never fall off the board: anything not
@@ -3782,6 +3782,7 @@ export class PostgresStorage implements IStorage {
 
     const retail = retailRows.map(o => ({
       id: o.id,
+      userId: o.userId,
       orderNumber: o.orderNumber,
       customerName: o.customerName,
       pickupDate: o.pickupDate,
@@ -3863,6 +3864,7 @@ export class PostgresStorage implements IStorage {
 
     const wholesale = wholesaleRows.map(r => ({
       id: r.order.id,
+      customerId: r.order.customerId,
       invoiceNumber: r.order.invoiceNumber,
       businessName: r.businessName || 'Unknown',
       city: r.city,

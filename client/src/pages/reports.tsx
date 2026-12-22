@@ -10,6 +10,7 @@ import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Toolti
 import { useAuth } from "@/hooks/use-auth";
 import { apiRequest } from "@/lib/queryClient";
 import { startOfDay, subMonths } from "date-fns";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 // ---- Revenue shares -------------------------------------------------------------
 // One rule for every share pie on this page (owner, 2026-10-16/22): the entries of a
@@ -36,7 +37,8 @@ const OTHER_COLOR = '#94a3b8';
 const money0 = (v: number) => `$${Math.round(v).toLocaleString()}`;
 
 // `wave` is the part of `value` that Wave invoiced: dollars with no order count behind them.
-type ShareEntry = { key: string; name: string; value: number; count: number; wave?: number };
+// customerId: a slice that is one wholesale customer of the app's, whose name opens their page.
+type ShareEntry = { key: string; name: string; value: number; count: number; wave?: number; customerId?: string };
 type Slice = ShareEntry & { share: string; color: string };
 
 // ---- Wave ---------------------------------------------------------------------------
@@ -191,7 +193,7 @@ function SharePie({ slices, countNoun, layout, testId, empty }: {
           <li key={s.key} className="flex items-center justify-between gap-3 py-1" data-testid={`${testId}-${s.key}`}>
             <span className="flex items-center gap-2 min-w-0">
               <span className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: s.color }} />
-              <span className="truncate">{s.name}</span>
+              <span className="truncate"><WholesaleCustomerLink id={s.customerId}>{s.name}</WholesaleCustomerLink></span>
             </span>
             <span
               className="tabular-nums text-muted-foreground text-right"
@@ -288,6 +290,7 @@ export default function Reports() {
         name: nameOf(o.customerId) ?? 'Unknown customer',
         value: 0,
         count: 0,
+        customerId: nameOf(o.customerId) ? o.customerId : undefined,
       };
       entry.value += Number(o.totalAmount);
       entry.count += 1;
@@ -320,6 +323,7 @@ export default function Reports() {
         name: (w.customerId ? nameOf(w.customerId) : undefined) ?? w.customerName,
         value: 0,
         count: 0,
+        customerId: w.customerId && nameOf(w.customerId) ? w.customerId : undefined,
       };
       entry.value += dollars;
       entry.wave = (entry.wave ?? 0) + dollars;

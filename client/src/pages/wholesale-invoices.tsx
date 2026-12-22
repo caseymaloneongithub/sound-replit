@@ -14,11 +14,13 @@ import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { FileText, Eye, Check, Mail, CalendarIcon, Loader2, DollarSign, Clock, AlertCircle, ArrowUp, ArrowDown, ArrowUpDown } from "lucide-react";
 import { StaffLayout } from "@/components/staff/staff-layout";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { format, addDays, differenceInDays, isPast } from "date-fns";
 import { Link } from "wouter";
 import { DELETED_ORDERS_KEY } from "@/components/wholesale/deleted-orders";
+import { CustomerFilter, filterCustomers, useCustomerFilter } from "@/components/customers/customer-filter";
+import { WholesaleCustomerLink, wholesaleCustomerPath } from "@/components/customers/customer-link";
 import type { DeletedWholesaleOrders } from "@shared/wholesale-deleted-orders";
 
 type InvoiceSortKey = 'due' | 'number';
@@ -111,14 +113,31 @@ export default function WholesaleInvoices() {
 
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
 
-  const { data: ordersData, isLoading: ordersLoading } = useQuery<{ orders: WholesaleOrderWithPayment[]; total: number }>({
+  const {
+    data: ordersData,
+    isLoading: ordersLoading,
+    isFetching: ordersFetching,
+    error: ordersError,
+    refetch: refetchOrders,
+  } = useQuery<{ orders: WholesaleOrderWithPayment[]; total: number }>({
     queryKey: ["/api/wholesale/orders"],
   });
   const orders = ordersData?.orders ?? [];
+  // Asked for and not read: the request failed, or it waits for a connection. The page
+  // used to answer that with $0.00 unpaid and "All invoices are paid!".
+  const ordersUnread = ordersData === undefined && !ordersLoading;
 
-  const { data: customers = [] } = useQuery<WholesaleCustomer[]>({
+  const { data: customers = [], isLoading: customersLoading } = useQuery<WholesaleCustomer[]>({
     queryKey: ["/api/wholesale/customers"],
   });
+
+  // One customer's invoices: the cards and every tab (owner, 2026-12-21: "easily filter
+  // wholesale orders and invoices by customer"). Kept in the address as ?customer=, so a
+  // reload keeps it and a customer's page can link straight here.
+  const [customerId, setCustomerId] = useCustomerFilter();
+  const who = (customerId && customers.find(c => c.id === customerId)?.businessName) || "this customer";
+  const shownOrders = customerId ? orders.filter(o => o.customerId === customerId) : orders;
+  const filterChoices = filterCustomers(customers, orders);
 
   // A deleted order's invoice is on none of these tabs. Say how many there are and where
   // they are kept, so an invoice that can't be found here has somewhere to be looked for
@@ -127,7 +146,7 @@ export default function WholesaleInvoices() {
     queryKey: DELETED_ORDERS_KEY,
     enabled: isAdmin,
   });
-  const deletedCount = deletedData?.orders.length ?? 0;
+  const deletedCount = (deletedData?.orders ?? []).filter(d => !customerId || d.customerId === customerId).length;
 
   const getCustomerName = (customerId: string) => {
     const customer = customers.find(c => c.id === customerId);
@@ -178,7 +197,7 @@ export default function WholesaleInvoices() {
   };
 
   // Filter invoices by payment status
-  const sortedOrders = [...orders].sort(compareInvoices);
+  const sortedOrders = [...shownOrders].sort(compareInvoices);
   const unpaidInvoices = sortedOrders.filter(o => !o.paidAt);
   const paidInvoices = sortedOrders.filter(o => o.paidAt);
   const overdueInvoices = unpaidInvoices.filter(o => {
@@ -359,7 +378,7 @@ export default function WholesaleInvoices() {
           </Link>
         </TableCell>
         <TableCell>
-          {getCustomerName(order.customerId)}
+          <WholesaleCustomerLink id={customer?.id}>{getCustomerName(order.customerId)}</WholesaleCustomerLink>
           {(order as any).locationName && (order as any).locationName !== "Main Location" && (
             <span className="text-muted-foreground"> — {(order as any).locationName}</span>
           )}
@@ -475,15 +494,55 @@ export default function WholesaleInvoices() {
           </p>
           {deletedCount > 0 && (
             <p className="mt-2 text-sm text-muted-foreground" data-testid="text-deleted-invoices">
-              {deletedCount === 1 ? "1 deleted order is" : `${deletedCount} deleted orders are`} not listed here.{" "}
+              {deletedCount === 1 ? "1 deleted order" : `${deletedCount} deleted orders`}
+              {customerId ? ` for ${who}` : ""} {deletedCount === 1 ? "is" : "are"} not listed here.{" "}
               <Link
-                href="/staff-portal/wholesale/orders?tab=deleted"
+                href={`/staff-portal/wholesale/orders?tab=deleted${customerId ? `&customer=${customerId}` : ""}`}
                 className="underline underline-offset-2 hover:text-foreground"
                 data-testid="link-deleted-orders"
               >
                 See {deletedCount === 1 ? "it" : "them"} under Wholesale Orders, Deleted
               </Link>
               .
+            </p>
+          )}
+        </div>
+
+        {ordersUnread ? (
+          // Not read is not "nothing owed": say which, with a way to ask again.
+          <Card>
+            <CardContent className="flex flex-col items-center gap-3 py-12 text-center" data-testid="text-invoices-unread">
+              <p className="text-muted-foreground">
+                {ordersError
+                  ? `The invoices couldn't be loaded: ${apiErrorMessage(ordersError, "the request failed")}`
+                  : "Waiting for a connection to load the invoices."}
+              </p>
+              <Button variant="outline" size="sm" onClick={() => refetchOrders()} disabled={ordersFetching} data-testid="button-retry-invoices">
+                {ordersFetching && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                Try again
+              </Button>
+            </CardContent>
+          </Card>
+        ) : (
+        <>
+        <div className="mb-6 flex max-w-[calc(100vw-3rem)] flex-wrap items-center gap-x-4 gap-y-2">
+          <CustomerFilter
+            customers={filterChoices}
+            value={customerId}
+            onChange={setCustomerId}
+            noun={["invoice", "invoices"]}
+            loading={customersLoading}
+          />
+          {customerId && (
+            <p className="text-sm text-muted-foreground" data-testid="text-customer-filter-note">
+              The figures and lists below are for {who} only.{" "}
+              <Link
+                href={wholesaleCustomerPath(customerId)}
+                className="underline underline-offset-2 hover:text-foreground"
+                data-testid="link-filtered-customer-page"
+              >
+                Open this customer's page
+              </Link>
             </p>
           )}
         </div>
@@ -564,7 +623,7 @@ export default function WholesaleInvoices() {
             </TabsTrigger>
             <TabsTrigger value="all" data-testid="tab-all">
               <FileText className="w-4 h-4 mr-2" />
-              All ({orders.length})
+              All ({sortedOrders.length})
             </TabsTrigger>
           </TabsList>
 
@@ -579,7 +638,9 @@ export default function WholesaleInvoices() {
                 {unpaidInvoices.length === 0 ? (
                   <Card>
                     <CardContent className="py-12 text-center">
-                      <p className="text-muted-foreground">All invoices are paid!</p>
+                      <p className="text-muted-foreground" data-testid="text-no-unpaid">
+                        {customerId ? (sortedOrders.length === 0 ? `No invoices for ${who}.` : `No unpaid invoices for ${who}.`) : "All invoices are paid!"}
+                      </p>
                     </CardContent>
                   </Card>
                 ) : (
@@ -610,7 +671,9 @@ export default function WholesaleInvoices() {
                 {overdueInvoices.length === 0 ? (
                   <Card>
                     <CardContent className="py-12 text-center">
-                      <p className="text-muted-foreground">No overdue invoices!</p>
+                      <p className="text-muted-foreground" data-testid="text-no-overdue">
+                        {customerId ? `No overdue invoices for ${who}.` : "No overdue invoices!"}
+                      </p>
                     </CardContent>
                   </Card>
                 ) : (
@@ -641,7 +704,9 @@ export default function WholesaleInvoices() {
                 {paidInvoices.length === 0 ? (
                   <Card>
                     <CardContent className="py-12 text-center">
-                      <p className="text-muted-foreground">No paid invoices yet</p>
+                      <p className="text-muted-foreground" data-testid="text-no-paid">
+                        {customerId ? `No paid invoices for ${who} yet.` : "No paid invoices yet"}
+                      </p>
                     </CardContent>
                   </Card>
                 ) : (
@@ -669,10 +734,10 @@ export default function WholesaleInvoices() {
               </TabsContent>
 
               <TabsContent value="all">
-                {orders.length === 0 ? (
+                {sortedOrders.length === 0 ? (
                   <Card>
                     <CardContent className="py-12 text-center">
-                      <p className="text-muted-foreground">No invoices found</p>
+                      <p className="text-muted-foreground" data-testid="text-no-invoices">{customerId ? `No invoices for ${who}.` : "No invoices found"}</p>
                     </CardContent>
                   </Card>
                 ) : (
@@ -701,6 +766,8 @@ export default function WholesaleInvoices() {
             </>
           )}
         </Tabs>
+        </>
+        )}
       </div>
 
       {/* Mark as Paid Dialog */}

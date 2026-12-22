@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { usePendingLinkRequests } from "@/components/staff/contact-requests-panel";
 import { useQuery, useMutation, keepPreviousData } from "@tanstack/react-query";
@@ -11,6 +11,7 @@ import { apiRequest, apiErrorMessage, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
+import { RetailCustomerLink, WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 const TZ = PICKUP_POLICY.timezone;
 
@@ -28,6 +29,9 @@ type BoardOrder = {
   // Retail: pickup at the brewery or ship (owner, 2026-10-05). Wholesale: delivery or pickup.
   fulfillment: "pickup" | "ship" | "delivery";
   shipping: BoardShipping | null;
+  // Whose order it is: the wholesale customer, or the shop account a retail order was
+  // placed from (none when it was placed without signing in).
+  customer?: { kind: "retail" | "wholesale"; id: string } | null;
   title: string;
   reference: string;
   tag: string | null;
@@ -40,6 +44,14 @@ type BoardOrder = {
   notes?: string | null;
   items: BoardItem[];
 };
+/** The name on a row: for an admin, the way to that customer's page. Plain for everyone else. */
+function BoardName({ o, children }: { o: BoardOrder; children: ReactNode }) {
+  if (!o.customer) return <>{children}</>;
+  return o.customer.kind === "wholesale"
+    ? <WholesaleCustomerLink id={o.customer.id}>{children}</WholesaleCustomerLink>
+    : <RetailCustomerLink userId={o.customer.id}>{children}</RetailCustomerLink>;
+}
+
 type BoardData = {
   // offset: weeks from the calendar week holding today. activeMondayISO: the Monday of the
   // week the board shows by default.
@@ -578,7 +590,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                     const loc = sep === -1 ? null : o.title.slice(sep + 3);
                     return (
                       <>
-                        <span className="text-xs font-medium">{name}</span>
+                        <span className="text-xs font-medium"><BoardName o={o}>{name}</BoardName></span>
                         {loc && <span className="block text-[11px] text-muted-foreground">{loc}</span>}
                         {/* A later week's order says which day it is for; a shipped one's tag
                             already does. The day is the stored date's UTC calendar date, as on
@@ -688,7 +700,7 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
               {doneRows.map((o) => (
                 <tr key={`${o.kind}-${o.id}`} className="opacity-50" data-testid={`order-${o.id}`}>
                   <td className={`py-1.5 pr-2 pl-2 border-b ${CHANNEL_EDGE[flowKey(o)]}`}>
-                    <span className="text-xs font-medium">{o.title.split(" — ")[0]}</span>
+                    <span className="text-xs font-medium"><BoardName o={o}>{o.title.split(" — ")[0]}</BoardName></span>
                     {o.title.includes(" — ") && <span className="block text-[11px] text-muted-foreground">{o.title.slice(o.title.indexOf(" — ") + 3)}</span>}
                   </td>
                   <td className="py-1.5 pr-3 border-b whitespace-nowrap">

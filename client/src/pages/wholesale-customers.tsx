@@ -26,6 +26,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { AddressAutofillFields } from "@/components/address-autofill";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 export default function WholesaleCustomers() {
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -873,7 +874,7 @@ export default function WholesaleCustomers() {
                           {customers.map((customer) => (
                             <TableRow key={customer.id} data-testid={`customer-${customer.id}`}>
                               <TableCell className="font-medium">
-                                {customer.businessName}
+                                <WholesaleCustomerLink id={customer.id}>{customer.businessName}</WholesaleCustomerLink>
                               </TableCell>
                               <TableCell className="text-muted-foreground">
                                 {customer.contactName}

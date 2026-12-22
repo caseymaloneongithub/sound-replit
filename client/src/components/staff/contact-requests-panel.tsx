@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
+import { WholesaleCustomerLink } from "@/components/customers/customer-link";
 
 export type LinkRequestRow = {
   id: string;
@@ -154,7 +155,7 @@ export function ContactRequestsPanel() {
             <div className="min-w-0">
               <div className="font-semibold">{r.email}</div>
               <div className="text-sm text-muted-foreground">
-                wants to join <span className="font-medium text-foreground">{r.businessName}</span> · {formatDistanceToNow(new Date(r.createdAt), { addSuffix: true })}
+                wants to join <span className="font-medium text-foreground"><WholesaleCustomerLink id={r.customerId}>{r.businessName}</WholesaleCustomerLink></span> · {formatDistanceToNow(new Date(r.createdAt), { addSuffix: true })}
                 {r.pendingOrder?.summary ? <> · order waiting: <span className="text-foreground">{r.pendingOrder.summary}</span></> : null}
               </div>
             </div>
@@ -166,7 +167,7 @@ export function ContactRequestsPanel() {
             <div className="min-w-0">
               <div className="font-semibold">{r.email}</div>
               <div className="text-sm text-muted-foreground">
-                joined <span className="font-medium text-foreground">{r.businessName}</span> · {formatDistanceToNow(new Date(r.decidedAt ?? r.createdAt), { addSuffix: true })}
+                joined <span className="font-medium text-foreground"><WholesaleCustomerLink id={r.customerId}>{r.businessName}</WholesaleCustomerLink></span> · {formatDistanceToNow(new Date(r.decidedAt ?? r.createdAt), { addSuffix: true })}
                 {r.autoApproved ? " · email domain matched" : ""}
               </div>
             </div>

@@ -12,6 +12,7 @@ import { Loader2, Eye } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import type { User } from "@shared/schema";
+import { RetailCustomerLink } from "@/components/customers/customer-link";
 
 type UserWithImpersonation = User & {
   impersonation?: {
@@ -245,7 +246,10 @@ export default function UserManagement() {
                 <CardHeader>
                   <CardTitle className="flex items-center justify-between">
                     <span className="text-lg">
-                      {u.firstName} {u.lastName}
+                      {/* A customer's login opens that customer's page; a staff login is nobody's customer. */}
+                      {u.role === 'user' || u.role === 'wholesale_customer'
+                        ? <RetailCustomerLink userId={u.id}>{u.firstName} {u.lastName}</RetailCustomerLink>
+                        : <>{u.firstName} {u.lastName}</>}
                     </span>
                     <Badge
                       variant={u.role === 'super_admin' ? 'default' : u.role === 'admin' ? 'secondary' : 'outline'}
