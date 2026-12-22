@@ -38,6 +38,8 @@ import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
+import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
+import { RETAIL_DELIVERY, deliveryAddressFull } from "@shared/retail-delivery";
 import { breweryToday } from "@shared/material-health";
 import {
   frequencyToDays,
@@ -7313,7 +7315,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const userId = req.user.id;
       const ordersWithDetails = await storage.getRetailOrdersWithDetailsByUserId(userId);
-      res.json(ordersWithDetails);
+      // A delivery's notes for the driver are the brewery's, not the customer's.
+      res.json(ordersWithDetails.map((o) => ({ ...o, order: withoutDeliveryRecord(o.order) })));
     } catch (error: any) {
       console.error('[ERROR] Failed to fetch user orders:', error);
       res.status(500).json({ message: "Error fetching orders: " + error.message });
@@ -9668,8 +9671,10 @@ If you have any questions, please don't hesitate to reach out!`,
       const [, year, month, day] = dateMatch;
       const pickupDate = new Date(Date.UTC(parseInt(year), parseInt(month) - 1, parseInt(day)));
 
-      // Shipped orders share the date column (their ship day) but are not pickups.
-      const orders = (await storage.getRetailOrdersByPickupDate(pickupDate)).filter((o) => o.fulfillmentMethod !== 'ship');
+      // Shipped orders share the date column (their ship day) but are not pickups, and
+      // neither are the ones put on a delivery day.
+      const orders = (await storage.getRetailOrdersByPickupDate(pickupDate))
+        .filter((o) => o.fulfillmentMethod !== 'ship' && o.fulfillmentMethod !== RETAIL_DELIVERY);
       res.json(orders);
     } catch (error: any) {
       res.status(500).json({ message: "Error fetching pickup report: " + error.message });
@@ -10054,7 +10059,9 @@ If you have any questions, please don't hesitate to reach out!`,
           reference: o.orderNumber,
           // Shipped orders (owner, 2026-10-05) say where they're going; the client
           // keeps them in a Ship lane with their own status flow.
-          fulfillment: (o.fulfillmentMethod === 'ship' ? 'ship' : 'pickup') as 'ship' | 'pickup',
+          // An order put on a delivery day (owner, 2026-12-22) is driven to the
+          // customer: one tap marks it delivered, and it is never "ready for pickup".
+          fulfillment: (o.fulfillmentMethod === 'ship' ? 'ship' : o.fulfillmentMethod === RETAIL_DELIVERY ? 'delivery' : 'pickup') as 'ship' | 'pickup' | 'delivery',
           shipping: o.fulfillmentMethod === 'ship' ? (() => {
             const q = o.shippingQuote as ShippingQuote | null;
             const labels = completeLabels(o);
@@ -10068,7 +10075,9 @@ If you have any questions, please don't hesitate to reach out!`,
           })() : null,
           tag: o.fulfillmentMethod === 'ship'
             ? `Ships ${o.pickupDate ? formatShipDate(o.pickupDate) : 'Monday'}`
-            : o.isSubscriptionOrder ? 'Subscription' : null,
+            : o.fulfillmentMethod === RETAIL_DELIVERY
+              ? [o.pickupDate ? `Delivery ${formatInTimeZone(o.pickupDate, PICKUP_POLICY.timezone, 'EEE, MMM d')}` : 'Delivery', o.shipCity, o.isSubscriptionOrder ? 'Subscription' : null].filter(Boolean).join(' · ')
+              : o.isSubscriptionOrder ? 'Subscription' : null,
           // An open order with no pickup date — or one whose date already slipped —
           // lands on TODAY, every day, until someone fulfils it (owner, 2026-08-30).
           // A future pickup date still files under its planned day.
@@ -11418,6 +11427,7 @@ If you have any questions, please don't hesitate to reach out!`,
         total: parseFloat(order.totalAmount),
         orderType: order.isSubscriptionOrder ? 'subscription' : 'one-time',
         shipping: receiptShippingFor(order),
+        delivery: receiptDeliveryFor(order),
       });
 
       console.log(`[EMAIL] Manually resent order confirmation for ${order.orderNumber} to ${order.customerEmail}`);
@@ -11752,6 +11762,7 @@ If you have any questions, please don't hesitate to reach out!`,
         total: Number(order.totalAmount),
         orderType: order.isSubscriptionOrder ? 'subscription' : 'one-time',
         shipping: receiptShippingFor(order),
+        delivery: receiptDeliveryFor(order),
       });
 
       res.json({ success: true, sentTo: order.customerEmail });
@@ -11778,7 +11789,17 @@ If you have any questions, please don't hesitate to reach out!`,
       // pickup order's step and packed a shipped order's, as the pages offer them.
       const staffStep: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
       const to = parsed.data.status;
+      // An order on a delivery day (owner, 2026-12-22) is driven to the customer. It has
+      // no ready-for-pickup step, whoever asks: that step emails "Your Order is Ready for
+      // Pickup!". Packed is a shipped order's step. A page still showing it as a pickup
+      // is told so.
+      const notForADelivery = (current: { fulfillmentMethod: string }) =>
+        current.fulfillmentMethod === RETAIL_DELIVERY && (to === 'ready_for_pickup' || to === 'packed');
+      const deliveryRefused = { message: "This order is on a delivery day, so it has no ready-for-pickup step. Mark it delivered once it has been dropped off." };
       const staffMayMove = (current: { status: string; fulfillmentMethod: string }) => {
+        // Driver Mode's Undo: a stray Delivered tap on a retail delivery goes back to
+        // pending, as a wholesale order's goes back to packaged.
+        if (to === 'pending' && current.status === 'fulfilled' && current.fulfillmentMethod === RETAIL_DELIVERY) return true;
         if (to === 'pending' || !(to in staffStep) || !(current.status in staffStep) || staffStep[to] <= staffStep[current.status]) return false;
         const ships = current.fulfillmentMethod === 'ship';
         return to === 'packed' ? ships : to === 'ready_for_pickup' ? !ships : true;
@@ -11789,6 +11810,7 @@ If you have any questions, please don't hesitate to reach out!`,
         // the order's lock, where the change is written (below).
         const current = await storage.getRetailOrder(req.params.id);
         if (!current) return res.status(404).json({ message: "Order not found" });
+        if (notForADelivery(current)) return res.status(409).json(deliveryRefused);
         if (!staffMayMove(current)) return res.status(403).json(staffRefused);
       }
 
@@ -11812,10 +11834,18 @@ If you have any questions, please don't hesitate to reach out!`,
       // "pending": Fulfilled went through, then Ready for pickup took the order back out of
       // fulfilled and put its stock back.
       let order: Awaited<ReturnType<typeof storage.updateRetailOrderStatus>>;
+      const staff = isStaffLogin(req);
       try {
-        order = await storage.updateRetailOrderStatus(req.params.id, parsed.data.status, userId, isStaffLogin(req) ? staffMayMove : undefined);
+        order = await storage.updateRetailOrderStatus(
+          req.params.id,
+          parsed.data.status,
+          userId,
+          (current) => !notForADelivery(current) && (!staff || staffMayMove(current)),
+        );
       } catch (refused) {
-        if (refused instanceof RetailStatusChangeRefused) return res.status(403).json(staffRefused);
+        if (refused instanceof RetailStatusChangeRefused) {
+          return notForADelivery(refused.current) ? res.status(409).json(deliveryRefused) : res.status(403).json(staffRefused);
+        }
         throw refused;
       }
       if (!order) {
@@ -14181,10 +14211,14 @@ If you have any questions, please don't hesitate to reach out!`,
       // they are no longer demand against it.
       const dayOrders = (await storage.getWholesaleOrdersByDeliveryDate(targetDate))
         .filter(o => o.status !== 'cancelled' && o.status !== 'delivered' && o.fulfillmentMethod !== 'pickup');
-      if (!dayOrders.length) return res.json({ rows: [], shortages: 0 });
+      // Retail orders put on this day (owner, 2026-12-22) come off the same shelf.
+      const retailOpen = /^\d{4}-\d{2}-\d{2}$/.test(req.params.date)
+        ? (await retailDeliveriesForDay(req.params.date)).filter((d) => !d.delivered)
+        : [];
+      if (!dayOrders.length && !retailOpen.length) return res.json({ rows: [], shortages: 0 });
 
       const orderIds = dayOrders.map(o => o.id);
-      const itemRows = await db
+      const itemRows = orderIds.length === 0 ? [] : await db
         .select({
           unitName: wholesaleUnitTypes.name,
           container: wholesaleUnitTypes.container,
@@ -14196,14 +14230,29 @@ If you have any questions, please don't hesitate to reach out!`,
         .leftJoin(flavors, eq(wholesaleOrderItems.flavorId, flavors.id))
         .where(inArray(wholesaleOrderItems.orderId, orderIds));
 
+      // One row per shelf row: a flavor in a container. Lines that come off the same
+      // shelf row add up, whatever their unit is called, so a retail case and a wholesale
+      // case of the same cans are one need. A line with no container is its own row.
       const demand = new Map<string, { label: string; flavor: string; container: string | null; needed: number }>();
-      for (const r of itemRows) {
-        const flavor = r.flavorName || 'Unknown';
-        const unit = r.unitName || 'Item';
-        const key = `${flavor}|${unit}`;
-        const entry = demand.get(key) ?? { label: `${flavor} — ${unit}`, flavor, container: r.container ?? null, needed: 0 };
-        entry.needed += r.quantity;
+      const need = (flavorName: string | null, unitName: string | null, container: string | null, quantity: number) => {
+        const flavor = flavorName || 'Unknown';
+        const unit = unitName || 'Item';
+        const key = container ? `${flavor}|c:${container}` : `${flavor}|u:${unit}`;
+        const entry = demand.get(key) ?? { label: `${flavor} — ${unit}`, flavor, container, needed: 0 };
+        entry.needed += quantity;
         demand.set(key, entry);
+      };
+      for (const r of itemRows) need(r.flavorName, r.unitName, r.container ?? null, r.quantity);
+      // A retail line is named as the wholesale unit that shares its container; one with
+      // no such unit keeps its own name.
+      if (retailOpen.length > 0) {
+        const unitByContainer = new Map<string, string>();
+        for (const u of await db.select({ name: wholesaleUnitTypes.name, container: wholesaleUnitTypes.container }).from(wholesaleUnitTypes)) {
+          if (u.container && !unitByContainer.has(u.container)) unitByContainer.set(u.container, u.name);
+        }
+        for (const r of await retailShelfDemand(retailOpen.map((d) => d.id))) {
+          need(r.flavor, (r.container && unitByContainer.get(r.container)) || r.unit, r.container ?? null, r.quantity);
+        }
       }
 
       const shelf = (await pool.query(
@@ -14271,7 +14320,7 @@ If you have any questions, please don't hesitate to reach out!`,
       const firstStopWanted = firstStopAsk == null
         ? null
         : { type: String(firstStopAsk.type ?? ''), id: String(firstStopAsk.id ?? '') };
-      if (firstStopWanted && (!['order', 'custom', 'visit'].includes(firstStopWanted.type) || !firstStopWanted.id)) {
+      if (firstStopWanted && (!['order', 'custom', 'visit', 'retail'].includes(firstStopWanted.type) || !firstStopWanted.id)) {
         return res.status(400).json({ message: "The first stop has to be one of the day's stops, named by its kind and id." });
       }
 
@@ -14314,7 +14363,7 @@ If you have any questions, please don't hesitate to reach out!`,
         longitude: number;
         name: string;
         address: string;
-        type: "order" | "custom" | "visit";
+        type: "order" | "custom" | "visit" | "retail";
         orderId?: string;
         customerId?: string;
         leadId?: string;
@@ -14348,6 +14397,21 @@ If you have any questions, please don't hesitate to reach out!`,
             customerId: order.customerId,
           });
         }
+      }
+
+      // Retail orders put on this day (owner, 2026-12-22). One still to be delivered
+      // and placed on the map is a stop like a wholesale order's; a delivered one is
+      // not, and one whose address couldn't be placed waits for its address.
+      for (const delivery of await retailDeliveriesForDay(date)) {
+        if (delivery.delivered || delivery.latitude == null || delivery.longitude == null) continue;
+        orderStops.push({
+          id: delivery.id,
+          latitude: delivery.latitude,
+          longitude: delivery.longitude,
+          name: delivery.customerName,
+          address: delivery.addressLine,
+          type: 'retail',
+        });
       }
 
       // Add custom stops
@@ -14593,12 +14657,16 @@ If you have any questions, please don't hesitate to reach out!`,
         .filter((o) => o.status !== 'cancelled');
       const dayOrderIds = new Set(dayOrders.map((o) => o.id));
 
-      type Skeleton = { type: 'order' | 'custom' | 'visit'; id: string; latitude: number | null; longitude: number | null; distanceFromPrevious: number | null; durationFromPrevious: number | null; routed: boolean };
+      // Retail orders put on this day (owner, 2026-12-22), the delivered ones too.
+      const retailDay = await retailDeliveriesForDay(date);
+      const retailById = new Map(retailDay.map((d) => [d.id, d]));
+
+      type Skeleton = { type: 'order' | 'custom' | 'visit' | 'retail'; id: string; latitude: number | null; longitude: number | null; distanceFromPrevious: number | null; durationFromPrevious: number | null; routed: boolean };
       const skeleton: Skeleton[] = [];
       if (route) {
         const saved: any[] = JSON.parse(route.optimizedStops ?? '[]');
         for (const s of saved) {
-          skeleton.push({ type: s.type === 'custom' || s.type === 'visit' ? s.type : 'order', id: String(s.id), latitude: s.latitude ?? null, longitude: s.longitude ?? null, distanceFromPrevious: s.distanceFromPrevious ?? null, durationFromPrevious: s.durationFromPrevious ?? null, routed: true });
+          skeleton.push({ type: s.type === 'custom' || s.type === 'visit' || s.type === 'retail' ? s.type : 'order', id: String(s.id), latitude: s.latitude ?? null, longitude: s.longitude ?? null, distanceFromPrevious: s.distanceFromPrevious ?? null, durationFromPrevious: s.durationFromPrevious ?? null, routed: true });
         }
       }
       // Deliveries scheduled since the route was built (or with no route at
@@ -14609,6 +14677,11 @@ If you have any questions, please don't hesitate to reach out!`,
       const routedOrders = new Set(skeleton.filter((s) => s.type === 'order').map((s) => s.id));
       for (const o of dayOrders) {
         if (!routedOrders.has(o.id) && o.status !== 'delivered') skeleton.push({ type: 'order', id: o.id, latitude: null, longitude: null, distanceFromPrevious: null, durationFromPrevious: null, routed: false });
+      }
+      // The same for retail orders put on the day since the route was built.
+      const routedRetail = new Set(skeleton.filter((s) => s.type === 'retail').map((s) => s.id));
+      for (const d of retailDay) {
+        if (!routedRetail.has(d.id) && !d.delivered) skeleton.push({ type: 'retail', id: d.id, latitude: null, longitude: null, distanceFromPrevious: null, durationFromPrevious: null, routed: false });
       }
 
       // Navigation uses the stop's CURRENT pin — never the coordinates frozen in
@@ -14670,6 +14743,38 @@ If you have any questions, please don't hesitate to reach out!`,
             addressChanged: pinMoved(s, lat, lng),
           };
         }
+        // A retail order (owner, 2026-12-22): the customer's address and phone, the
+        // driver's notes, what to hand over and whether anything is still to be
+        // paid. One cancelled, taken off deliveries or moved to another day since
+        // the route was built is no stop to make.
+        if (s.type === 'retail') {
+          const d = retailById.get(s.id);
+          if (!d) return null;
+          return {
+            key: `retail:${d.id}`,
+            type: 'retail',
+            id: d.id,
+            orderNumber: d.orderNumber,
+            name: d.customerName,
+            address: d.addressLine || null,
+            latitude: d.latitude,
+            longitude: d.longitude,
+            addressChanged: pinMoved(s, d.latitude, d.longitude),
+            contactPhone: d.customerPhone,
+            driverNotes: d.notes,
+            orderNotes: d.orderNotes,
+            status: d.status,
+            delivered: d.delivered,
+            paid: d.due <= 0,
+            due: d.due,
+            total: d.total,
+            lines: d.lines,
+            items: d.lines.reduce((n, l) => n + l.quantity, 0),
+            distanceFromPrevious: s.distanceFromPrevious,
+            durationFromPrevious: s.durationFromPrevious,
+            routed: s.routed,
+          };
+        }
         // An order stop whose order was cancelled, moved to another day or
         // deleted since the route was built is left out — that route is stale
         // for it, and the driver shouldn't drive there.
@@ -14714,6 +14819,7 @@ If you have any questions, please don't hesitate to reach out!`,
       const stops: any[] = (await Promise.all(skeleton.map(buildStop))).filter((s) => s !== null);
 
       const deliveries = stops.filter((s) => s.type === 'order');
+      const retailStops = stops.filter((s) => s.type === 'retail');
       const visits = stops.filter((s) => s.type === 'visit');
       res.json({
         date,
@@ -14728,9 +14834,11 @@ If you have any questions, please don't hesitate to reach out!`,
           : null,
         stops,
         summary: {
-          deliveries: deliveries.length,
-          delivered: deliveries.filter((s) => s.status === 'delivered').length,
+          // A retail order is a delivery like any other; cases are wholesale cases.
+          deliveries: deliveries.length + retailStops.length,
+          delivered: deliveries.filter((s) => s.status === 'delivered').length + retailStops.filter((s) => s.delivered).length,
           cases: deliveries.reduce((n, s) => n + s.cases, 0),
+          retailOrders: retailStops.length,
           visits: visits.length,
           visited: visits.filter((s) => s.visited).length,
         },
@@ -14869,6 +14977,16 @@ If you have any questions, please don't hesitate to reach out!`,
       const customStops = await storage.getDeliveryStops();
       const customById = new Map(customStops.map((c: any) => [c.id, c]));
 
+      // A retail stop's row names no order: the route's own list of stops does, at the
+      // same place in the drive (owner, 2026-12-22).
+      const routeDay = new Date(route.routeDate).toISOString().slice(0, 10);
+      const savedStops: any[] = JSON.parse(route.optimizedStops ?? '[]');
+      const retailIdAt = new Map<number, string>(
+        savedStops.filter((s) => s?.type === 'retail').map((s) => [Number(s.stopOrder), String(s.id)]),
+      );
+      const retailOnRoute = await retailDeliveriesByIds(Array.from(retailIdAt.values()));
+      const retailPacked: Array<{ name: string; orderNumber: string; lines: Array<{ label: string; quantity: number }> }> = [];
+
       const stopLines: any[] = [];
       const invoices: any[] = [];
       const samples: Array<{ leadName: string }> = [];
@@ -14914,6 +15032,24 @@ If you have any questions, please don't hesitate to reach out!`,
             allowOnlinePayment: false,
             paymentUrl: null,
             paidAt: order.paidAt ? new Date(order.paidAt) : null,
+          });
+        } else if (stop.stopType === 'retail') {
+          // Taken off deliveries, cancelled or moved to another day since the route
+          // was built: no stop to make, as in Driver Mode.
+          const d = retailOnRoute.get(retailIdAt.get(stop.stopOrder) ?? '');
+          if (!d || d.day !== routeDay) continue;
+          retailPacked.push({ name: d.customerName, orderNumber: d.orderNumber, lines: d.lines });
+          stopLines.push({
+            order: stop.stopOrder + 1,
+            label: `${d.customerName} (retail order)`,
+            address: deliveryAddressFull(d),
+            arrival: stop.arrivalEstimate ? new Date(stop.arrivalEstimate) : null,
+            invoiceNumber: `#${d.orderNumber}`,
+            totalAmount: d.total.toFixed(2),
+            paid: d.due <= 0,
+            due: d.due,
+            detail: [d.customerPhone, d.lines.map((l) => `${l.quantity} × ${l.label}`).join(', ')].filter(Boolean).join('  ·  ') || null,
+            notes: [d.notes, d.orderNotes].filter(Boolean).join('  ·  ') || null,
           });
         } else if (stop.deliveryStopId) {
           const c: any = customById.get(stop.deliveryStopId);
@@ -14966,6 +15102,7 @@ If you have any questions, please don't hesitate to reach out!`,
         stops: stopLines,
         packingList,
         samples,
+        retailOrders: retailPacked,
         invoices,
       });
       res.setHeader('Content-Type', 'application/pdf');
@@ -15034,6 +15171,8 @@ If you have any questions, please don't hesitate to reach out!`,
   registerDeletedWholesaleOrderRoutes(app, { isAuthenticated, isAdmin });
   // A customer's own page: orders, deliveries, invoices and payments in one answer. Admins only.
   registerCustomerHistoryRoutes(app, { isAuthenticated, isAdmin });
+  // Retail orders on a delivery day (owner, 2026-12-22): the lists and the add, change and take off.
+  registerRetailDeliveryRoutes(app, { isAuthenticated, isStaffOrAdmin });
   registerDriveExportRoutes(app, { isAuthenticated, isSuperAdmin });
 
   const httpServer = createServer(app);

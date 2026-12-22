@@ -72,7 +72,10 @@ type BoardData = {
 // Shipped retail orders (owner, 2026-10-05) have their own lane: pending → packed →
 // shipped. The last tap buys the carrier label(s) and marks the order fulfilled
 // (stock deducts), the same terminal state as a pickup.
-type FlowKey = "retail" | "ship" | "wholesale";
+// A retail order put on a delivery day (owner, 2026-12-22) is driven to the customer:
+// one tap marks it delivered, from wherever it stands. It has no ready-for-pickup step,
+// which would email the customer that the order is waiting at the brewery.
+type FlowKey = "retail" | "ship" | "delivery" | "wholesale";
 const FLOW: Record<FlowKey, { next: Record<string, string>; labels: Record<string, string>; endpoint: (id: string) => string }> = {
   retail: {
     next: { pending: "ready_for_pickup", ready_for_pickup: "fulfilled" },
@@ -84,6 +87,11 @@ const FLOW: Record<FlowKey, { next: Record<string, string>; labels: Record<strin
     labels: { pending: "Pending", packed: "Packed", fulfilled: "Shipped" },
     endpoint: (id) => `/api/retail/orders/${id}/status`,
   },
+  delivery: {
+    next: { pending: "fulfilled", ready_for_pickup: "fulfilled", packed: "fulfilled" },
+    labels: { pending: "Pending", ready_for_pickup: "Ready", packed: "Packed", fulfilled: "Delivered" },
+    endpoint: (id) => `/api/retail/orders/${id}/status`,
+  },
   wholesale: {
     next: { pending: "delivered", packaged: "delivered" },
     labels: { pending: "Pending", packaged: "Packaged", delivered: "Delivered" },
@@ -92,7 +100,8 @@ const FLOW: Record<FlowKey, { next: Record<string, string>; labels: Record<strin
 };
 
 function flowKey(o: BoardOrder): FlowKey {
-  return o.kind === "retail" && o.fulfillment === "ship" ? "ship" : o.kind;
+  if (o.kind !== "retail") return o.kind;
+  return o.fulfillment === "ship" ? "ship" : o.fulfillment === "delivery" ? "delivery" : "retail";
 }
 
 function nextStatus(o: BoardOrder): string | null {
@@ -206,7 +215,10 @@ export default function OrdersBoard() {
       }
     },
     onError: (e: any) => {
-      toast({ title: "Couldn't update", description: e.message, variant: "destructive" });
+      // The order may have changed under the row since the board last loaded: put on a
+      // delivery day, say, where "Ready" no longer applies. Show it as it stands now.
+      queryClient.invalidateQueries({ queryKey: ["/api/staff/orders-board"] });
+      toast({ title: "Couldn't update", description: apiErrorMessage(e, "The order couldn't be updated. Try again in a moment."), variant: "destructive" });
     },
   });
 
@@ -291,6 +303,10 @@ export default function OrdersBoard() {
             <div className="flex items-center gap-4 text-sm text-muted-foreground mt-1">
               <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-sky-500" />Retail pickup</span>
               <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-emerald-500" />Retail shipping</span>
+              {/* Shown only while the board holds one, so the line stays short. */}
+              {(data?.orders ?? []).some((o) => flowKey(o) === "delivery") && (
+                <span className="flex items-center gap-1.5" data-testid="legend-retail-delivery"><span className="w-3 h-3 rounded-sm bg-orange-500" />Retail delivery</span>
+              )}
               <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-violet-500" />Wholesale delivery</span>
               <span className="text-sm" data-testid="text-updated">
                 {dataUpdatedAt ? `Updated ${formatInTimeZone(new Date(dataUpdatedAt), TZ, "h:mm a")}` : ""}
@@ -388,6 +404,7 @@ export default function OrdersBoard() {
 const CHANNEL_EDGE: Record<FlowKey, string> = {
   retail: "border-l-4 border-l-sky-500",
   ship: "border-l-4 border-l-emerald-500",
+  delivery: "border-l-4 border-l-orange-500",
   wholesale: "border-l-4 border-l-violet-500",
 };
 
@@ -593,9 +610,10 @@ function BoardSheet({ orders, flavorOrder, stock, catalog, onAdvance, advancing,
                         <span className="text-xs font-medium"><BoardName o={o}>{name}</BoardName></span>
                         {loc && <span className="block text-[11px] text-muted-foreground">{loc}</span>}
                         {/* A later week's order says which day it is for; a shipped one's tag
-                            already does. The day is the stored date's UTC calendar date, as on
-                            the server: a bare date read in Pacific time is the day before. */}
-                        {o.later && flowKey(o) !== "ship" && (
+                            already does, and so does a retail delivery's. The day is the stored
+                            date's UTC calendar date, as on the server: a bare date read in
+                            Pacific time is the day before. */}
+                        {o.later && flowKey(o) !== "ship" && flowKey(o) !== "delivery" && (
                           <span className="block text-[11px] font-semibold" data-testid={`text-later-date-${o.id}`}>
                             {formatInTimeZone(new Date(o.scheduledDate), "UTC", "EEE, MMM d")}
                           </span>

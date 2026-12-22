@@ -63,6 +63,7 @@ import {
 } from "@shared/customer-history";
 import { amountOwed, effectiveAmountPaid, isPaidOrder } from "./retail-order-edits";
 import { pickedDay } from "./sales-export";
+import { RETAIL_DELIVERY, deliveryAddressLine } from "@shared/retail-delivery";
 
 /** The brewery's calendar day of a moment. */
 const dayOf = (at: Date | null | undefined) => (at ? breweryToday(at) : null);
@@ -349,13 +350,14 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
     const owed = amountOwed(o);
     const paid = money(effectiveAmountPaid(o));
     const shipped = o.fulfillmentMethod === "ship";
+    const delivery = o.fulfillmentMethod === RETAIL_DELIVERY;
     const { how, detail } = paidHowOf(o);
     return {
       id: o.id,
       orderNumber: o.orderNumber,
       orderedDay: breweryToday(o.orderDate),
       status: o.status,
-      fulfillmentMethod: shipped ? "ship" : "pickup",
+      fulfillmentMethod: shipped ? "ship" : delivery ? "delivery" : "pickup",
       isSubscriptionOrder: o.isSubscriptionOrder,
       lines,
       subtotal: Number(o.subtotal),
@@ -374,7 +376,11 @@ export async function retailCustomerHistory(userId: string, today = breweryToday
       fulfilledDay: dayOf(o.fulfilledAt),
       shippedDay: dayOf(o.shippedAt),
       deliveredDay: dayOf(o.deliveredAt),
-      shipTo: shipped ? [o.shipCity, o.shipState].map((p) => p?.trim()).filter(Boolean).join(", ") || null : null,
+      shipTo: shipped
+        ? [o.shipCity, o.shipState].map((p) => p?.trim()).filter(Boolean).join(", ") || null
+        : delivery
+          ? deliveryAddressLine({ address1: o.shipAddress1 ?? "", address2: o.shipAddress2, city: o.shipCity ?? "" }) || null
+          : null,
       depositReturnedDay: dayOf(o.depositRefundedAt),
       notes: o.notes?.trim() || null,
     };

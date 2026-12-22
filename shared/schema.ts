@@ -570,7 +570,7 @@ export const deliveryRouteStops = pgTable("delivery_route_stops", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   routeId: varchar("route_id").notNull().references(() => deliveryRoutes.id, { onDelete: 'cascade' }),
   stopOrder: integer("stop_order").notNull(), // Order in the route (1-indexed)
-  stopType: text("stop_type").notNull(), // 'order', 'custom' or 'visit' (a sales call on a lead)
+  stopType: text("stop_type").notNull(), // 'order', 'custom', 'visit' (a sales call on a lead) or 'retail' (a retail order on a delivery day: no id column here, its id is in the route's optimized_stops)
   wholesaleOrderId: varchar("wholesale_order_id").references(() => wholesaleOrders.id),
   deliveryStopId: varchar("delivery_stop_id").references(() => deliveryStops.id),
   leadId: varchar("lead_id").references(() => leads.id, { onDelete: 'cascade' }),
@@ -669,7 +669,10 @@ export const retailOrders = pgTable("retail_orders", {
   depositAmount: decimal("deposit_amount", { precision: 10, scale: 2 }).notNull().default('0'), // Refundable deposit (not subject to tax)
   totalAmount: decimal("total_amount", { precision: 10, scale: 2 }).notNull(),
   // Shipping (owner, 2026-10-05): cans only, insulated shippers, ships Mondays.
-  fulfillmentMethod: text("fulfillment_method").notNull().default('pickup'), // 'pickup' | 'ship'
+  // 'delivery' (owner, 2026-12-22): the brewery drives the order to the customer on a
+  // delivery day (shared/retail-delivery.ts). Its address is in the ship-to columns, its
+  // day in pickup_date and the rest (driver notes, map pin) in shipping_quote.
+  fulfillmentMethod: text("fulfillment_method").notNull().default('pickup'), // 'pickup' | 'ship' | 'delivery'
   shipName: text("ship_name"),
   shipAddress1: text("ship_address1"),
   shipAddress2: text("ship_address2"),
@@ -678,7 +681,7 @@ export const retailOrders = pgTable("retail_orders", {
   shipZip: text("ship_zip"),
   shipPhone: text("ship_phone"),
   shippingAmount: decimal("shipping_amount", { precision: 10, scale: 2 }).notNull().default('0'), // carrier + packaging, as charged
-  shippingQuote: jsonb("shipping_quote"), // ShippingQuote frozen at checkout
+  shippingQuote: jsonb("shipping_quote"), // ShippingQuote frozen at checkout; a RetailDeliveryRecord on a 'delivery' order
   shippingLabels: jsonb("shipping_labels"), // ShippingLabel[] once bought: one per box
   shippedAt: timestamp("shipped_at"),
   deliveredAt: timestamp("delivered_at"),

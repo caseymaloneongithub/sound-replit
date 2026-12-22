@@ -27,14 +27,16 @@ const QUIET = "bg-muted text-muted-foreground border-0";
 const AMBER = "bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-0";
 
 const shipped = (o: RetailHistoryOrder) => o.fulfillmentMethod === "ship";
+/** Driven to the customer on a delivery day (owner, 2026-12-22). */
+const delivery = (o: RetailHistoryOrder) => o.fulfillmentMethod === "delivery";
 const handedOver = (o: RetailHistoryOrder) => o.status === "fulfilled";
 const cancelled = (o: RetailHistoryOrder) => o.status === "cancelled";
 
 /** Where an order stands. */
 function statusBadge(o: RetailHistoryOrder) {
   if (cancelled(o)) return { label: "Cancelled", cls: QUIET };
-  if (handedOver(o)) return { label: shipped(o) ? "Shipped" : "Picked up", cls: GOOD };
-  if (o.status === "ready_for_pickup") return { label: "Ready for pickup", cls: BLUE };
+  if (handedOver(o)) return { label: shipped(o) ? "Shipped" : delivery(o) ? "Delivered" : "Picked up", cls: GOOD };
+  if (o.status === "ready_for_pickup") return { label: delivery(o) ? "Ready" : "Ready for pickup", cls: BLUE };
   if (o.status === "packed") return { label: "Packed", cls: BLUE };
   return { label: "Pending", cls: QUIET };
 }
@@ -45,7 +47,8 @@ function paymentBadge(o: RetailHistoryOrder): { label: string; cls: string } {
   if (o.paidHow === "at_pickup") {
     if (cancelled(o)) return { label: "Nothing taken", cls: QUIET };
     // Staff took the money at the counter: the site was never told how much or how.
-    return handedOver(o) ? { label: "Paid at pickup", cls: QUIET } : { label: `${dollars(o.owed - o.paid)} due at pickup`, cls: AMBER };
+    const where = delivery(o) ? "on delivery" : "at pickup";
+    return handedOver(o) ? { label: `Paid ${where}`, cls: QUIET } : { label: `${dollars(o.owed - o.paid)} due ${where}`, cls: AMBER };
   }
   if (o.paymentState === "paid") return { label: "Paid", cls: GOOD };
   if (o.paymentState === "partly_paid") return { label: "Partly paid", cls: AMBER };
@@ -59,6 +62,7 @@ function paidHowInWords(o: RetailHistoryOrder): string {
   if (o.paidHow === "subscription") return "Subscription card";
   if (o.paidHow === "card_on_file") return `Card on file${o.paidDetail ? `: ${o.paidDetail}` : ""}`;
   if (o.paidHow === "no_charge") return "No charge";
+  if (delivery(o)) return handedOver(o) ? "On delivery: the site has no record of the payment" : "To be paid on delivery";
   return handedOver(o) ? "At pickup: the site has no record of the payment" : "To be paid at pickup";
 }
 
@@ -103,8 +107,9 @@ function handoverDay(o: RetailHistoryOrder): { day: string | null; kind: string 
     return { day: null, kind: "Not shipped yet" };
   }
   // Picked up with no day on file for it: the planned day is all there is, and says so.
-  if (handedOver(o)) return o.fulfilledDay ? { day: o.fulfilledDay, kind: "Picked up" } : { day: o.pickupDay, kind: "Picked up: the planned day" };
-  return { day: o.pickupDay, kind: "Pickup planned" };
+  const done = delivery(o) ? "Delivered" : "Picked up";
+  if (handedOver(o)) return o.fulfilledDay ? { day: o.fulfilledDay, kind: done } : { day: o.pickupDay, kind: `${done}: the planned day` };
+  return { day: o.pickupDay, kind: delivery(o) ? "Delivery planned" : "Pickup planned" };
 }
 
 export default function RetailCustomerHistoryPage() {
@@ -174,6 +179,13 @@ export default function RetailCustomerHistoryPage() {
   const toHandOver = goingOut.filter((o) => !handedOver(o)).sort((a, b) => (handoverDay(a).day ?? "9999").localeCompare(handoverDay(b).day ?? "9999"));
   const handed = goingOut.filter(handedOver).sort((a, b) => (handoverDay(b).day ?? "").localeCompare(handoverDay(a).day ?? ""));
 
+  // Money still owed is due when the order changes hands: at pickup, or at the door for
+  // an order on a delivery day. The card says which.
+  const dueOrders = toHandOver.filter((o) => o.owed - o.paid > 0.005);
+  const dueTitle = dueOrders.length > 0 && dueOrders.every(delivery)
+    ? "Due on delivery"
+    : dueOrders.some(delivery) ? "Due at pickup or delivery" : "Due at pickup";
+
   // Payments: every order that took money, or was meant to.
   const payments = orders.filter((o) => !(cancelled(o) && o.paid <= 0 && o.paidHow !== "checkout" && o.paidHow !== "subscription" && o.paidHow !== "card_on_file"));
 
@@ -218,7 +230,7 @@ export default function RetailCustomerHistoryPage() {
             <p>Through the site, after refunds</p>
             {summary.refundCount > 0 && <p>{dollars(summary.refunded)} handed back in {count(summary.refundCount, "refund", "refunds")}</p>}
           </SummaryCard>
-          <SummaryCard title="Due at pickup" value={dollars(summary.due)} tone={summary.due > 0 ? "bad" : "plain"} testId="card-due">
+          <SummaryCard title={dueTitle} value={dollars(summary.due)} tone={summary.due > 0 ? "bad" : "plain"} testId="card-due">
             <p>{summary.dueCount === 0 ? "Nothing due" : `On ${count(summary.dueCount, "order", "orders")} not yet handed over`}</p>
           </SummaryCard>
           <SummaryCard title="Keg deposits held" value={dollars(summary.depositsHeld)} testId="card-deposits">
@@ -252,7 +264,7 @@ export default function RetailCustomerHistoryPage() {
         <Tabs defaultValue="orders" data-testid="tabs-customer-history">
           <TabsList className="mb-6 h-auto flex-wrap">
             <TabsTrigger value="orders" data-testid="tab-orders">Orders ({orders.length})</TabsTrigger>
-            <TabsTrigger value="handovers" data-testid="tab-handovers">Pickups and shipping ({goingOut.length})</TabsTrigger>
+            <TabsTrigger value="handovers" data-testid="tab-handovers">Pickups, deliveries and shipping ({goingOut.length})</TabsTrigger>
             <TabsTrigger value="payments" data-testid="tab-payments">Payments and refunds ({payments.length + refunds.length})</TabsTrigger>
             <TabsTrigger value="subscriptions" data-testid="tab-subscriptions">Subscriptions ({subscriptions.length})</TabsTrigger>
           </TabsList>
@@ -304,7 +316,7 @@ export default function RetailCustomerHistoryPage() {
                             <TableCell className="max-w-[22rem] text-sm text-muted-foreground">
                               <span className="line-clamp-2" title={linesInWords(o.lines)}>{linesInWords(o.lines) || "No lines"}</span>
                             </TableCell>
-                            <TableCell>{shipped(o) ? "Shipped" : "Pickup"}</TableCell>
+                            <TableCell>{shipped(o) ? "Shipped" : delivery(o) ? "Delivery" : "Pickup"}</TableCell>
                             <TableCell><Badge className={status.cls}>{status.label}</Badge></TableCell>
                             <TableCell className="text-right font-semibold tabular-nums">{dollars(o.total)}</TableCell>
                             <TableCell><Badge className={payment.cls} data-testid={`badge-payment-${o.id}`}>{payment.label}</Badge></TableCell>
@@ -346,7 +358,7 @@ export default function RetailCustomerHistoryPage() {
           {/* Pickups and shipments */}
           <TabsContent value="handovers">
             {goingOut.length === 0 ? (
-              <NothingYet>Nothing has been picked up or shipped yet.</NothingYet>
+              <NothingYet>Nothing has been picked up, delivered or shipped yet.</NothingYet>
             ) : (
               <div className="rounded-md border">
                 <Table data-testid="table-handovers">
@@ -373,7 +385,11 @@ export default function RetailCustomerHistoryPage() {
                             </div>
                           </TableCell>
                           <TableCell>
-                            {shipped(o) ? `Shipped${o.shipTo ? ` to ${o.shipTo}` : ""}` : "Pickup at the brewery"}
+                            {shipped(o)
+                              ? `Shipped${o.shipTo ? ` to ${o.shipTo}` : ""}`
+                              : delivery(o)
+                                ? `Delivery${o.shipTo ? ` to ${o.shipTo}` : ""}`
+                                : "Pickup at the brewery"}
                             {depositHeld(o) && <div className="text-xs text-muted-foreground">Keg out: {dollars(o.deposit)} deposit held</div>}
                             {o.depositReturnedDay && <div className="text-xs text-muted-foreground">Keg back {showDay(o.depositReturnedDay)}</div>}
                           </TableCell>

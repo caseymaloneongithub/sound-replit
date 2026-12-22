@@ -628,6 +628,12 @@ interface OrderReceiptEmailParams {
     shipDate: string; // already formatted, e.g. "Monday, Oct 12"
     service: string;
   };
+  // An order on a delivery day (owner, 2026-12-22): the brewery brings it, so the
+  // receipt doesn't speak of a pickup. Absent on every other order.
+  delivery?: {
+    day: string | null; // already formatted, e.g. "Wednesday, Dec 23"
+    addressLines: string[];
+  };
 }
 
 export async function sendOrderReceiptEmail(params: OrderReceiptEmailParams): Promise<void> {
@@ -636,6 +642,14 @@ export async function sendOrderReceiptEmail(params: OrderReceiptEmailParams): Pr
   const itemsList = params.orderItems
     .map(item => `- ${item.productName} - ${item.quantity} case${item.quantity > 1 ? 's' : ''} @ $${item.unitPrice} each`)
     .join('\n');
+
+  const nextStepText = params.shipping
+    ? `Your order ships ${params.shipping.shipDate} by ${params.shipping.service}, cold-packed with ice packs, to:\n${params.shipping.name}\n${params.shipping.addressLines.join('\n')}\n\nWe'll email tracking when it leaves. Please refrigerate on arrival.`
+    : params.delivery
+      ? `We will deliver your order${params.delivery.day ? ` on ${params.delivery.day}` : ''} to:\n${params.delivery.addressLines.join('\n')}`
+    : params.orderType === 'subscription'
+      ? 'Your subscription is now active. You will receive your first pickup notification soon.'
+      : 'Your order will be ready for pickup soon. We will notify you when it\'s ready.';
 
   if (!transporter) {
     // Log-only (no mail provider, e.g. staging): the receipt's lines too, so what
@@ -646,6 +660,7 @@ export async function sendOrderReceiptEmail(params: OrderReceiptEmailParams): Pr
     if (params.discount) console.log(`[EMAIL] Discount (${params.discount.code}):`, params.discount.amount);
     if (params.depositAmount) console.log('[EMAIL] Keg deposit:', params.depositAmount);
     console.log('[EMAIL] Total:', params.total);
+    console.log(`[EMAIL] What comes next:\n${nextStepText}`);
     return;
   }
 
@@ -653,11 +668,6 @@ export async function sendOrderReceiptEmail(params: OrderReceiptEmailParams): Pr
   const taxLine = params.taxAmount ? `\nSales Tax: $${params.taxAmount.toFixed(2)}` : '';
   const depositLine = params.depositAmount ? `\nRefundable keg deposit: $${params.depositAmount.toFixed(2)} (no tax — refunded when the keg comes back)` : '';
   const shippingLine = params.shipping ? `\nShipping & handling: $${params.shipping.amount.toFixed(2)}` : '';
-  const nextStepText = params.shipping
-    ? `Your order ships ${params.shipping.shipDate} by ${params.shipping.service}, cold-packed with ice packs, to:\n${params.shipping.name}\n${params.shipping.addressLines.join('\n')}\n\nWe'll email tracking when it leaves. Please refrigerate on arrival.`
-    : params.orderType === 'subscription'
-      ? 'Your subscription is now active. You will receive your first pickup notification soon.'
-      : 'Your order will be ready for pickup soon. We will notify you when it\'s ready.';
 
   const mailOptions = {
     from: process.env.GMAIL_USER,
@@ -2531,12 +2541,16 @@ export async function generateDeliveryPacketPDF(input: {
   routeDate: Date;
   totalDistanceMeters?: number | null;
   totalDurationSeconds?: number | null;
-  stops: Array<{ order: number; label: string; address: string; arrival?: Date | null; invoiceNumber?: string | null; totalAmount?: string | null; notes?: string | null; paid?: boolean }>;
+  // `due` is what is still to be paid at the door and `detail` a line of its own under
+  // the address: both are for a retail order's stop, which has no invoice page behind it.
+  stops: Array<{ order: number; label: string; address: string; arrival?: Date | null; invoiceNumber?: string | null; totalAmount?: string | null; notes?: string | null; paid?: boolean; due?: number | null; detail?: string | null }>;
   // Aggregated across all deliveries (real products only, no invoice adjustments) —
   // what to load on the truck.
   packingList: Array<{ unit: string; flavor: string; quantity: number }>;
   // One sample 6-pack per lead visited on the route (owner, 2026-10-14).
   samples?: Array<{ leadName: string }>;
+  // Retail orders delivered on the route (owner, 2026-12-22), each packed on its own.
+  retailOrders?: Array<{ name: string; orderNumber: string; lines: Array<{ label: string; quantity: number }> }>;
   invoices: WholesaleInvoiceEmailParams[];
 }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -2546,6 +2560,8 @@ export async function generateDeliveryPacketPDF(input: {
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
     const samples = input.samples ?? [];
+    const retailOrders = input.retailOrders ?? [];
+    const deliveryCount = input.invoices.length + retailOrders.length;
 
     // Logo, title and date at the top of a page, then a rule; returns the y below it.
     const pageHeader = (title: string, subtitle: string | null): number => {
@@ -2566,9 +2582,9 @@ export async function generateDeliveryPacketPDF(input: {
     // flavors down the side — owner, 2026-08-31), so loading the truck reads like
     // the pack sheet; then a sample 6-pack for every lead visited.
     let onFirstPage = true;
-    if (input.packingList.length > 0 || samples.length > 0) {
-      let py = pageHeader('Packing List', input.invoices.length > 0
-        ? `Everything across all ${input.invoices.length} deliveries`
+    if (input.packingList.length > 0 || samples.length > 0 || retailOrders.length > 0) {
+      let py = pageHeader('Packing List', deliveryCount > 0
+        ? `Everything across all ${deliveryCount} deliveries`
         : 'Samples for the visits on this route');
 
       if (input.packingList.length > 0) {
@@ -2616,6 +2632,32 @@ export async function generateDeliveryPacketPDF(input: {
         py = doc.y + 22;
       }
 
+      // Retail orders (owner, 2026-12-22): each is one customer's own bundle, so it is
+      // listed by order under the wholesale matrix and never added into its columns.
+      if (retailOrders.length > 0) {
+        if (py > doc.page.height - 110) { doc.addPage(); py = PDF_MARGIN; }
+        doc.fontSize(12).font('Helvetica-Bold').fillColor(TEXT_COLOR);
+        doc.text(`Retail orders  ·  ${retailOrders.length}`, PDF_MARGIN, py);
+        py = doc.y + 3;
+        doc.fontSize(9).font('Helvetica').fillColor(LABEL_COLOR);
+        doc.text('Each packed on its own, for the customer named.', PDF_MARGIN, py);
+        py = doc.y + 8;
+        for (const r of retailOrders) {
+          if (py > doc.page.height - 90) { doc.addPage(); py = PDF_MARGIN; }
+          doc.fontSize(11).font('Helvetica-Bold').fillColor(TEXT_COLOR);
+          doc.text(`${r.name}  ·  #${r.orderNumber}`, PDF_MARGIN + 6, py, { width: PDF_CONTENT_WIDTH - 6 });
+          py = doc.y + 2;
+          doc.font('Helvetica');
+          for (const l of r.lines) {
+            if (py > doc.page.height - 70) { doc.addPage(); py = PDF_MARGIN; }
+            doc.text(`${l.quantity} × ${l.label}`, PDF_MARGIN + 18, py, { width: PDF_CONTENT_WIDTH - 18 });
+            py = doc.y + 2;
+          }
+          py += 8;
+        }
+        py += 6;
+      }
+
       // One sample 6-pack per lead visited (owner, 2026-10-14), listed by lead so
       // the driver knows which stop each one is for.
       if (samples.length > 0) {
@@ -2655,8 +2697,10 @@ export async function generateDeliveryPacketPDF(input: {
       y = doc.y + 2;
       doc.fontSize(9).font('Helvetica').fillColor(LABEL_COLOR);
       if (stop.address) { doc.text(stop.address, PDF_MARGIN + 18, y, { width: PDF_CONTENT_WIDTH - 18 }); y = doc.y + 1; }
+      if (stop.detail) { doc.text(stop.detail, PDF_MARGIN + 18, y, { width: PDF_CONTENT_WIDTH - 18 }); y = doc.y + 1; }
+      const owing = !stop.paid && stop.due != null && stop.due > 0 ? ` · DUE $${stop.due.toFixed(2)}` : '';
       const bits = [
-        stop.invoiceNumber ? `${stop.invoiceNumber} · $${Number(stop.totalAmount ?? 0).toFixed(2)}${stop.paid ? ' · PAID' : ''}` : null,
+        stop.invoiceNumber ? `${stop.invoiceNumber} · $${Number(stop.totalAmount ?? 0).toFixed(2)}${stop.paid ? ' · PAID' : owing}` : null,
         stop.notes ? `Note: ${stop.notes}` : null,
       ].filter(Boolean);
       if (bits.length) { doc.fillColor(TEXT_COLOR).text(bits.join('   —   '), PDF_MARGIN + 18, y, { width: PDF_CONTENT_WIDTH - 18 }); y = doc.y + 1; }

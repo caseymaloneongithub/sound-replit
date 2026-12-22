@@ -142,7 +142,7 @@ export async function optimizeDeliveryRoute(
     longitude: number;
     name: string;
     address: string;
-    type: "order" | "custom" | "visit";
+    type: "order" | "custom" | "visit" | "retail";
   }>,
   // Route endpoints — default to the brewery on both ends. `firstStop` is the
   // place in `stops` of a stop the drive goes to straight from the start

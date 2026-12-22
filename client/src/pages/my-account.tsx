@@ -19,6 +19,7 @@ import { ToastAction } from "@/components/ui/toast";
 import { useLocation } from "wouter";
 import { PickupInfo } from "@/components/pickup-info";
 import { frequencyLabel, FREQUENCY_OPTIONS } from "@shared/subscription-frequency";
+import { RETAIL_DELIVERY, dayInWords, deliveryAddressFull, retailScheduledDay } from "@shared/retail-delivery";
 
 type SubscriptionItem = {
   id: string;
@@ -545,14 +546,15 @@ export default function MyAccount() {
     }
   };
 
-  const getStatusLabel = (status: string) => {
+  // An order we drive to the customer (owner, 2026-12-22) is never "ready for pickup".
+  const getStatusLabel = (status: string, delivery = false) => {
     switch (status) {
       case 'fulfilled':
-        return 'Completed';
+        return delivery ? 'Delivered' : 'Completed';
       case 'ready_for_pickup':
-        return 'Ready for Pickup';
+        return delivery ? 'Ready for delivery' : 'Ready for Pickup';
       case 'packed':
-        return 'Packed — ships Monday';
+        return delivery ? 'Ready for delivery' : 'Packed — ships Monday';
       case 'pending':
         return 'Processing';
       case 'cancelled':
@@ -1093,7 +1095,7 @@ export default function MyAccount() {
                         </div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <Badge variant={getStatusBadgeVariant(order.status)} data-testid={`badge-status-${order.id}`}>
-                            {getStatusLabel(order.status)}
+                            {getStatusLabel(order.status, order.fulfillmentMethod === RETAIL_DELIVERY)}
                           </Badge>
                           <Button
                             variant="ghost"
@@ -1200,7 +1202,19 @@ export default function MyAccount() {
                         </div>
                       </div>
 
-                      {order.pickupDate && (
+                      {order.fulfillmentMethod === RETAIL_DELIVERY ? (
+                        <div className="bg-muted/50 p-3 rounded-md" data-testid={`block-delivery-${order.id}`}>
+                          <p className="text-sm font-medium">Delivery</p>
+                          {retailScheduledDay(order.pickupDate) && (
+                            <p className="text-sm text-muted-foreground" data-testid={`text-delivery-date-${order.id}`}>
+                              {dayInWords(retailScheduledDay(order.pickupDate)!, 'EEEE, MMMM d, yyyy')}
+                            </p>
+                          )}
+                          <p className="text-sm text-muted-foreground" data-testid={`text-delivery-address-${order.id}`}>
+                            {deliveryAddressFull({ address1: order.shipAddress1 ?? "", address2: order.shipAddress2, city: order.shipCity ?? "", state: order.shipState ?? "", zip: order.shipZip ?? "" })}
+                          </p>
+                        </div>
+                      ) : order.pickupDate && (
                         <div className="bg-muted/50 p-3 rounded-md">
                           <p className="text-sm font-medium">Pickup Date</p>
                           <p className="text-sm text-muted-foreground" data-testid={`text-pickup-date-${order.id}`}>

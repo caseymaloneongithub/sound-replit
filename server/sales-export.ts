@@ -435,7 +435,9 @@ function orderRows(site: Site, subscriptionOf: (order: Site["retail"][number]) =
         unitPrice: num(l.unitPrice),
       };
     }).concat(earlier.get(o.id) ?? []);
-    const shipped = o.fulfillmentMethod === "ship";
+    // Shipped by carrier, or driven to the customer on a delivery day (owner, 2026-12-22):
+    // either way the order goes somewhere, and the state and ZIP say where.
+    const shipped = o.fulfillmentMethod === "ship" || o.fulfillmentMethod === "delivery";
     rows.push(
       ...spread(
         {
@@ -582,7 +584,7 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
           ["ready_for_pickup", "retail: packed and waiting for the customer"],
           ["packed", "retail, shipped orders: boxed, label not yet bought"],
           ["packaged", "wholesale: packed for delivery"],
-          ["fulfilled", "retail: picked up, or shipped"],
+          ["fulfilled", "retail: picked up, shipped, or delivered by the brewery's driver"],
           ["delivered", "wholesale: delivered, or collected"],
           ["cancelled", "retail: cancelled"],
         ],
@@ -596,7 +598,7 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
         values: [
           ["pickup", "collected at the brewery in Ballard, Seattle"],
           ["ship", "retail: shipped cold-packed by carrier"],
-          ["delivery", "wholesale: delivered by the brewery's driver"],
+          ["delivery", "delivered by the brewery's driver: wholesale orders, and the occasional retail order"],
         ],
         get: (r) => r.fulfillment,
       },
@@ -611,8 +613,8 @@ function ordersTable(rows: OrderLine[]): Table<OrderLine> {
       { name: "customer_name", kind: "text", about: "Wholesale: the business's name. Always blank for retail.", get: (r) => r.customerName },
       { name: "location_name", kind: "text", about: "Wholesale: which of the account's locations the order is for. Blank for retail, and when the order names none.", get: (r) => r.locationName },
       { name: "dest_city", kind: "text", about: "Wholesale deliveries: the town delivered to. Blank otherwise.", get: (r) => r.destCity },
-      { name: "dest_state", kind: "text", about: "Two-letter state, for wholesale deliveries and for retail orders that ship. Blank for pickups.", get: (r) => r.destState },
-      { name: "dest_zip", kind: "text", about: "ZIP code, for wholesale deliveries and for retail orders that ship. Blank for pickups.", get: (r) => r.destZip },
+      { name: "dest_state", kind: "text", about: "Two-letter state, for wholesale deliveries and for retail orders that ship or are delivered. Blank for pickups.", get: (r) => r.destState },
+      { name: "dest_zip", kind: "text", about: "ZIP code, for wholesale deliveries and for retail orders that ship or are delivered. Blank for pickups.", get: (r) => r.destZip },
       { name: "order_subtotal", kind: "dollars", about: "The products on the order, before tax, deposits, shipping and adjustments.", get: (r) => r.subtotal },
       { name: "order_tax", kind: "dollars", about: "Sales tax charged. Retail only; wholesale is sold for resale and carries none.", get: (r) => r.tax },
       { name: "order_deposit", kind: "dollars", about: "Refundable keg deposits on the order. Not revenue.", get: (r) => r.deposit },
@@ -1023,7 +1025,7 @@ function guide(generatedAt: Date, orders: Table<OrderLine>, subscriptions: Table
     "Puget Sound Kombucha Co. brews kombucha in Ballard, Seattle, and sells it two ways.",
     "",
     "- **Wholesale** is most of the business: shops, cafes, restaurants and grocers order cases and kegs, the brewery delivers them, and the account is invoiced and pays later.",
-    "- **Retail** is the public buying on the website and paying by card: one-time orders, and subscriptions that renew on a schedule. Retail orders are picked up at the brewery. Cases of cans can also be shipped when shipping is switched on.",
+    "- **Retail** is the public buying on the website and paying by card: one-time orders, and subscriptions that renew on a schedule. Retail orders are picked up at the brewery; now and then the brewery's driver delivers one. Cases of cans can also be shipped when shipping is switched on.",
     "",
     "A product is a package (a case of cans, a case of bottles, a keg) in a flavor (Mist, Bonfire, Sunbreak and so on).",
     "",

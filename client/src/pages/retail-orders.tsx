@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
 import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, Pencil, Mail, Trash2, Plus } from "lucide-react";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { cancelWithRefundErrorToast, refundErrorToast } from "@/lib/refund-errors";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
@@ -19,6 +19,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { KegDepositsPanel } from "@/components/staff/keg-deposits-panel";
 import type { RetailOrder } from "@shared/schema";
 import { RetailCustomerLink } from "@/components/customers/customer-link";
+import { RETAIL_DELIVERY, dayInWords, deliveryAddressFull, readDeliveryRecord, retailScheduledDay } from "@shared/retail-delivery";
 
 interface OrderItem {
   id: string;
@@ -76,13 +77,16 @@ function getStatusLabel(status: string): string {
   }
 }
 
-/** A status as the status box words it: an order that ships is Shipped, not Fulfilled. */
-function statusOptionLabel(status: string, ships: boolean): string {
+/**
+ * A status as the status box words it: an order that ships is Shipped, not Fulfilled,
+ * and one driven to the customer (owner, 2026-12-22) is Delivered.
+ */
+function statusOptionLabel(status: string, ships: boolean, delivers = false): string {
   switch (status) {
     case 'pending': return 'Pending';
-    case 'ready_for_pickup': return 'Ready for Pickup';
+    case 'ready_for_pickup': return delivers ? 'Ready' : 'Ready for Pickup';
     case 'packed': return 'Packed';
-    case 'fulfilled': return ships ? 'Shipped' : 'Fulfilled';
+    case 'fulfilled': return ships ? 'Shipped' : delivers ? 'Delivered' : 'Fulfilled';
     case 'cancelled': return 'Cancelled';
     default: return status;
   }
@@ -91,12 +95,13 @@ function statusOptionLabel(status: string, ships: boolean): string {
 /**
  * Where a staff login may move an order: on to ready for pickup, or packed when it ships,
  * and then to fulfilled. Never back and never cancelled (owner, 2026-12-10; the server
- * refuses the rest). Shipped is an admin's as well, since it buys the label.
+ * refuses the rest). Shipped is an admin's as well, since it buys the label. An order on
+ * a delivery day has one move, to delivered: it is never ready for pickup.
  */
 const STAFF_STEP: Record<string, number> = { pending: 0, ready_for_pickup: 1, packed: 1, fulfilled: 2 };
-function staffMoves(status: string, ships: boolean): string[] {
+function staffMoves(status: string, ships: boolean, delivers = false): string[] {
   if (!(status in STAFF_STEP)) return [];
-  return (ships ? ['packed'] : ['ready_for_pickup', 'fulfilled']).filter((to) => STAFF_STEP[to] > STAFF_STEP[status]);
+  return (ships ? ['packed'] : delivers ? ['fulfilled'] : ['ready_for_pickup', 'fulfilled']).filter((to) => STAFF_STEP[to] > STAFF_STEP[status]);
 }
 
 function getPageNumbers(currentPage: number, totalPages: number): (number | 'ellipsis')[] {
@@ -206,9 +211,12 @@ export default function RetailOrders() {
       });
     },
     onError: (error: any) => {
+      // The order may have changed since the list loaded (put on a delivery day, say,
+      // where Ready for Pickup no longer applies): show it as it stands now.
+      invalidateOrders();
       toast({
         title: "Error",
-        description: error.message || "Failed to update order status",
+        description: apiErrorMessage(error, "Failed to update order status"),
         variant: "destructive",
       });
     },
@@ -467,6 +475,17 @@ export default function RetailOrders() {
                                   )}
                                 </div>
                               )}
+                              {order.fulfillmentMethod === RETAIL_DELIVERY && (() => {
+                                const day = retailScheduledDay(order.pickupDate);
+                                const driverNotes = readDeliveryRecord(order.shippingQuote)?.notes;
+                                return (
+                                  <div className="mt-1 text-xs text-muted-foreground" data-testid={`text-deliver-to-${order.id}`}>
+                                    <span className="font-medium text-foreground">Delivery{day ? ` ${dayInWords(day)}` : ""}</span>{" "}
+                                    to {deliveryAddressFull({ address1: order.shipAddress1 ?? "", address2: order.shipAddress2, city: order.shipCity ?? "", state: order.shipState ?? "", zip: order.shipZip ?? "" })}
+                                    {driverNotes && <span className="block">Driver: {driverNotes}</span>}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </TableCell>
                           <TableCell data-testid={`text-order-date-${order.id}`}>
@@ -488,17 +507,23 @@ export default function RetailOrders() {
                           <TableCell>
                             {(() => {
                               const ships = order.fulfillmentMethod === 'ship';
+                              const delivers = order.fulfillmentMethod === RETAIL_DELIVERY;
                               // For an admin any status can move to any other (owner, 2026-10-22).
                               // Leaving Fulfilled gives the stock back and re-fulfilling takes it
                               // again, by the ledger, so nothing here needs to be final. A staff
                               // login is offered only the moves it may make (staffMoves).
+                              // An order on a delivery day is never made ready for pickup: the
+                              // step it stood at when it was put on the day is shown, not offered.
+                              const midStep = delivers
+                                ? (order.status === 'ready_for_pickup' || order.status === 'packed' ? [order.status] : [])
+                                : [ships ? 'packed' : 'ready_for_pickup'];
                               const options = isAdmin
-                                ? ['pending', ships ? 'packed' : 'ready_for_pickup', 'fulfilled', 'cancelled']
-                                : [order.status, ...staffMoves(order.status, ships)];
+                                ? ['pending', ...midStep, 'fulfilled', 'cancelled']
+                                : [order.status, ...staffMoves(order.status, ships, delivers)];
                               if (!isAdmin && options.length === 1) {
                                 return (
                                   <span className="inline-flex h-8 items-center text-sm text-muted-foreground" data-testid={`text-retail-order-status-${order.id}`}>
-                                    {statusOptionLabel(order.status, ships)}
+                                    {statusOptionLabel(order.status, ships, delivers)}
                                   </span>
                                 );
                               }
@@ -515,7 +540,7 @@ export default function RetailOrders() {
                                   </SelectTrigger>
                                   <SelectContent>
                                     {options.map((s) => (
-                                      <SelectItem key={s} value={s} data-testid={`status-${s.replace(/_/g, '-')}`}>{statusOptionLabel(s, ships)}</SelectItem>
+                                      <SelectItem key={s} value={s} data-testid={`status-${s.replace(/_/g, '-')}`}>{statusOptionLabel(s, ships, delivers)}</SelectItem>
                                     ))}
                                   </SelectContent>
                                 </Select>

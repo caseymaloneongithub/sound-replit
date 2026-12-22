@@ -13,7 +13,8 @@ import { DeliveriesTabs, useSharedDeliveryDate } from "@/components/staff/delive
 import { format, startOfWeek, endOfWeek, addDays } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
 import { apiRequest } from "@/lib/queryClient";
-import { WholesaleCustomerLink } from "@/components/customers/customer-link";
+import { RetailCustomerLink, WholesaleCustomerLink } from "@/components/customers/customer-link";
+import { dayInWords, deliveryAddressFull, type RetailDelivery } from "@shared/retail-delivery";
 
 type ReportView = "daily" | "weekly";
 
@@ -52,6 +53,22 @@ export default function WholesaleDeliveryReport() {
     refetchInterval: 60_000,
   });
   
+  // Retail orders put on a delivery day (owner, 2026-12-22) are on the day's run too.
+  // Asked by calendar day, the day as the screen shows it; a week is Monday to Sunday.
+  const retailFrom = format(startDate, "yyyy-MM-dd");
+  const retailTo = format(endDate, "yyyy-MM-dd");
+  const { data: retailDeliveries = [] } = useQuery<RetailDelivery[]>({
+    queryKey: reportView === "daily"
+      ? ["/api/delivery/retail", retailFrom]
+      : ["/api/delivery/retail-range", retailFrom, retailTo],
+    queryFn: async () => apiRequest("GET", reportView === "daily"
+      ? `/api/delivery/retail/${retailFrom}`
+      : `/api/delivery/retail-range?from=${retailFrom}&to=${retailTo}`),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60_000,
+  });
+
   const { data: customers = [] } = useQuery<WholesaleCustomer[]>({
     queryKey: ["/api/wholesale/customers"],
   });
@@ -181,6 +198,11 @@ export default function WholesaleDeliveryReport() {
                   </CardHeader>
                   <CardContent>
                     <div className="text-2xl font-bold" data-testid="text-total-orders">{totalOrders}</div>
+                    {retailDeliveries.length > 0 && (
+                      <p className="text-xs text-muted-foreground" data-testid="text-total-retail">
+                        Wholesale. {retailDeliveries.length === 1 ? "1 retail order is" : `${retailDeliveries.length} retail orders are`} listed below.
+                      </p>
+                    )}
                   </CardContent>
                 </Card>
                 
@@ -330,12 +352,81 @@ export default function WholesaleDeliveryReport() {
                   ) : (
                     <div className="text-center py-12">
                       <p className="text-muted-foreground">
-                        No deliveries scheduled for this date
+                        {retailDeliveries.length > 0 ? "No wholesale deliveries scheduled for this date" : "No deliveries scheduled for this date"}
                       </p>
                     </div>
                   )}
                 </CardContent>
               </Card>
+
+              {/* Only when there are some, so the report is as it was on every other day. */}
+              {retailDeliveries.length > 0 && (
+                <Card data-testid="card-report-retail">
+                  <CardHeader>
+                    <CardTitle style={{ fontFamily: 'var(--font-heading)' }}>
+                      Retail Orders
+                    </CardTitle>
+                    <CardDescription>
+                      {reportView === "daily"
+                        ? `Retail orders driven to the customer on ${detailDateText}`
+                        : `Retail orders driven to the customer during the ${detailDateText}`
+                      }
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="space-y-4">
+                      {retailDeliveries.map((d) => (
+                        <div
+                          key={d.id}
+                          className="border rounded-lg p-4 space-y-3 print:break-inside-avoid"
+                          data-testid={`report-retail-${d.id}`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                            <div className="flex-1">
+                              <div className="flex flex-wrap items-center gap-3 mb-2">
+                                <h3 className="font-semibold text-lg">
+                                  <RetailCustomerLink userId={d.userId} email={d.customerEmail}>{d.customerName}</RetailCustomerLink>
+                                  <span className="font-normal text-muted-foreground"> · #{d.orderNumber}</span>
+                                </h3>
+                                <Badge variant={d.delivered ? 'default' : 'secondary'}>
+                                  {d.delivered ? 'Delivered' : 'To deliver'}
+                                </Badge>
+                                {/* What the driver collects is a handling note, shown to everyone. */}
+                                <Badge variant="outline">{d.due > 0 ? `$${d.due.toFixed(2)} due` : 'Paid'}</Badge>
+                              </div>
+                              <div className="text-sm text-muted-foreground space-y-1">
+                                {reportView === "weekly" && <p>Day: {dayInWords(d.day, "EEEE, MMM d")}</p>}
+                                {d.customerPhone && <p>Phone: {d.customerPhone}</p>}
+                                <p>Address: {deliveryAddressFull(d)}</p>
+                                {d.notes && <p className="italic mt-2">Driver notes: {d.notes}</p>}
+                                {d.orderNotes && <p className="italic">Order notes: {d.orderNotes}</p>}
+                              </div>
+                            </div>
+                            {isAdmin && (
+                              <div className="text-right">
+                                <p className="text-sm text-muted-foreground">Order Total</p>
+                                <p className="text-2xl font-bold">
+                                  ${d.total.toFixed(2)}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                          {d.lines.length > 0 && (
+                            <div className="mt-3 pt-3 border-t">
+                              <p className="text-sm font-medium mb-2">Items:</p>
+                              <div className="space-y-2">
+                                {d.lines.map((line, i) => (
+                                  <div key={i} className="text-sm">{line.label} × {line.quantity}</div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
         </div>
       </div>
     </StaffLayout>

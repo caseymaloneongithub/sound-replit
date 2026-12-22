@@ -23,6 +23,7 @@ import { z } from "zod";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { AddressAutofillFields } from "@/components/address-autofill";
 import { WholesaleCustomerLink } from "@/components/customers/customer-link";
+import { RetailDeliveriesCard, useRetailDeliveries } from "@/components/delivery/retail-deliveries";
 
 interface DeliveryStop {
   id: string;
@@ -72,7 +73,8 @@ interface OptimizedStop {
   longitude: number;
   name: string;
   address: string;
-  type: "order" | "custom" | "visit";
+  // "retail" is a retail order put on the day (owner, 2026-12-22).
+  type: "order" | "custom" | "visit" | "retail";
   stopOrder: number;
   distanceFromPrevious?: number;
   durationFromPrevious?: number;
@@ -300,6 +302,12 @@ export default function DeliveryRoutes() {
     refetchInterval: 60_000,
   });
   const deliveryOrders = deliveryOrdersRead ?? [];
+
+  // Retail orders put on this day (owner, 2026-12-22). One still to go that has a map
+  // pin is a stop the next Optimize routes, with no box to tick, like a wholesale order.
+  const { data: retailRead } = useRetailDeliveries(dateKey);
+  const retailToRoute = (retailRead ?? []).filter((d) => !d.delivered && d.latitude != null && d.longitude != null);
+  const retailOpenCount = (retailRead ?? []).filter((d) => !d.delivered).length;
 
   // Day's demand vs finished-goods stock — surfaces shortages BEFORE the route is built.
   const { data: stockCheck } = useQuery<{ rows: Array<{ label: string; needed: number; inStock: number | null; short: boolean }>; shortages: number }>({
@@ -541,6 +549,9 @@ export default function DeliveryRoutes() {
         : "";
       return `${order.customer?.businessName || "Unknown"}${store}`;
     }
+    if (firstStop.type === "retail") {
+      return retailToRoute.find((d) => d.id === firstStop.id)?.customerName ?? null;
+    }
     if (firstStop.type === "visit") {
       const visit = visits.find((v) => v.id === firstStop.id && v.geocoded);
       return visit && selectedVisits.includes(visit.id) ? visit.businessName : null;
@@ -558,7 +569,9 @@ export default function DeliveryRoutes() {
     ? true
     : firstStop.type === "order"
       ? deliveryOrdersRead !== undefined
-      : firstStop.type === "visit" ? visitsData !== undefined : customStopsRead !== undefined;
+      : firstStop.type === "retail"
+        ? retailRead !== undefined
+        : firstStop.type === "visit" ? visitsData !== undefined : customStopsRead !== undefined;
   const activeFirstStop = firstStop && (firstStopName != null || !firstStopListRead) ? firstStop : null;
   const firstStopLabel = firstStopName
     ?? (activeFirstStop
@@ -616,7 +629,7 @@ export default function DeliveryRoutes() {
                 endAddress,
                 firstStop: activeFirstStop,
               })}
-              disabled={optimizeRouteMutation.isPending || !readyToOptimize || (ordersWithGeocode.length === 0 && selectedVisits.length === 0 && selectedCustomStops.length === 0)}
+              disabled={optimizeRouteMutation.isPending || !readyToOptimize || (ordersWithGeocode.length === 0 && retailToRoute.length === 0 && selectedVisits.length === 0 && selectedCustomStops.length === 0)}
               data-testid="button-optimize-route"
             >
               <Route className="mr-2 h-4 w-4" />
@@ -851,6 +864,18 @@ export default function DeliveryRoutes() {
               </CardContent>
             </Card>
 
+            <RetailDeliveriesCard
+              day={dateKey}
+              routedIds={optimizedRoute ? new Set(optimizedRoute.stops.filter((s) => s.type === "retail").map((s) => String(s.id))) : null}
+              firstStopToggle={(orderId) => (
+                <FirstStopToggle
+                  pressed={sameStop(activeFirstStop, { type: "retail", id: orderId })}
+                  onToggle={() => toggleFirstStop({ type: "retail", id: orderId })}
+                  testId={`button-first-stop-retail-${orderId}`}
+                />
+              )}
+            />
+
             {savedRouteLoading && !optimizedRoute && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="text-route-loading">
                 <Loader2 className="w-4 h-4 animate-spin" /> Checking for a saved route…
@@ -1007,8 +1032,8 @@ export default function DeliveryRoutes() {
                             </p>
                           )}
                         </div>
-                        <Badge variant={stop.type === "order" ? "default" : "outline"}>
-                          {stop.type === "order" ? "Delivery" : stop.type === "visit" ? "Visit" : "Custom"}
+                        <Badge variant={stop.type === "order" || stop.type === "retail" ? "default" : "outline"}>
+                          {stop.type === "order" ? "Delivery" : stop.type === "retail" ? "Retail" : stop.type === "visit" ? "Visit" : "Custom"}
                         </Badge>
                       </div>
                     ))}
@@ -1320,9 +1345,15 @@ export default function DeliveryRoutes() {
                       <span className="font-medium" data-testid="text-summary-delivered">{deliveredAlready.length}</span>
                     </div>
                   )}
+                  {retailOpenCount > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Retail Orders:</span>
+                      <span className="font-medium" data-testid="text-summary-retail">{retailOpenCount}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Ready for Routing:</span>
-                    <span className="font-medium">{ordersWithGeocode.length}</span>
+                    <span className="font-medium" data-testid="text-summary-ready">{ordersWithGeocode.length + retailToRoute.length}</span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Custom Stops Selected:</span>

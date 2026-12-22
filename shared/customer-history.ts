@@ -247,7 +247,8 @@ export type RetailHistoryOrder = {
   orderNumber: string;
   orderedDay: string;
   status: string; // 'pending' | 'ready_for_pickup' | 'packed' | 'fulfilled' | 'cancelled'
-  fulfillmentMethod: "pickup" | "ship";
+  // 'delivery' (owner, 2026-12-22): driven to the customer on a delivery day.
+  fulfillmentMethod: "pickup" | "ship" | "delivery";
   isSubscriptionOrder: boolean;
   lines: HistoryLine[];
   subtotal: number;
@@ -265,11 +266,14 @@ export type RetailHistoryOrder = {
   paidHow: RetailPaidHow;
   /** For a card on file: "Visa ···· 4242, by Casey". */
   paidDetail: string | null;
+  /** The planned pickup day; for an order we deliver, the delivery day. */
   pickupDay: string | null;
-  /** The day it was picked up, or handed to the carrier. */
+  /** The day it was picked up, delivered by us, or handed to the carrier. */
   fulfilledDay: string | null;
   shippedDay: string | null;
+  /** A shipped order: the day the carrier delivered it. */
   deliveredDay: string | null;
+  /** A shipped order's city and state; for an order we deliver, the address it goes to. */
   shipTo: string | null;
   depositReturnedDay: string | null;
   notes: string | null;

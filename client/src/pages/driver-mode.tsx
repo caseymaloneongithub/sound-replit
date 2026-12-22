@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
 import { mapsLink, type MapsLink } from "@/lib/maps-links";
 import {
@@ -31,7 +31,8 @@ interface DriverLine { label: string; quantity: number }
 interface DriverStop {
   key: string;
   // A visit (owner, 2026-10-05) is a sales call on a lead tagged for this week.
-  type: "order" | "custom" | "visit";
+  // "retail" (owner, 2026-12-22) is a retail order driven to the customer's door.
+  type: "order" | "custom" | "visit" | "retail";
   id: string;
   name: string;
   address: string | null;
@@ -57,6 +58,10 @@ interface DriverStop {
   total?: number;
   lines?: DriverLine[];
   cases?: number;
+  // retail orders on the day
+  orderNumber?: string;
+  delivered?: boolean;
+  due?: number;
   // custom stops and visits
   notes?: string | null;
   // visits
@@ -75,8 +80,12 @@ interface DriverDay {
     generatedBy: string | null;
   } | null;
   stops: DriverStop[];
-  summary: { deliveries: number; delivered: number; cases: number; visits: number; visited: number };
+  // deliveries and delivered count wholesale orders and retail orders together.
+  summary: { deliveries: number; delivered: number; cases: number; visits: number; visited: number; retailOrders?: number };
 }
+
+/** A delivery that has been made: a wholesale order delivered, a retail order fulfilled. */
+const isDelivered = (s: DriverStop) => (s.type === "order" ? s.status === "delivered" : s.type === "retail" ? !!s.delivered : false);
 
 const miles = (m: number) => `${(m / 1609.34).toFixed(1)} mi`;
 const minutes = (s: number) => {
@@ -165,11 +174,10 @@ export default function DriverMode() {
       const before = queryClient.getQueryData<DriverDay>(queryKey);
       if (before) {
         const stops = before.stops.map((s) => (s.type === "order" && s.id === orderId ? { ...s, status } : s));
-        const deliveries = stops.filter((s) => s.type === "order");
         queryClient.setQueryData<DriverDay>(queryKey, {
           ...before,
           stops,
-          summary: { ...before.summary, delivered: deliveries.filter((s) => s.status === "delivered").length },
+          summary: { ...before.summary, delivered: stops.filter(isDelivered).length },
         });
       }
       return { queryKey, before };
@@ -191,6 +199,42 @@ export default function DriverMode() {
       // to another day while the save was in flight.
       queryClient.invalidateQueries({ queryKey: ["/api/driver/day"] });
       queryClient.invalidateQueries({ queryKey: ["/api/wholesale/orders"] });
+    },
+  });
+
+  // A retail order on the day (owner, 2026-12-22): Delivered marks it fulfilled, which
+  // takes its stock off the shelf, and Undo puts it back to pending. No email goes to
+  // the customer either way. The same optimistic pattern as a wholesale delivery.
+  type RetailVars = { orderId: string; delivered: boolean; day: string };
+  const setRetailDelivered = useMutation({
+    mutationFn: async ({ orderId, delivered }: RetailVars) =>
+      apiRequest("PATCH", `/api/retail/orders/${orderId}/status`, { status: delivered ? "fulfilled" : "pending" }),
+    onMutate: async ({ orderId, delivered, day }) => {
+      const queryKey = ["/api/driver/day", day];
+      await queryClient.cancelQueries({ queryKey });
+      const before = queryClient.getQueryData<DriverDay>(queryKey);
+      if (before) {
+        const stops = before.stops.map((s) =>
+          s.type === "retail" && s.id === orderId ? { ...s, delivered, status: delivered ? "fulfilled" : "pending" } : s);
+        queryClient.setQueryData<DriverDay>(queryKey, {
+          ...before,
+          stops,
+          summary: { ...before.summary, delivered: stops.filter(isDelivered).length },
+        });
+      }
+      return { queryKey, before };
+    },
+    onError: (e: unknown, _vars, context) => {
+      if (context?.before) queryClient.setQueryData(context.queryKey, context.before);
+      toast({ title: "Couldn't update the order", description: apiErrorMessage(e, "Try again in a moment."), variant: "destructive" });
+    },
+    onSuccess: (_data, { delivered }) => {
+      toast({ title: delivered ? "Delivered" : "Delivery undone" });
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/driver/day"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/retail/orders"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/delivery/retail"] });
     },
   });
 
@@ -232,7 +276,7 @@ export default function DriverMode() {
 
   const stops = day?.stops ?? [];
   const stopDone = (s: DriverStop) =>
-    s.type === "order" ? s.status === "delivered" : s.type === "visit" ? !!s.visited : !!localDone[s.id];
+    s.type === "order" || s.type === "retail" ? isDelivered(s) : s.type === "visit" ? !!s.visited : !!localDone[s.id];
   const remaining = useMemo(() => stops.filter((s) => !stopDone(s)), [stops, localDone]);
   const trip = useMemo(() => remainingTrip(remaining), [remaining]);
   const isToday = dateKey === format(new Date(), "yyyy-MM-dd");
@@ -336,10 +380,30 @@ export default function DriverMode() {
                                 {stop.paid ? "Paid" : "Unpaid"}
                               </Badge>
                             )}
+                            {stop.type === "retail" && (
+                              <>
+                                <Badge variant="secondary" className="font-normal" data-testid={`badge-retail-${stop.key}`}>
+                                  Retail order{stop.orderNumber ? ` #${stop.orderNumber}` : ""}
+                                </Badge>
+                                <Badge
+                                  variant={stop.paid ? "secondary" : "outline"}
+                                  className={stop.paid ? "font-normal" : "font-normal border-amber-400 text-amber-800 dark:text-amber-300"}
+                                  data-testid={`badge-retail-paid-${stop.key}`}
+                                >
+                                  {stop.paid ? "Paid" : `$${(stop.due ?? 0).toFixed(2)} due`}
+                                </Badge>
+                              </>
+                            )}
                             {stop.poNumber && <Badge variant="outline" className="font-normal">PO {stop.poNumber}</Badge>}
                             {stop.type === "custom" && <Badge variant="secondary" className="font-normal">Stop</Badge>}
                             {stop.type === "visit" && <Badge className="font-normal bg-cedar text-white hover:bg-cedar">Visit</Badge>}
                           </div>
+                          {stop.type === "retail" && stop.contactPhone && (
+                            <div className="text-sm" data-testid={`text-retail-phone-${stop.key}`}>
+                              {/* Padded so a thumb can hit it; a link, not a Call button. */}
+                              <a href={`tel:${stop.contactPhone}`} className="underline inline-block py-2">{stop.contactPhone}</a>
+                            </div>
+                          )}
                           {stop.type === "visit" && (stop.contactName || stop.contactPhone) && (
                             <div className="text-sm mt-1" data-testid={`text-visit-contact-${stop.key}`}>
                               {stop.contactName ? `Ask for ${stop.contactName}` : ""}
@@ -350,7 +414,7 @@ export default function DriverMode() {
                         </div>
                       </div>
 
-                      {stop.type === "order" && stop.lines && stop.lines.length > 0 && (
+                      {(stop.type === "order" || stop.type === "retail") && stop.lines && stop.lines.length > 0 && (
                         <ul className="text-sm rounded-md bg-muted/60 px-3 py-2 space-y-0.5" data-testid={`list-lines-${stop.key}`}>
                           {stop.lines.map((line, i) => (
                             <li key={i} className="flex justify-between gap-3">
@@ -358,9 +422,12 @@ export default function DriverMode() {
                               <span className="font-semibold tabular-nums">×{line.quantity}</span>
                             </li>
                           ))}
-                          <li className="flex justify-between gap-3 border-t pt-1 mt-1 text-muted-foreground">
-                            <span>Total</span><span className="font-semibold tabular-nums">{stop.cases} case{stop.cases === 1 ? "" : "s"}</span>
-                          </li>
+                          {/* A retail order's lines are not all cases, so it has no total. */}
+                          {stop.type === "order" && (
+                            <li className="flex justify-between gap-3 border-t pt-1 mt-1 text-muted-foreground">
+                              <span>Total</span><span className="font-semibold tabular-nums">{stop.cases} case{stop.cases === 1 ? "" : "s"}</span>
+                            </li>
+                          )}
                         </ul>
                       )}
 
@@ -390,14 +457,14 @@ export default function DriverMode() {
                         ) : (
                           <Button className="h-12" disabled>Navigate</Button>
                         )}
-                        {stop.type === "order" ? (
+                        {stop.type === "order" || stop.type === "retail" ? (
                           isDone ? (
-                            <Button variant="outline" className="h-12" disabled={setStatus.isPending}
+                            <Button variant="outline" className="h-12" disabled={setStatus.isPending || setRetailDelivered.isPending}
                               onClick={() => setConfirming({ stop, action: "undo" })} data-testid={`button-undo-${stop.key}`}>
                               <Undo2 className="w-4 h-4 mr-1.5" /> Undo
                             </Button>
                           ) : (
-                            <Button className="h-12 bg-green-700 hover:bg-green-800 text-white" disabled={setStatus.isPending}
+                            <Button className="h-12 bg-green-700 hover:bg-green-800 text-white" disabled={setStatus.isPending || setRetailDelivered.isPending}
                               onClick={() => setConfirming({ stop, action: "delivered" })} data-testid={`button-delivered-${stop.key}`}>
                               <Check className="w-4 h-4 mr-1.5" /> Delivered
                             </Button>
@@ -453,7 +520,9 @@ export default function DriverMode() {
             <AlertDialogDescription>
               {confirming?.stop.name}{confirming?.stop.cases ? ` — ${confirming.stop.cases} case${confirming.stop.cases === 1 ? "" : "s"}` : ""}.{" "}
               {confirming?.action === "undo"
-                ? "The order goes back to packaged and its stock returns to the shelf."
+                ? confirming.stop.type === "retail"
+                  ? "The order goes back to pending and its stock returns to the shelf."
+                  : "The order goes back to packaged and its stock returns to the shelf."
                 : confirming?.action === "visited"
                   ? "The visit goes into the lead's history on the Leads page."
                   : confirming?.action === "unvisit"
@@ -468,6 +537,8 @@ export default function DriverMode() {
               onClick={() => {
                 if (confirming?.action === "visited" || confirming?.action === "unvisit") {
                   setVisited.mutate({ leadId: confirming.stop.id, visited: confirming.action === "visited", day: dateKey });
+                } else if (confirming?.stop.type === "retail") {
+                  setRetailDelivered.mutate({ orderId: confirming.stop.id, delivered: confirming.action === "delivered", day: dateKey });
                 } else if (confirming) {
                   setStatus.mutate({ orderId: confirming.stop.id, status: confirming.action === "undo" ? "packaged" : "delivered", day: dateKey });
                 }
