@@ -82,9 +82,9 @@ type Emits = { on(event: string, listener: (...args: any[]) => void): unknown };
  *
  * This covers the connection, not the code that was using it. That code gets a rejected
  * statement and has to catch it: nothing waits for a route's, a middleware's or a timer's
- * async function, so an error one of them lets go stops the process just the same. Three
- * places did until the same day (two in auth.ts, one in claim-flow.ts); every other route
- * and job had its try/catch.
+ * async function, so an error one of them let go stopped the process just the same. Four
+ * places did until the same day (three in auth.ts, one in claim-flow.ts); every other
+ * route and job had its try/catch. For the next one there is safety-net.ts.
  */
 function keepServerUp(pool: Emits, name: string) {
   // One dropped connection raises up to three errors in a row (the database's message,

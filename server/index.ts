@@ -12,8 +12,12 @@ import { startInvoiceReminderCron } from "./invoice-reminders";
 import { startDriveExportCron } from "./drive-export";
 import { servedPageBuild } from "./page-build";
 import { PAGE_BUILD_HEADER } from "@shared/page-build";
+import { catchFailedHandlers, keepRunningWhenNothingCaught } from "./safety-net";
 
 const app = express();
+// A route or middleware that fails without catching its own error is answered with an
+// error instead of stopping the server (safety-net.ts).
+catchFailedHandlers();
 
 declare module 'http' {
   interface IncomingMessage {
@@ -150,6 +154,9 @@ app.set("etag", (body: Buffer | string, encoding?: BufferEncoding) => {
   }
   server.listen(listenOptions, () => {
     log(`serving on port ${port}`);
+    // From here on a failure nothing caught is written down, not fatal (safety-net.ts).
+    // Not before this line: a server that could not start has to stop.
+    keepRunningWhenNothingCaught();
     // Non-fatal SMTP self-check — prints a one-line verdict to the logs.
     import('./email').then(({ verifyEmailTransport }) => verifyEmailTransport()).catch(() => {});
   });
