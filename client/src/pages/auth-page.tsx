@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/form";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient, resetCachesForIdentityChange } from "@/lib/queryClient";
+import { ownPath } from "@/lib/own-path";
 
 const loginSchema = z.object({
   username: z.string().min(1, "Email or username is required"),
@@ -46,25 +47,13 @@ const registerSchema = insertUserSchema.extend({
   path: ["confirmPassword"],
 });
 
-/**
- * The "redirect" a link asked for, when it is a path on this site. A full page
- * load can leave the site, so anything that resolves elsewhere is dropped.
- */
-function ownPath(asked: string | null): string | null {
-  if (!asked || !asked.startsWith('/')) return null;
-  try {
-    const url = new URL(asked, window.location.origin);
-    return url.origin === window.location.origin ? url.pathname + url.search + url.hash : null;
-  } catch {
-    return null;
-  }
-}
-
 export default function AuthPage() {
   const { loginMutation, registerMutation } = useAuth();
   const { toast } = useToast();
   
-  // Where to go after signing in: the page that sent the visitor here.
+  // Where to go after signing in: the page that sent the visitor here, when it is a
+  // path on this site. A full page load can leave the site, so lib/own-path drops
+  // anything a browser would read as somewhere else.
   const searchParams = new URLSearchParams(window.location.search);
   const redirectUrl = ownPath(searchParams.get('redirect')) ?? '/';
   // Leaves with a full page load, so the whole app starts again knowing who is
