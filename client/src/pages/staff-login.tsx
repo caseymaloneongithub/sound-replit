@@ -25,6 +25,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient, resetCachesForIdentityChange } from "@/lib/queryClient";
+import { ownPath } from "@/lib/own-path";
 
 const loginSchema = z.object({
   username: z.string().min(1, "Email or username is required"),
@@ -51,6 +52,19 @@ export default function StaffLogin() {
   const [twoFACode, setTwoFACode] = useState('');
   const [verifying2FA, setVerifying2FA] = useState(false);
   const [resending2FA, setResending2FA] = useState(false);
+
+  // Where a sign-in goes, whichever of the three ways it was made: back to the staff
+  // page that sent a signed-out visit here (the guards in lib/protected-route put it
+  // in "redirect"), and to the Orders Board when no page on this site was asked for.
+  // That page's own guard still decides what this login may open: a staff login sent
+  // back to an admin-only page ends up on the Orders Board, as it does from a link.
+  const leaveSignedIn = () => {
+    const askedFor = ownPath(new URLSearchParams(window.location.search).get("redirect"));
+    // Add small delay to ensure auth state propagates
+    setTimeout(() => {
+      setLocation(askedFor ?? "/staff-portal/orders-board");
+    }, 100);
+  };
 
   const loginForm = useForm<z.infer<typeof loginSchema>>({
     resolver: zodResolver(loginSchema),
@@ -137,10 +151,7 @@ export default function StaffLogin() {
         description: "You have successfully logged in.",
       });
       
-      // Add small delay to ensure auth state propagates
-      setTimeout(() => {
-        setLocation("/staff-portal/orders-board");
-      }, 100);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Error",
@@ -189,10 +200,7 @@ export default function StaffLogin() {
         description: "You have successfully logged in.",
       });
       
-      // Add small delay to ensure auth state propagates
-      setTimeout(() => {
-        setLocation("/staff-portal/orders-board");
-      }, 100);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Login failed",
@@ -240,9 +248,7 @@ export default function StaffLogin() {
         description: "You have successfully logged in.",
       });
       
-      setTimeout(() => {
-        setLocation("/staff-portal/orders-board");
-      }, 100);
+      leaveSignedIn();
     } catch (error: any) {
       toast({
         title: "Verification Failed",

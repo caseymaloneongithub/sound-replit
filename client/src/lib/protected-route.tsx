@@ -8,10 +8,16 @@ import { Redirect, Route } from "wouter";
  * used to go to the home page after signing in, so a link to My Account in an
  * email (the failed-payment one) left a signed-out customer to find their own
  * way there (owner, 2026-12-01). The sign-in page already reads "redirect".
+ *
+ * The staff pages do the same with the staff sign-in page. That one went to the
+ * Orders Board whatever had been asked for, so a driver who opened the installed
+ * Driver Mode with an expired sign-in had to find Driver Mode again after signing
+ * in (noticed 2026-12-22). The query goes along too: Driver Mode and Deliveries &
+ * Routes keep their day in "?date=".
  */
-function RedirectToSignIn() {
+function RedirectToSignIn({ page }: { page: "/auth" | "/staff/login" }) {
   const askedFor = window.location.pathname + window.location.search;
-  return <Redirect to={`/auth?redirect=${encodeURIComponent(askedFor)}`} />;
+  return <Redirect to={`${page}?redirect=${encodeURIComponent(askedFor)}`} />;
 }
 
 export function ProtectedRoute({
@@ -36,7 +42,7 @@ export function ProtectedRoute({
   if (!user) {
     return (
       <Route path={path}>
-        <RedirectToSignIn />
+        <RedirectToSignIn page="/auth" />
       </Route>
     );
   }
@@ -78,7 +84,7 @@ export function StaffProtectedRoute({
   if (!user) {
     return (
       <Route path={path}>
-        <Redirect to="/staff/login" />
+        <RedirectToSignIn page="/staff/login" />
       </Route>
     );
   }
@@ -126,7 +132,7 @@ export function AdminProtectedRoute({
   if (!user) {
     return (
       <Route path={path}>
-        <Redirect to="/staff/login" />
+        <RedirectToSignIn page="/staff/login" />
       </Route>
     );
   }
@@ -165,7 +171,7 @@ export function SuperAdminProtectedRoute({
   if (!user) {
     return (
       <Route path={path}>
-        <Redirect to="/staff/login" />
+        <RedirectToSignIn page="/staff/login" />
       </Route>
     );
   }
