@@ -114,7 +114,16 @@ export function setupAuth(app: Express) {
     if (req.session?.impersonation && req.user) {
       req.originalUser = req.user;
       
-      const impersonatedUser = await storage.getUser(req.session.impersonation.impersonatedUserId);
+      let impersonatedUser;
+      try {
+        impersonatedUser = await storage.getUser(req.session.impersonation.impersonatedUserId);
+      } catch (error) {
+        // Nothing waits for this function, so an error it let go (the database dropping
+        // the connection under this lookup, say) stopped the whole server. It goes to the
+        // error handler instead, and the request ends there: it must not carry on as the
+        // admin when it was made as the customer.
+        return next(error);
+      }
       if (impersonatedUser) {
         req.user = impersonatedUser;
       } else {
@@ -232,7 +241,11 @@ export function setupAuth(app: Express) {
   }
 
   app.post("/api/login", async (req, res, next) => {
-    passport.authenticate("local", async (err: any, user: SelectUser | false, info: any) => {
+    // What to answer once the password has been checked. Nothing waits for it, so an
+    // error it let go (the lookup after a wrong password losing its connection, say)
+    // stopped the whole server: it is called below with its errors sent to the error
+    // handler.
+    const answer = async (err: any, user: SelectUser | false, info: any) => {
       if (err) return next(err);
       if (!user) {
         // A real account with no password isn't a wrong guess — it's a migrated
@@ -321,6 +334,9 @@ export function setupAuth(app: Express) {
         const { password, ...userWithoutPassword } = user;
         res.status(200).json(userWithoutPassword);
       });
+    };
+    passport.authenticate("local", (err: any, user: SelectUser | false, info: any) => {
+      answer(err, user, info).catch(next);
     })(req, res, next);
   });
   
@@ -451,7 +467,13 @@ export function setupAuth(app: Express) {
 
   app.post("/api/logout", async (req, res, next) => {
     if (req.session?.impersonation) {
-      await storage.endImpersonation(req.session.impersonation.logId);
+      try {
+        await storage.endImpersonation(req.session.impersonation.logId);
+      } catch (error) {
+        // Uncaught, this stopped the whole server (nothing waits for a route's function).
+        // The sign-out is answered with an error and can be tried again.
+        return next(error);
+      }
       delete req.session.impersonation;
     }
     

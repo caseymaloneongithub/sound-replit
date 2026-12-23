@@ -122,7 +122,7 @@ import { db } from "./db";
 
 // Exported so other modules (e.g. billing-cron) can run true interactive
 // transactions with advisory locks — the neon-http `db` client cannot.
-export const pool = createPool(); // Neon's driver, or node-postgres for a local DATABASE_URL (db-pool.ts)
+export const pool = createPool("storage"); // Neon's driver, or node-postgres for a local DATABASE_URL (db-pool.ts)
 
 const PostgresSessionStore = connectPg(session);
 

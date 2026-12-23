@@ -422,7 +422,14 @@ export function registerClaimRoutes(app: Express, deps: ClaimRouteDeps) {
     if (!["user", "wholesale_customer"].includes(req.user.role)) {
       return res.status(403).json({ message: "Staff accounts can't claim a store" });
     }
-    const state = await getClaimState(req.user.id);
+    let state: Awaited<ReturnType<typeof getClaimState>>;
+    try {
+      state = await getClaimState(req.user.id);
+    } catch (e: any) {
+      // Uncaught, a failed lookup here stopped the whole server: nothing waits for a
+      // route's check. Answered the way the status route below answers the same failure.
+      return res.status(500).json({ message: "Error reading claim status: " + e.message });
+    }
     if (state.state === "linked") return res.status(409).json({ message: "This email is already on a wholesale account", state });
     next();
   };

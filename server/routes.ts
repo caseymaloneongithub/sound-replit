@@ -68,7 +68,7 @@ import { insertDeliveryStopSchema, wholesaleLocations as wholesaleLocationsTable
 
 // Neon's driver, or node-postgres for a local DATABASE_URL (db-pool.ts); the
 // Neon driver alone turned a localhost URL into a websocket to localhost.
-const pool = createPool();
+const pool = createPool("routes");
 
 /**
  * Public base URL, used for Stripe success/cancel redirects and emailed links.
