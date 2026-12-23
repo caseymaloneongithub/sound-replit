@@ -105,13 +105,15 @@ async function loadInputs(): Promise<PlanInputs> {
       where t.done_at is null and t.plan_brew_date is null and t.due_date >= ${today}::date
       order by t.due_date, t.display_order`),
     // Every batch the fermenters and brites have held, oldest first, for each one's run of a
-    // flavor (owner, 2026-12-09: "at least 2x in a row for a consistent flavor").
+    // flavor (owner, 2026-12-09: "at least 2x in a row for a consistent flavor"). Gallons
+    // added to what a brite already held ('added', server/tank-map.ts joinBrite) are part of
+    // the batch that was there, not one of their own.
     db.execute(sql`
       select f.vessel_id, f.flavor_id,
         (extract(epoch from f.filled_at) * 1000)::float8 as filled_ms,
         (extract(epoch from f.emptied_at) * 1000)::float8 as emptied_ms
       from vessel_fills f join vessels v on v.id = f.vessel_id
-      where v.is_active and v.kind in ('fermenter', 'brite')
+      where v.is_active and v.kind in ('fermenter', 'brite') and f.outcome is distinct from 'added'
       order by f.vessel_id, f.filled_at, f.id`),
   ]);
   const fills = (fillRows.rows as any[]).map((r) => ({

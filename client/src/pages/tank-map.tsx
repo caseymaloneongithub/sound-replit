@@ -32,7 +32,7 @@ import { FLOOR_TASKS_URL, FlavorDot, TANK_MAP_KEY, amountInWord, amountWord, cal
 import { FridgeCard, TankCard, VesselDialog, Zone, lPosition } from "@/components/floor/tanks";
 import { WeekAhead } from "@/components/floor/week-ahead";
 import { TASK_AREA_LABELS, planWeek, type FloorTasksData, type TaskArea } from "@shared/floor-tasks";
-import { isSmallPot, type FillOutcome, type TankMapData, type TankMapFill, type VesselKind } from "@shared/tank-map";
+import { isSmallPot, type FillOutcome, type JoinOutcome, type TankMapData, type TankMapFill, type VesselKind } from "@shared/tank-map";
 
 type Width = "narrow" | "four" | "wide";
 
@@ -75,15 +75,19 @@ function RecentActivity({ recent }: { recent: TankMapFill[] }) {
       const what = `${amount ? `${amount} of ` : ""}${f.flavorName}`;
       const amountIn = amountInWord(f);
       const whatWentIn = `${amountIn ? `${amountIn} of ` : ""}${f.flavorName}`;
+      // More of a flavor added to the brite that held it (owner, 2026-12-23) is three rows:
+      // the gallons that arrived ("added"), the fill that was there ("carried"), and the one
+      // holding both, which carries on with the first one's dates. The list says it once, on
+      // the gallons that arrived: the other two are no event of their own.
       if (f.fromFillId) {
-        if (f.fromVesselName && f.fromVesselName !== f.vesselName) {
-          out.push({ at: f.filledAt, text: `${whatWentIn} moved from ${f.fromVesselName} to ${f.vesselName}`, flavor: f.flavorName, key: `${f.id}-in` });
+        if (!f.added.length && f.fromVesselName && f.fromVesselName !== f.vesselName) {
+          out.push({ at: f.filledAt, text: `${whatWentIn} moved from ${f.fromVesselName} to ${f.vesselName}${f.outcome === "added" ? ", in with what it held" : ""}`, flavor: f.flavorName, key: `${f.id}-in` });
         }
       } else {
         out.push({ at: f.filledAt, text: `${f.vesselName} filled with ${whatWentIn}`, flavor: f.flavorName, key: `${f.id}-in` });
       }
-      if (f.emptiedAt && f.outcome && f.outcome !== "moved") {
-        const verb: Record<Exclude<FillOutcome, "moved" | "delivered" | "starter" | "sale" | "used_as_starter">, string> = { packaged: "packaged", dumped: "dumped", other: "emptied" };
+      if (f.emptiedAt && f.outcome && f.outcome !== "moved" && f.outcome !== "added" && f.outcome !== "carried") {
+        const verb: Record<Exclude<FillOutcome, "moved" | "delivered" | "starter" | "sale" | "used_as_starter" | JoinOutcome>, string> = { packaged: "packaged", dumped: "dumped", other: "emptied" };
         const text = f.outcome === "delivered" ? `${what} out of ${f.vesselName}`
           : f.outcome === "starter" ? `${what} kept as starter in ${f.vesselName}`
           : f.outcome === "sale" ? `${what} from ${f.vesselName} to sale stock`

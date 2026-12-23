@@ -197,9 +197,19 @@ export type Leaves = (typeof LEAVES)[number];
  * (owner, 2026-12-15, of kegs in the fridge: "Used as starter should be an option here").
  * That records how it left and nothing else: no tank gains the gallons, since the fridge
  * counts whole kegs and the one that prompted it was a third full.
+ *
+ * "added" and "carried" are the two halves of one event, and nobody picks them: more of
+ * the flavor a brite already holds was drained or moved into it (owner, 2026-12-23: "We
+ * should be able to add the same flavor to a brite that contains kombucha already"). A tank
+ * still holds one fill, so the brite's fill ends as "carried" and a new one carries on in
+ * its place holding both. The gallons that arrived are a closed fill of their own in the
+ * brite, "added", out of the batch they were moved from, and the fill that carries on
+ * comes out of that one. How the pair is found again is in server/tank-map.ts (joinBrite).
  */
-export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter", "sale", "used_as_starter"] as const;
+export const FILL_OUTCOMES = ["moved", "packaged", "delivered", "dumped", "other", "starter", "sale", "used_as_starter", "added", "carried"] as const;
 export type FillOutcome = (typeof FILL_OUTCOMES)[number];
+/** The outcomes of a batch added to what a brite held. No form offers them. */
+export type JoinOutcome = "added" | "carried";
 export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   moved: "Moved",
   packaged: "Packaged",
@@ -209,7 +219,25 @@ export const FILL_OUTCOME_LABELS: Record<FillOutcome, string> = {
   starter: "Kept as starter",
   sale: "To sale stock",
   used_as_starter: "Used as starter",
+  added: "Added to what the tank held",
+  carried: "More added",
 };
+
+/**
+ * What a brite can still take of a flavor (owner, 2026-12-23): all it holds when it is
+ * empty, the room left over what is in it when that is the same flavor, and nothing when
+ * it is another. `room` is null for a tank with no size on record, which takes any amount.
+ * `held` is the gallons already in it that the new ones go in with; 0 into an empty tank.
+ */
+export function briteRoom(
+  brite: { capacityGal: number | null },
+  inIt: { flavorId: string; gallons: number } | null,
+  flavorId: string,
+): { takes: boolean; held: number; room: number | null } {
+  if (inIt && inIt.flavorId !== flavorId) return { takes: false, held: inIt.gallons, room: 0 };
+  const held = inIt?.gallons ?? 0;
+  return { takes: true, held, room: brite.capacityGal ? Math.max(0, brite.capacityGal - held) : null };
+}
 
 /**
  * A fill that came out of a batch into another vessel: one tank's worth, or one group of
@@ -436,11 +464,23 @@ export type TankMapFill = {
   emptiedAt: string | null;
   outcome: FillOutcome | null;
   fromFillId: string | null;
-  /** Where it came from, when it came from a move or was split off a larger fill. */
+  /**
+   * Where it came from, when it came from a move or was split off a larger fill. For a
+   * brite that has had more added, where the first of it came from; the rest is in `added`.
+   */
   fromVesselName: string | null;
+  /** More of the flavor that went in with what the brite already held, oldest first; empty for any other fill. */
+  added: TankAddition[];
   /** Readings on this batch, here and in the tanks it came through, oldest first. Sent for what is on the map; empty in the history. */
   readings: TankReading[];
 };
+
+/**
+ * Gallons that went into a brite already holding that flavor (owner, 2026-12-23): how
+ * many, when, the tank they came from and when they were brewed. `id` is the closed fill
+ * that records them.
+ */
+export type TankAddition = { id: string; gallons: number; at: string; fromVesselName: string | null; brewedAt: string | null };
 
 /** One reading on a batch (owner, 2026-11-22): pH, and total sugar in grams per litre. */
 export type TankReading = {

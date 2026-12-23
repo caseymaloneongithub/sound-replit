@@ -16,7 +16,8 @@
  * the fill where it was (outcome "moved") and opens one where it went, in one
  * transaction, carrying the brew date along; moving or taking out less than a vessel
  * holds leaves the rest there, with the part that left recorded as its own closed fill
- * so the history stays complete.
+ * so the history stays complete. A brite that holds a flavor takes more of that flavor
+ * (owner, 2026-12-23), and still holds one fill: joinBrite says how that is recorded.
  *
  * An empty tank has a status (owner, 2026-11-22): clean, holding a flavor's starter, or
  * needing cleaning. The staff say which when a batch leaves, or on the tank itself; a
@@ -181,9 +182,180 @@ export async function fillVessel(tx: Tx, vesselId: string, body: FillInput, by: 
   return inserted;
 }
 
+const breweryDayOf = (at: Date | string) => formatInTimeZone(new Date(at), PICKUP_POLICY.timezone, "yyyy-MM-dd");
+
+/**
+ * More of the flavor a brite already holds goes in with it (owner, 2026-12-23: "We should
+ * be able to add the same flavor to a brite that contains kombucha already").
+ *
+ * A tank still holds one fill. Three rows say what happened:
+ *  - the gallons that arrived, a fill of their own in the brite, opened and closed at that
+ *    moment ("added"), out of the batch they were moved from. That batch's books then read
+ *    as after any other move, and the history says where the brite's second lot came from
+ *    and when it was brewed;
+ *  - the fill that was there, which ends at that moment ("carried") keeping what it held;
+ *  - the fill that takes its place with both amounts and the first one's dates, so the
+ *    brite reads as in since the first of it went in and the tank's run of batches
+ *    (tankRunsFromFills) is one. It comes out of the "added" row: a fill whose parent is an
+ *    "added" row in its own tank carries on after an addition, and no other fill does. (A
+ *    part canned or kegged out of the fill that was there has that fill as its parent, in
+ *    the same tank, so the fill that carries on can't be told by that.)
+ *
+ * A fill names one fill it came out of, and the table has no column for a second. The fill
+ * that was there is found from the "added" row instead: the two are the pair that share a
+ * tank and the instant they closed, so that instant is made one no other pair in the tank
+ * has: the time given, moved on a millisecond while it is taken. A closed fill can't be
+ * edited, so the pair stays findable: by "Entered by mistake", which takes the gallons back
+ * out (the DELETE route below), and by the map, which lists them under the brite
+ * (GET /api/tank-map).
+ */
+async function joinBrite(tx: Tx, a: { brite: { id: string; name: string }; held: VesselFill; from: VesselFill; gallons: number; at: Date; notes: string | null; by: string | null }): Promise<VesselFill> {
+  if (breweryDayOf(a.at) < breweryDayOf(a.held.filledAt)) {
+    throw new HttpError(400, `What is in ${a.brite.name} went in on ${formatInTimeZone(new Date(a.held.filledAt), PICKUP_POLICY.timezone, "MMM d")}. More can't have gone in with it before then.`);
+  }
+  // After what was there went in, by the clock as well: a day typed is dated at its midday.
+  let at = new Date(Math.max(+a.at, +new Date(a.held.filledAt) + 1));
+  const taken = (t: Date) => tx.select({ id: vesselFills.id }).from(vesselFills)
+    .where(and(eq(vesselFills.vesselId, a.brite.id), eq(vesselFills.emptiedAt, t), inArray(vesselFills.outcome, ["added", "carried"])))
+    .limit(1);
+  while ((await taken(at)).length) at = new Date(+at + 1);
+  const heldGal = fillGallons(a.held);
+  const now = new Date();
+  const [part] = await tx.insert(vesselFills).values({
+    vesselId: a.brite.id,
+    flavorId: a.from.flavorId,
+    filledAt: at,
+    brewedAt: a.from.brewedAt ?? a.from.filledAt,
+    volumeGal: galText(a.gallons),
+    volumeGalIn: galText(a.gallons),
+    notes: a.notes,
+    emptiedAt: at,
+    outcome: "added",
+    fromFillId: a.from.id,
+    createdByUserId: a.by,
+  }).returning({ id: vesselFills.id });
+  await tx.update(vesselFills).set({ emptiedAt: at, outcome: "carried", updatedAt: now }).where(eq(vesselFills.id, a.held.id));
+  const [on] = await tx.insert(vesselFills).values({
+    vesselId: a.brite.id,
+    flavorId: a.held.flavorId,
+    filledAt: a.held.filledAt,
+    brewedAt: a.held.brewedAt,
+    volumeGal: galText(heldGal + a.gallons),
+    volumeGalIn: galText(heldGal + a.gallons),
+    notes: [a.held.notes, a.notes].filter(Boolean).join("\n") || null,
+    fromFillId: part.id,
+    createdByUserId: a.by,
+  }).returning();
+  return on;
+}
+
+/** The gallons a fill took in as it carried on (joinBrite): its parent, when that is an "added" row in the same tank. */
+async function addedInto(tx: Tx, fill: VesselFill): Promise<VesselFill | null> {
+  if (!fill.fromFillId) return null;
+  const [part] = await tx.select().from(vesselFills).where(eq(vesselFills.id, fill.fromFillId));
+  return part && part.outcome === "added" && part.vesselId === fill.vesselId ? part : null;
+}
+
+/** The fill that was in the brite when those gallons were added: the two closed at the same instant, in the same tank. */
+async function carriedWith(tx: Tx, added: VesselFill): Promise<VesselFill | null> {
+  if (!added.emptiedAt) return null;
+  const [held] = await tx.select().from(vesselFills)
+    .where(and(eq(vesselFills.vesselId, added.vesselId), eq(vesselFills.outcome, "carried"), eq(vesselFills.emptiedAt, added.emptiedAt)));
+  return held ?? null;
+}
+
+/**
+ * A "carried" fill and the fills that carry on from it, through however many additions
+ * since, oldest first and ending with the one still in the tank; null once that has left
+ * the tank.
+ */
+async function carriedChain(tx: Tx, carried: VesselFill): Promise<VesselFill[] | null> {
+  const [open] = await openFillsIn(tx, carried.vesselId);
+  const chain: VesselFill[] = [];
+  let cur: VesselFill | null = open ?? null;
+  for (let i = 0; cur && i < 100; i++) {
+    chain.push(cur);
+    if (cur.id === carried.id) return chain.reverse();
+    const part: VesselFill | null = await addedInto(tx, cur);
+    cur = part ? await carriedWith(tx, part) : null;
+  }
+  return null;
+}
+
+/**
+ * "Entered by mistake" on gallons that came out of a batch: they go back into it. `part`
+ * is the fill being taken off the map, or the gallons added to a brite that are being taken
+ * back out of it. `cantGoBack` words the refusal when the batch's own tank has another
+ * batch in it by now. A batch that has since been packaged or dumped takes nothing back.
+ */
+async function putBack(tx: Tx, part: VesselFill, cantGoBack: (homeName: string) => string): Promise<void> {
+  if (!part.fromFillId) return;
+  const [source] = await tx.select().from(vesselFills).where(eq(vesselFills.id, part.fromFillId));
+  if (!source) return;
+  const now = new Date();
+  const back = fillGallons(part);
+  const asSource = (gallons: number) => (source.kegs !== null
+    ? { kegs: Math.round(gallons / kegGallons(sizeOf(source))) }
+    : { volumeGal: galText(gallons) });
+  const asSourceIn = (gallons: number) => (source.kegs !== null
+    ? { kegsIn: Math.round(gallons / kegGallons(sizeOf(source))) }
+    : { volumeGalIn: galText(gallons) });
+  if (source.emptiedAt && source.outcome === "moved") {
+    // The batch goes back where it was, so that tank has to be free to take it: a
+    // tank holds one batch at a time, and a second one put back beside what was
+    // brewed into it since would be on the books and not on the map (review, 2026-11-30).
+    const [home] = await tx.select().from(vessels).where(eq(vessels.id, source.vesselId));
+    if (home && home.kind !== "fridge" && (await openFillsIn(tx, home.id)).length) throw new HttpError(409, cantGoBack(home.name));
+    // How much is back in it is read off the batch's own books (shared/tank-map.ts
+    // gallonsBackInTank): everything that came out of it, into another vessel or
+    // where it stood, against what went in and what it held when it closed.
+    const taken = await tx.select().from(vesselFills).where(eq(vesselFills.fromFillId, source.id));
+    const held = fillGallons(source);
+    const { gallons: reopened, overBooks } = gallonsBackInTank(
+      {
+        heldGal: held,
+        wentInGal: gallonsIn(source),
+        leftHereGal: taken.filter((c) => c.vesselId === source.vesselId).reduce((s, c) => s + gallonsIn(c), 0),
+      },
+      taken
+        .filter((c) => c.vesselId !== source.vesselId)
+        .map((c) => ({ id: c.id, vesselId: c.vesselId, kegSize: c.kegs !== null ? sizeOf(c) : null, gallons: gallonsIn(c) })),
+      part.id,
+      back,
+    );
+    // Where that is what it held, the fill keeps its figure as it stands. Gallons
+    // over its books go onto what went into it too, as a correction does.
+    await tx.update(vesselFills)
+      .set({
+        emptiedAt: null,
+        outcome: null,
+        updatedAt: now,
+        ...(Math.abs(reopened - held) >= 0.005 ? asSource(reopened) : {}),
+        ...(overBooks >= 0.005 ? asSourceIn(gallonsIn(source) + overBooks) : {}),
+      })
+      .where(eq(vesselFills.id, source.id));
+  } else if (!source.emptiedAt) {
+    await tx.update(vesselFills)
+      .set({ ...asSource(fillGallons(source) + back), updatedAt: now })
+      .where(eq(vesselFills.id, source.id));
+  } else if (source.outcome === "carried") {
+    // The brite it came out of has had more added since, so its fill carries on as another
+    // one. The gallons go back into that, while it is still in the tank, and onto what each
+    // fill on the way to it held, so taking an addition back out afterwards leaves them in
+    // the brite. They were part of what went into the fill they came out of, and of none
+    // after it: those take them onto that figure as well.
+    for (const f of (await carriedChain(tx, source)) ?? []) {
+      await tx.update(vesselFills)
+        .set({ volumeGal: galText(fillGallons(f) + back), ...(f.id === source.id ? {} : { volumeGalIn: galText(gallonsIn(f) + back) }), updatedAt: now })
+        .where(eq(vesselFills.id, f.id));
+    }
+  }
+}
+
 /**
  * Fermenter to brite, tank to fridge: the batch moves on. Into the fridge it arrives as
- * half-barrels, sixtels or both, each its own group of kegs.
+ * half-barrels, sixtels or both, each its own group of kegs. Into a brite that already
+ * holds the same flavor it goes in with what is there (joinBrite).
  */
 export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: string | null) {
   await lockTankMap(tx);
@@ -195,8 +367,13 @@ export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: stri
   if (!to || !to.isActive) throw new HttpError(404, "No such vessel");
   if (to.id === source.vesselId) throw new HttpError(400, "That's where it already is.");
   const toKind = to.kind as VesselKind;
-  if (toKind !== "fridge" && (await openFillsIn(tx, to.id)).length) {
-    throw new HttpError(409, `${to.name} isn't empty. Move or empty what's in it first.`);
+  // A tank holds one fill at a time. A brite that already holds this flavor takes more of
+  // it; a fermenter, or a brite holding another flavor, has to be empty first.
+  const inTo = toKind === "fridge" ? null : (await openFillsIn(tx, to.id))[0] ?? null;
+  if (inTo && toKind !== "brite") throw new HttpError(409, `${to.name} isn't empty. Move or empty what's in it first.`);
+  if (inTo && inTo.flavorId !== source.flavorId) {
+    const [holds] = await tx.select({ name: flavors.name }).from(flavors).where(eq(flavors.id, inTo.flavorId));
+    throw new HttpError(409, `${to.name} holds ${holds?.name ?? "another flavor"}. Only more of that can go in with it.`);
   }
   const movedAt = body.movedAt ?? new Date();
   const have = fillGallons(source);
@@ -215,7 +392,13 @@ export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: stri
     const volume = body.volumeGal ?? have;
     if (!(volume > 0)) throw new HttpError(400, "How many gallons moved?");
     const cap = num(to.capacityGal);
-    if (cap && volume > cap + REMAINDER_GALLONS) throw new HttpError(400, `${to.name} holds ${fmtGal(cap)} gal.`);
+    // What is already in the brite takes up its share of the room.
+    const held = inTo ? fillGallons(inTo) : 0;
+    if (cap && held + volume > cap + REMAINDER_GALLONS) {
+      throw new HttpError(400, inTo
+        ? `${to.name} holds ${fmtGal(cap)} gal and has ${fmtGal(held)} gal in it, so ${fmtGal(Math.max(0, cap - held))} gal more fits.`
+        : `${to.name} holds ${fmtGal(cap)} gal.`);
+    }
     movedGal = volume;
     arriving.push({ volumeGal: galText(volume), kegs: null, kegSize: null });
   }
@@ -224,7 +407,9 @@ export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: stri
   }
   const remaining = have - movedGal;
   const now = new Date();
-  const created = await tx.insert(vesselFills).values(arriving.map((a) => ({
+  // Into a brite holding this flavor it goes in with that, and the fill that carries on is the one made.
+  const created = inTo ? [await joinBrite(tx, { brite: to, held: inTo, from: source, gallons: movedGal, at: movedAt, notes: body.notes ?? null, by })]
+  : await tx.insert(vesselFills).values(arriving.map((a) => ({
     vesselId: to.id,
     flavorId: source.flavorId,
     filledAt: movedAt,
@@ -254,7 +439,8 @@ export async function moveFill(tx: Tx, fillId: string, body: MoveInput, by: stri
     await tx.update(vesselFills).set({ emptiedAt: movedAt, outcome: "moved", updatedAt: now }).where(eq(vesselFills.id, source.id));
     if (from && from.kind !== "fridge") await leaveTank(tx, from.id, body.leaves, source.flavorId, movedAt, remaining);
   }
-  return { created, closed, movedGal, remaining: Math.max(0, remaining), toName: to.name, fromName: from?.name ?? "" };
+  // `joinedGal`: the gallons the brite already held that these went in with; null into an empty vessel.
+  return { created, closed, movedGal, remaining: Math.max(0, remaining), toName: to.name, fromName: from?.name ?? "", joinedGal: inTo ? fillGallons(inTo) : null };
 }
 
 /** Packaged, kegs out, dumped: the batch (or part of it) is gone. Or, with "starter", it stays as the tank's starter. */
@@ -436,25 +622,67 @@ export function registerTankMapRoutes(
         db.select({
           id: vesselFills.id, fromFillId: vesselFills.fromFillId, vesselId: vesselFills.vesselId,
           flavorId: vesselFills.flavorId, filledAt: vesselFills.filledAt, emptiedAt: vesselFills.emptiedAt,
+          // For what was added to a brite that already held the flavor (joinBrite).
+          outcome: vesselFills.outcome, volumeGalIn: vesselFills.volumeGalIn, brewedAt: vesselFills.brewedAt,
         }).from(vesselFills),
         // How often a fermenter is cleaned is one of the production plan's settings.
         db.select({ settings: productionPlanSettings.settings }).from(productionPlanSettings).limit(1),
       ]);
-      const spans = fillSpansByVessel(links);
+      // Gallons added to what a brite held are part of the batch that was there, not a batch
+      // of their own, whatever day they are dated.
+      const spans = fillSpansByVessel(links.filter((l) => l.outcome !== "added"));
       const vesselName = new Map(allVessels.map((v) => [v.id, v.name]));
       const flavorName = new Map(flavorRows.map((f) => [f.id, f.name]));
       const link = new Map(links.map((l) => [l.id, l]));
       const vesselOfFill = (fillId: string | null) => (fillId ? vesselName.get(link.get(fillId)?.vesselId ?? "") ?? null : null);
-      /** The fill and every fill it came out of. */
+      // More added to a brite that already held the flavor (joinBrite). The fill that carries
+      // on comes out of the "added" row; the fill that was there is the one that closed in
+      // that tank at that instant, which nothing else did.
+      const pairKey = (l: { vesselId: string; emptiedAt: Date | string | null }) => `${l.vesselId}|${l.emptiedAt ? +new Date(l.emptiedAt) : ""}`;
+      const carriedAt = new Map(links.filter((l) => l.outcome === "carried").map((l) => [pairKey(l), l]));
+      /** The gallons a fill took in as it carried on: its parent, when that is an "added" row in the same tank. */
+      const addedInto = (f: { fromFillId: string | null; vesselId: string }) => {
+        const part = f.fromFillId ? link.get(f.fromFillId) : undefined;
+        return part && part.outcome === "added" && part.vesselId === f.vesselId ? part : undefined;
+      };
+      /**
+       * What has been added to a brite's fill since the first of it went in, oldest first,
+       * and that first fill: the fill itself where nothing has been added.
+       */
+      const additions = (f: { id: string; fromFillId: string | null; vesselId: string }) => {
+        const added: TankMapFill["added"] = [];
+        let first: { id: string; fromFillId: string | null; vesselId: string } = f;
+        const seen = new Set<string>();
+        while (!seen.has(first.id)) {
+          seen.add(first.id);
+          const part = addedInto(first);
+          const held = part && carriedAt.get(pairKey(part));
+          if (!part || !held) break;
+          added.unshift({ id: part.id, gallons: num(part.volumeGalIn) ?? 0, at: iso(part.emptiedAt)!, fromVesselName: vesselOfFill(part.fromFillId), brewedAt: iso(part.brewedAt) });
+          first = held;
+        }
+        return { added, first };
+      };
+      /**
+       * The fill and every fill it came out of. Where more was added to a brite on the way,
+       * the fill that was there is part of it too, with its own readings and those of the
+       * fills it came out of.
+       */
       const lineage = (id: string) => {
         const out: string[] = [];
         const seen = new Set<string>();
-        let cur: string | null = id;
-        while (cur && !seen.has(cur)) {
-          seen.add(cur);
-          out.push(cur);
-          cur = link.get(cur)?.fromFillId ?? null;
-        }
+        const walk = (start: string | null) => {
+          let cur = start;
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            out.push(cur);
+            const row = link.get(cur);
+            const held = row?.outcome === "added" ? carriedAt.get(pairKey(row)) : undefined;
+            if (held) walk(held.id);
+            cur = row?.fromFillId ?? null;
+          }
+        };
+        walk(id);
         return out;
       };
       const lineageOf = new Map(openFills.map((f) => [f.id, lineage(f.id)]));
@@ -482,7 +710,7 @@ export function registerTankMapRoutes(
       }
       const readingsFor = (fillId: string) =>
         (lineageOf.get(fillId) ?? []).flatMap((id) => readingsByFill.get(id) ?? []).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
-      const shape = (f: VesselFill, onMap: boolean): TankMapFill => ({
+      const shape = (f: VesselFill, onMap: boolean, joined = additions(f)): TankMapFill => ({
         id: f.id,
         vesselId: f.vesselId,
         vesselName: vesselName.get(f.vesselId) ?? "?",
@@ -499,7 +727,9 @@ export function registerTankMapRoutes(
         emptiedAt: iso(f.emptiedAt),
         outcome: (f.outcome as FillOutcome | null) ?? null,
         fromFillId: f.fromFillId,
-        fromVesselName: vesselOfFill(f.fromFillId),
+        // A brite that has had more added came, first, from where its first fill did.
+        fromVesselName: vesselOfFill(joined.first.fromFillId),
+        added: joined.added,
         readings: onMap ? readingsFor(f.id) : [],
       });
       const data: TankMapData = {
@@ -643,60 +873,28 @@ export function registerTankMapRoutes(
         if (fill.emptiedAt) throw new HttpError(409, "Only what is still in a vessel can be removed.");
         const children = await tx.select({ id: vesselFills.id }).from(vesselFills).where(eq(vesselFills.fromFillId, fill.id));
         if (children.length) throw new HttpError(409, "Part of this batch has already moved on or been packaged. Remove that first.");
-        if (fill.fromFillId) {
-          const [source] = await tx.select().from(vesselFills).where(eq(vesselFills.id, fill.fromFillId));
-          if (source) {
-            const now = new Date();
-            const back = fillGallons(fill);
-            const asSource = (gallons: number) => (source.kegs !== null
-              ? { kegs: Math.round(gallons / kegGallons(sizeOf(source))) }
-              : { volumeGal: galText(gallons) });
-            const asSourceIn = (gallons: number) => (source.kegs !== null
-              ? { kegsIn: Math.round(gallons / kegGallons(sizeOf(source))) }
-              : { volumeGalIn: galText(gallons) });
-            if (source.emptiedAt && source.outcome === "moved") {
-              // The batch goes back where it was, so that tank has to be free to take it: a
-              // tank holds one batch at a time, and a second one put back beside what was
-              // brewed into it since would be on the books and not on the map (review, 2026-11-30).
-              const [home] = await tx.select().from(vessels).where(eq(vessels.id, source.vesselId));
-              if (home && home.kind !== "fridge" && (await openFillsIn(tx, home.id)).length) {
-                throw new HttpError(409, `${home.name} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home.name} first.`);
-              }
-              // How much is back in it is read off the batch's own books (shared/tank-map.ts
-              // gallonsBackInTank): everything that came out of it, into another vessel or
-              // where it stood, against what went in and what it held when it closed.
-              const taken = await tx.select().from(vesselFills).where(eq(vesselFills.fromFillId, source.id));
-              const held = fillGallons(source);
-              const { gallons: reopened, overBooks } = gallonsBackInTank(
-                {
-                  heldGal: held,
-                  wentInGal: gallonsIn(source),
-                  leftHereGal: taken.filter((c) => c.vesselId === source.vesselId).reduce((s, c) => s + gallonsIn(c), 0),
-                },
-                taken
-                  .filter((c) => c.vesselId !== source.vesselId)
-                  .map((c) => ({ id: c.id, vesselId: c.vesselId, kegSize: c.kegs !== null ? sizeOf(c) : null, gallons: gallonsIn(c) })),
-                fill.id,
-                back,
-              );
-              // Where that is what it held, the fill keeps its figure as it stands. Gallons
-              // over its books go onto what went into it too, as a correction does.
-              await tx.update(vesselFills)
-                .set({
-                  emptiedAt: null,
-                  outcome: null,
-                  updatedAt: now,
-                  ...(Math.abs(reopened - held) >= 0.005 ? asSource(reopened) : {}),
-                  ...(overBooks >= 0.005 ? asSourceIn(gallonsIn(source) + overBooks) : {}),
-                })
-                .where(eq(vesselFills.id, source.id));
-            } else if (!source.emptiedAt) {
-              await tx.update(vesselFills)
-                .set({ ...asSource(fillGallons(source) + back), updatedAt: now })
-                .where(eq(vesselFills.id, source.id));
-            }
-          }
+        const added = await addedInto(tx, fill);
+        if (added) {
+          // More of the flavor was added to what this brite held (joinBrite), and that is the
+          // last thing recorded here, so that is what gets taken back: the gallons that came
+          // in go back to the batch they came out of, and the brite holds again the fill it
+          // held, as it was. A correction made to the two together since isn't either one's,
+          // and goes with the fill it was made on.
+          const held = await carriedWith(tx, added);
+          if (!held) throw new HttpError(409, "The record of what this tank held before more was added is missing, so the addition can't be taken back out here. Correct the gallons with Edit instead.");
+          const [tank] = await tx.select({ name: vessels.name }).from(vessels).where(eq(vessels.id, fill.vesselId));
+          await putBack(tx, added, (home) =>
+            `${home} has another batch in it now, so the ${fmtGal(fillGallons(added))} gal added to ${tank?.name ?? "this tank"} can't go back there. Move what is in ${home} first.`);
+          // Readings taken since are of what the brite holds, and that is still in it: they
+          // stay with it (a reading goes when its fill does, which this one does).
+          await tx.update(vesselFillReadings).set({ fillId: held.id }).where(eq(vesselFillReadings.fillId, fill.id));
+          // The fill that carried on first: it names the added gallons as what it came out of.
+          await tx.delete(vesselFills).where(eq(vesselFills.id, fill.id));
+          await tx.delete(vesselFills).where(eq(vesselFills.id, added.id));
+          await tx.update(vesselFills).set({ emptiedAt: null, outcome: null, updatedAt: new Date() }).where(eq(vesselFills.id, held.id));
+          return;
         }
+        await putBack(tx, fill, (home) => `${home} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home} first.`);
         await tx.delete(vesselFills).where(eq(vesselFills.id, fill.id));
       });
       res.json({ ok: true });

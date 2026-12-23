@@ -32,6 +32,7 @@ import {
   VESSEL_SHAPES,
   VESSEL_SHAPE_LABELS,
   VESSEL_STATUS_LABELS,
+  briteRoom,
   cleanCountWord,
   defaultVesselShape,
   isSmallPot,
@@ -41,8 +42,10 @@ import {
   vesselKindWord,
   type CleanCount,
   type FillOutcome,
+  type JoinOutcome,
   type KegSize,
   type Leaves,
+  type TankAddition,
   type TankMapData,
   type TankMapFill,
   type TankMapVessel,
@@ -58,11 +61,13 @@ import {
   agoWord,
   amountInWord,
   amountWord,
+  briteTakes,
   dateWord,
   dayWord,
   daysSince,
   fromInput,
   gal,
+  heldWord,
   inputDate,
   leavesChoice,
   leavesOptions,
@@ -182,6 +187,10 @@ export function TankCard({ vessel, onOpen, small = false, cleanEvery }: { vessel
           <div className="mt-1 truncate text-xs text-muted-foreground">
             {vessel.kind === "fermenter"
               ? `${small ? "" : "Brewed "}${dateWord(fill.filledAt)} · ${dayWord(daysSince(fill.filledAt))}`
+              // A brite that has had more of its flavor added says when, in place of the brew
+              // date: it holds two. Short enough for the tile; the tank's own dialog has the rest.
+              : fill.added.length
+                ? `In ${dateWord(fill.filledAt)} · more ${dateWord(fill.added[fill.added.length - 1].at)}`
               : brewed && brewed !== fill.filledAt
                 ? `In ${dateWord(fill.filledAt)} · brewed ${dateWord(brewed)}`
                 : `In since ${dateWord(fill.filledAt)} · ${dayWord(daysSince(fill.filledAt))}`}
@@ -461,14 +470,24 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
   onSubmit: (body: Record<string, unknown>) => void;
   onCancel: () => void;
 }) {
-  const options = vessels.filter((v) => v.id !== vessel.id && (v.kind === "fridge" || v.fills.length === 0));
-  // A fermenter's batch most likely goes on to a brite; a small pot's, like a brite's, into kegs in the fridge.
-  const preferred = options.find((v) => (vessel.kind === "fermenter" && !isSmallPot(vessel) ? v.kind === "brite" : v.kind === "fridge")) ?? options[0];
+  // Into the fridge, an empty tank, or a brite that already holds this flavor, which it goes
+  // in with (owner, 2026-12-23: "We should be able to add the same flavor to a brite that
+  // contains kombucha already").
+  const options = vessels.filter((v) => v.id !== vessel.id && (v.kind === "fridge" || v.fills.length === 0 || briteTakes(v, fill.flavorId)));
+  // A fermenter's batch most likely goes on to a brite, an empty one before one it would be
+  // added to; a small pot's, like a brite's, into kegs in the fridge.
+  const toBrite = vessel.kind === "fermenter" && !isSmallPot(vessel);
+  const preferred = (toBrite ? options.find((v) => v.kind === "brite" && v.fills.length === 0) : undefined)
+    ?? options.find((v) => (toBrite ? v.kind === "brite" : v.kind === "fridge")) ?? options[0];
   const [toId, setToId] = useState(preferred?.id ?? "");
   const to = options.find((v) => v.id === toId);
   const toFridge = to?.kind === "fridge";
   const have = fill.volumeGal ?? (fill.kegs ?? 0) * kegGallons(fill.kegSize);
-  const defaultAmount = (dest: TankMapVessel | undefined) => (!dest || dest.kind === "fridge" ? "" : String(Math.min(have, dest.capacityGal ?? have)));
+  // What the tank it goes to already holds, which it goes in with, and the room that leaves.
+  const roomIn = (dest: TankMapVessel) => briteRoom({ capacityGal: dest.capacityGal }, dest.fills[0] ? { flavorId: dest.fills[0].flavorId, gallons: dest.fills[0].volumeGal ?? 0 } : null, fill.flavorId);
+  const inTo = to && !toFridge ? to.fills[0] ?? null : null;
+  const toRoom = to && !toFridge ? roomIn(to) : null;
+  const defaultAmount = (dest: TankMapVessel | undefined) => (!dest || dest.kind === "fridge" ? "" : String(Math.min(have, roomIn(dest).room ?? have)));
   const [amount, setAmount] = useState(defaultAmount(preferred));
   // Into the fridge it goes as half-barrels, sixtels, or both. A small pot's batch is offered
   // in sixtels (owner, 2026-12-10: the pots brew "Hummingbrew for 1/6 barrels").
@@ -484,7 +503,9 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
   const movedGal = toFridge ? h * KEG_GALLONS.half + s * KEG_GALLONS.sixth : n;
   const remaining = have - movedGal;
   const countsOk = Number.isInteger(h) && Number.isInteger(s) && h >= 0 && s >= 0 && h + s > 0;
-  const amountOk = !!to && (toFridge ? countsOk : Number.isFinite(n) && n > 0) && movedGal <= have + REMAINDER_GALLONS;
+  // More than the brite has room for beside what it holds: said here, where the figure is typed.
+  const overRoom = !!inTo && !!toRoom && toRoom.room !== null && Number.isFinite(n) && n > toRoom.room + REMAINDER_GALLONS;
+  const amountOk = !!to && (toFridge ? countsOk : Number.isFinite(n) && n > 0) && movedGal <= have + REMAINDER_GALLONS && !overRoom;
   // What the tank it leaves is afterwards (owner, 2026-11-22: clean, holding starter, to be cleaned).
   const [picked, setPicked] = useState<Leaves | null>(null);
   const leavesList = leavesOptions(vessel, fill.flavorName, Number.isFinite(movedGal) ? remaining : 0);
@@ -505,11 +526,21 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
           <SelectTrigger className={TOUCH} data-testid="select-destination"><SelectValue placeholder="Where it went" /></SelectTrigger>
           <SelectContent>
             {options.map((v) => (
-              <SelectItem key={v.id} value={v.id}>{v.name} · {vesselKindWord(v)}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}</SelectItem>
+              <SelectItem key={v.id} value={v.id}>
+                {v.name} · {vesselKindWord(v)}
+                {v.kind !== "fridge" && v.fills[0] ? ` · ${heldWord(v)}` : v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}
+              </SelectItem>
             ))}
           </SelectContent>
         </Select>
         {!options.length && <p className="text-sm text-destructive">Every other tank is full.</p>}
+        {to && inTo && toRoom && (
+          <p className={`text-sm ${overRoom ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`} data-testid="text-move-joins">
+            {overRoom
+              ? `${to.name} holds ${to.capacityGal ? gal(to.capacityGal) : "less"} and has ${gal(toRoom.held)} in it, so ${gal(Number((toRoom.room ?? 0).toFixed(1)))} more fits.`
+              : `Goes in with the ${gal(toRoom.held)} of ${inTo.flavorName} already in ${to.name}${Number.isFinite(n) && n > 0 ? `: ${gal(Number((toRoom.held + n).toFixed(1)))} in it after` : ""}.`}
+          </p>
+        )}
       </div>
       <div className={`grid gap-3 ${toFridge ? "grid-cols-3" : "grid-cols-2"}`}>
         {toFridge ? (
@@ -563,8 +594,8 @@ function EmptyForm({ fill, vessel, pending, onSubmit, onCancel }: {
   onCancel: () => void;
 }) {
   const isFridge = vessel.kind === "fridge";
-  const choices: Exclude<FillOutcome, "moved" | "starter" | "sale">[] = isFridge ? ["delivered", "used_as_starter", "dumped", "other"] : ["packaged", "dumped", "other"];
-  const [outcome, setOutcome] = useState<Exclude<FillOutcome, "moved" | "starter" | "sale">>(choices[0]);
+  const choices: Exclude<FillOutcome, "moved" | "starter" | "sale" | JoinOutcome>[] = isFridge ? ["delivered", "used_as_starter", "dumped", "other"] : ["packaged", "dumped", "other"];
+  const [outcome, setOutcome] = useState<Exclude<FillOutcome, "moved" | "starter" | "sale" | JoinOutcome>>(choices[0]);
   const have = isFridge ? fill.kegs ?? 0 : fill.volumeGal ?? 0;
   // Kegs are counted exactly; gallons get the same slack the server gives a remainder.
   const slack = isFridge ? 0 : REMAINDER_GALLONS;
@@ -772,6 +803,9 @@ function VesselSettings({ vessel, pending, onSubmit, onCancel }: {
   );
 }
 
+/** The latest lot added to a brite's fill, if any has been. */
+const lastAdded = (f: TankMapFill): TankAddition | null => f.added[f.added.length - 1] ?? null;
+
 function FillDetails({ fill, vessel }: { fill: TankMapFill; vessel: TankMapVessel }) {
   const color = accentFor(fill.flavorName);
   const brewed = fill.brewedAt ?? (vessel.kind === "fermenter" ? fill.filledAt : null);
@@ -790,6 +824,12 @@ function FillDetails({ fill, vessel }: { fill: TankMapFill; vessel: TankMapVesse
           : `In since ${dateWord(fill.filledAt)}, ${dayWord(daysSince(fill.filledAt))}${brewed ? `; brewed ${dateWord(brewed)}, ${agoWord(daysSince(brewed))}` : ""}`}
         {fill.fromVesselName && fill.fromVesselName !== vessel.name && ` · from ${fill.fromVesselName}`}
       </div>
+      {/* More of the flavor that went in with what the brite already held (owner, 2026-12-23): how much, when, from where. */}
+      {fill.added.map((a) => (
+        <div key={a.id} className="text-sm text-muted-foreground" data-testid="text-fill-added">
+          {gal(a.gallons)} more added {dateWord(a.at)}{a.fromVesselName ? ` from ${a.fromVesselName}` : ""}{a.brewedAt ? `, brewed ${dateWord(a.brewedAt)}` : ""}
+        </div>
+      ))}
       {fill.volumeGal !== null && vessel.kind !== "fermenter" && <div className="text-sm text-muted-foreground">{packagesWord(fill.volumeGal)}</div>}
       {fill.notes && <p className="mt-1 whitespace-pre-line text-sm">{fill.notes}</p>}
     </div>
@@ -847,8 +887,10 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
   const start = (m: Mode, f: TankMapFill | null) => { setMode(m); setTarget(f); setConfirmRemove(null); setConfirmStarter(null); };
   // What went into this vessel last time is the best guess for the next batch. A part split
   // off a fill is recorded against the same vessel and is not a batch, and a figure above
-  // the vessel's size (its size was corrected since) is not offered.
-  const batches = data.recent.filter((f) => f.vesselId === vessel.id && f.volumeGalIn !== null && !(f.fromFillId && f.fromVesselName === f.vesselName));
+  // the vessel's size (its size was corrected since) is not offered. Where more was added
+  // to a brite, the fill holding both lots is the batch, not either half of that event.
+  const batches = data.recent.filter((f) => f.vesselId === vessel.id && f.volumeGalIn !== null && !(f.fromFillId && f.fromVesselName === f.vesselName)
+    && f.outcome !== "added" && f.outcome !== "carried");
   const lastBatch = batches.sort((a, b) => b.filledAt.localeCompare(a.filledAt))[0]?.volumeGalIn ?? null;
   const lastGal = lastBatch !== null && (!vessel.capacityGal || lastBatch <= vessel.capacityGal) ? lastBatch : null;
 
@@ -876,8 +918,13 @@ export function VesselDialog({ vessel, data, onClose }: { vessel: TankMapVessel 
         </Button>
       ))}
       {confirmRemove === f.id ? (
-        <Button variant="destructive" disabled={pending} onClick={() => act.mutate({ method: "DELETE", url: `/api/tank-map/fills/${f.id}`, done: "Removed" })} data-testid="button-remove-confirm">
-          Yes, it was never there
+        // On a brite that has had more added, the last thing entered is that addition: it is
+        // what comes back out, and the brite holds again what it held before.
+        <Button variant="destructive" disabled={pending} data-testid="button-remove-confirm"
+          onClick={() => act.mutate({ method: "DELETE", url: `/api/tank-map/fills/${f.id}`, done: lastAdded(f) ? `${gal(lastAdded(f)!.gallons)} taken back out of ${vessel.name}` : "Removed" })}>
+          {lastAdded(f)
+            ? `Yes, the ${gal(lastAdded(f)!.gallons)}${lastAdded(f)!.fromVesselName ? ` from ${lastAdded(f)!.fromVesselName}` : ""} never went in`
+            : "Yes, it was never there"}
         </Button>
       ) : (
         <Button variant="ghost" className="text-muted-foreground" onClick={() => { setConfirmRemove(f.id); setConfirmStarter(null); }} data-testid="button-remove">

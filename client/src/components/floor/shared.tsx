@@ -65,6 +65,23 @@ export function packagesWord(gallons: number) {
   return `≈ ${round(p.cases)} cases or ${round(p.sixtels)} sixtels`;
 }
 
+/**
+ * Whether a brite can take a flavor: when it is empty, or already holds that flavor, which
+ * more of it goes in with (owner, 2026-12-23: "We should be able to add the same flavor to
+ * a brite that contains kombucha already"). One holding another flavor can't.
+ */
+export const briteTakes = (v: TankMapVessel, flavorId: string | null | undefined) =>
+  v.kind === "brite" && (v.fills.length === 0 || (!!flavorId && v.fills[0].flavorId === flavorId));
+/**
+ * A tank that already holds the flavor, in a list of places a batch can go: "has 100 of
+ * 310 gal". Kept short: the choice sits in half a row of the check-off, and the line under
+ * it says the rest.
+ */
+export const heldWord = (v: TankMapVessel) => {
+  const held = v.fills[0]?.volumeGal ?? 0;
+  return v.capacityGal ? `has ${Number(held.toFixed(1))} of ${gal(v.capacityGal)}` : `has ${gal(held)}`;
+};
+
 /** An empty tank's status in words: "Clean", "Needs cleaning", "Mist starter"; null when nobody has said. */
 export const statusWord = (v: TankMapVessel) =>
   v.status === "starter" ? `${v.starterFlavorName ?? "Unknown"} starter` : v.status ? VESSEL_STATUS_LABELS[v.status] : null;

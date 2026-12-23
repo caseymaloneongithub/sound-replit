@@ -37,7 +37,7 @@ import { checkMaterialStockAlerts } from "./material-alerts";
 import { flavors, floorTasks, users, vesselFills, vessels, type FloorTaskRow } from "@shared/schema";
 import { PICKUP_POLICY, getPacificWeekRange } from "@shared/pickup-policy";
 import { GALLONS_PER_CASE } from "@shared/profitability";
-import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, kegCountWord, type FillOutcome, type KegSize, type VesselKind } from "@shared/tank-map";
+import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, briteRoom, kegCountWord, type FillOutcome, type KegSize, type VesselKind } from "@shared/tank-map";
 import {
   TASK_FIELD_NAMES,
   breweryDay,
@@ -249,12 +249,15 @@ async function completeTask(tx: Tx, task: FloorTaskRow, body: CompleteInput, by:
       }
       if (dest.kind !== "brite") throw new HttpError(400, "Drain into a brite, or into kegs in the fridge.");
       const have = num(batch.volumeGal) ?? 0;
-      const destCap = dest ? num(dest.capacityGal) : null;
+      // A brite already holding this flavor takes more of it (owner, 2026-12-23), up to the
+      // room it has left; moveFill refuses one holding another flavor.
+      const [inDest] = await openFillsIn(tx, dest.id);
+      const { room } = briteRoom({ capacityGal: num(dest.capacityGal) }, inDest ? { flavorId: inDest.flavorId, gallons: num(inDest.volumeGal) ?? 0 } : null, batch.flavorId);
       // Nothing said: all of it, or as much as the brite takes.
-      const gallons = body.gallons ?? num(task.gallons) ?? (destCap ? Math.min(have, destCap) : have);
+      const gallons = body.gallons ?? num(task.gallons) ?? (room !== null ? Math.min(have, room) : have);
       const moved = await moveFill(tx, batch.id, { toVesselId: toId, movedAt: at, volumeGal: gallons, leaves: body.leaves, notes }, by);
       return {
-        result: { gallons: round1(moved.movedGal), toVesselName: moved.toName, leaves: body.leaves },
+        result: { gallons: round1(moved.movedGal), toVesselName: moved.toName, leaves: body.leaves, ...(moved.joinedGal !== null ? { toHeldGallons: round1(moved.joinedGal) } : {}) },
         fillId: moved.created[0]?.id ?? null,
         productionId: null,
       };

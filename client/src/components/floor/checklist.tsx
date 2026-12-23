@@ -21,7 +21,7 @@ import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { refreshStockViews } from "@/lib/stock-views";
 import { GALLONS_PER_CASE } from "@shared/profitability";
-import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, isSmallPot, kegCountWord, type KegSize, type Leaves, type TankMapData, type TankMapVessel } from "@shared/tank-map";
+import { KEG_GALLONS, REMAINDER_GALLONS, SIXTELS_PER_HALF_BARREL, briteRoom, isSmallPot, kegCountWord, type KegSize, type Leaves, type TankMapData, type TankMapVessel } from "@shared/tank-map";
 import {
   AREA_CHECKLIST_TITLES,
   AREA_KINDS,
@@ -52,10 +52,12 @@ import {
   LeavesPicker,
   TANK_MAP_KEY,
   TOUCH,
+  briteTakes,
   calendarDayWord,
   dateWord,
   fromInput,
   gal,
+  heldWord,
   inputDate,
   leavesChoice,
   leavesOptions,
@@ -110,9 +112,11 @@ function recordsLine(t: FloorTask, recipes: Recipes, vessel?: TankMapVessel | nu
       // for a tank with nothing in it.
       const d = plan?.drains[t.id];
       if (!d) return "Moves the batch on the map";
+      // Into a brite that will already hold this flavor, it goes in with that (owner, 2026-12-23).
+      const onto = d.onto ? `, in with the ${gal(one(d.onto))} in ${t.toVesselName ?? "the brite"}` : "";
       return d.stays > REMAINDER_GALLONS
-        ? `Moves ${gal(one(d.gallons))} on the map, leaving ${gal(one(d.stays))} in ${t.vesselName ?? "the fermenter"}`
-        : `Moves all ${gal(one(d.gallons))} on the map`;
+        ? `Moves ${gal(one(d.gallons))} on the map${onto}, leaving ${gal(one(d.stays))} in ${t.vesselName ?? "the fermenter"}`
+        : `Moves all ${gal(one(d.gallons))} on the map${onto}`;
     }
     case "can": {
       if (t.vesselKind === "fridge") {
@@ -163,7 +167,7 @@ function doneLine(t: FloorTask): string {
   } else if (t.kind === "drain") {
     what = r.kegsTo === "fridge"
       ? `${kegsWord(r.halfBarrels, r.sixtels)} to the fridge, ${gal(r.gallonsOut ?? 0)}`
-      : `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}`;
+      : `${gal(r.gallons ?? 0)} to ${r.toVesselName ?? "the brite"}${r.toHeldGallons ? `, in with the ${gal(r.toHeldGallons)} it held` : ""}`;
   }
   else if (t.kind === "can") {
     what = t.vesselKind === "fridge"
@@ -495,11 +499,16 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
   const brewInto = task.kind === "brew" && batch && batch.flavorId === task.flavorId ? batch : null;
   const onto: BrewOnto | null = !brewInto ? null
     : ontoPicked ?? (brewStartsNewBatch({ since: inputDate(brewInto.filledAt), gallons: brewInto.volumeGal ?? 0, gallonsIn: brewInto.volumeGalIn }, date || todayInput()) ? "starter" : "batch");
-  // Drain: where to, and how much. Into a brite that is empty, or into kegs in the fridge.
-  const emptyBrites = map.vessels.filter((v) => v.kind === "brite" && v.fills.length === 0);
+  // Drain: where to, and how much. Into a brite that is empty or already holds this flavor
+  // (owner, 2026-12-23: "We should be able to add the same flavor to a brite that contains
+  // kombucha already"), or into kegs in the fridge. A brite named by the task is the one
+  // offered first; with none named, or that one holding another flavor, an empty one is, and
+  // going in with what a brite holds is left for the staff to pick.
+  const brites = map.vessels.filter((v) => v.kind === "brite" && briteTakes(v, batch?.flavorId));
+  const emptyBrites = brites.filter((v) => v.fills.length === 0);
   const fridges = map.vessels.filter((v) => v.kind === "fridge");
   const [toId, setToId] = useState(() =>
-    task.toVesselId && (emptyBrites.some((v) => v.id === task.toVesselId) || fridges.some((v) => v.id === task.toVesselId))
+    task.toVesselId && (brites.some((v) => v.id === task.toVesselId) || fridges.some((v) => v.id === task.toVesselId))
       ? task.toVesselId
       : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
   const [movedTyped, setMovedTyped] = useState<string | null>(task.kind === "drain" && task.gallons !== null ? String(task.gallons) : null);
@@ -573,17 +582,31 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     lines.push("They go to the fridge to chill and carbonate. Move sixtels to sale stock from there.");
   } else if (task.kind === "drain" && vessel) {
     const dest = map.vessels.find((v) => v.id === toId);
-    const defaultMoved = dest?.capacityGal ? Math.min(have, dest.capacityGal) : have;
+    // What the brite already holds, which this goes in with, and the room that leaves.
+    const inDest = dest?.fills[0] ?? null;
+    const { takes, held: destHeld, room } = briteRoom(
+      { capacityGal: dest?.capacityGal ?? null },
+      inDest ? { flavorId: inDest.flavorId, gallons: inDest.volumeGal ?? 0 } : null,
+      batch?.flavorId ?? inDest?.flavorId ?? "",
+    );
+    const defaultMoved = room !== null ? Math.min(have, room) : have;
     const movedN = movedTyped === null ? defaultMoved : Number(movedTyped);
     remaining = have - movedN;
     needsLeaves = true;
     if (!batch) problem = `${vessel.name} has nothing in it.`;
-    else if (!dest) problem = emptyBrites.length ? "Pick the brite it went to." : "Every brite is holding something.";
-    else if (!(movedN > 0)) problem = "How many gallons moved?";
+    else if (!dest) problem = brites.length ? "Pick the brite it went to." : "Every brite is holding another flavor.";
+    else if (inDest && !takes) problem = `${dest.name} holds ${inDest.flavorName}. Only more ${inDest.flavorName} can go in with it.`;
+    else if (!(movedN > 0)) problem = inDest && room !== null && !(room > 0) ? `${dest.name} is full: it has ${gal(destHeld)} in it.` : "How many gallons moved?";
     else if (movedN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}.`;
-    else if (dest.capacityGal && movedN > dest.capacityGal + REMAINDER_GALLONS) problem = `${dest.name} holds ${gal(dest.capacityGal)}.`;
+    else if (dest.capacityGal && room !== null && movedN > room + REMAINDER_GALLONS) {
+      problem = inDest ? `${dest.name} holds ${gal(dest.capacityGal)} and has ${gal(destHeld)} in it, so ${gal(one(room))} more fits.` : `${dest.name} holds ${gal(dest.capacityGal)}.`;
+    }
     body = { toVesselId: toId, gallons: movedN };
-    if (dest?.status === "needs_cleaning") lines.push(`${dest.name} is marked as needing cleaning.`);
+    if (dest && inDest && takes) {
+      // What the brite comes to is said only for an amount that can go in.
+      lines.push(`Goes in with the ${gal(destHeld)} of ${inDest.flavorName} already in ${dest.name}${movedN > 0 && !problem ? `: ${gal(one(destHeld + movedN))} in it after` : ""}.`);
+    }
+    if (dest?.status === "needs_cleaning" && !inDest) lines.push(`${dest.name} is marked as needing cleaning.`);
   } else if (task.kind === "can" && vessel && canFromFridge) {
     // Each half-barrel that was opened leaves the fridge, and the cases are logged.
     const casesN = Number(cases);
@@ -723,7 +746,12 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
                 <Select value={toId} onValueChange={(id) => { setToId(id); setMovedTyped(null); }}>
                   <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
                   <SelectContent>
-                    {emptyBrites.map((v) => <SelectItem key={v.id} value={v.id}>{v.name}{v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}{v.status === "needs_cleaning" ? " · needs cleaning" : ""}</SelectItem>)}
+                    {brites.map((v) => (
+                      <SelectItem key={v.id} value={v.id}>
+                        {v.name}
+                        {v.fills[0] ? ` · ${heldWord(v)}` : `${v.capacityGal ? `, ${gal(v.capacityGal)}` : ""}${v.status === "needs_cleaning" ? " · needs cleaning" : ""}`}
+                      </SelectItem>
+                    ))}
                     {fridges.map((v) => <SelectItem key={v.id} value={v.id}>Kegs in the {v.name.toLowerCase()}</SelectItem>)}
                   </SelectContent>
                 </Select>

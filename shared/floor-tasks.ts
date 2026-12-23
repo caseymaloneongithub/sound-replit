@@ -240,6 +240,8 @@ export type TaskResult = {
   halfBarrels?: number;
   sixtels?: number;
   toVesselName?: string;
+  /** Drain: the gallons of the same flavor the brite already held, which these went in with (owner, 2026-12-23). */
+  toHeldGallons?: number;
   /** Where the kegs went: the fridge to chill and carbonate, sale stock, or both. */
   kegsTo?: "fridge" | "sale" | "both";
   flavorName?: string;
@@ -384,8 +386,12 @@ export type WeekPlan = {
    * fermenter holds when the drain's turn comes; never more than the fermenter has, or
    * than the brite holds. It is said of a drain that can't go yet too. A drain out of a
    * tank with nothing in it has none, nor has one into kegs, which is counted in kegs.
+   *
+   * `onto`: the gallons of the same flavor the brite will already hold when the drain's turn
+   * comes, which these go in with (owner, 2026-12-23). Then the drain moves no more than
+   * the room that leaves. Left out for a drain into an empty brite.
    */
-  drains: Record<string, { gallons: number; stays: number }>;
+  drains: Record<string, { gallons: number; stays: number; onto?: number }>;
 };
 
 type Sim = {
@@ -410,9 +416,9 @@ const DAY_ORDER: Record<TaskKind, number> = { can: 0, keg: 0, drain: 1, clean: 2
 /**
  * Walk the open tasks from today to the end of the week shown and say what each tank
  * would be at the end of each day, and where a task runs into a tank that isn't ready:
- * a drain into a brite that still holds a batch or hasn't been cleaned, more gallons than
- * a tank holds, canning more than is there. Tasks overdue count as today's. Nothing here
- * is recorded; it is the plan as it stands.
+ * a drain into a brite that still holds another flavor or hasn't been cleaned, more gallons
+ * than a tank holds or has room for, canning more than is there. Tasks overdue count as
+ * today's. Nothing here is recorded; it is the plan as it stands.
  */
 export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: string[], today: string): WeekPlan {
   const tanks = vessels.filter((v) => v.kind !== "fridge");
@@ -489,23 +495,37 @@ export function planWeek(vessels: TankMapVessel[], tasks: FloorTask[], days: str
         }
         const wanted = Math.min(t.gallons ?? s.gallons, s.gallons);
         const ds = dest ? sim.get(dest.id) : undefined;
+        // More of the flavor a brite already holds goes in with it (owner, 2026-12-23: "We
+        // should be able to add the same flavor to a brite that contains kombucha already").
+        // Then what counts is the room left in the brite, not its size.
+        const joins = (b: TankMapVessel, bs: Sim) => b.kind === "brite" && bs.state === "batch" && !!bs.flavorName && bs.flavorName === s.flavorName;
+        const onto = dest && ds && joins(dest, ds) ? ds.gallons : null;
+        const room = dest && ds && dest.capacityGal ? Math.max(0, dest.capacityGal - (onto ?? 0)) : null;
         let moved = wanted;
         // For the list: what this drain comes to, said whether or not it can go yet.
-        const fits = dest && ds && dest.capacityGal && wanted > dest.capacityGal + REMAINDER_GALLONS ? dest.capacityGal : wanted;
-        if (fits > 0) sized[t.id] = { gallons: fits, stays: Math.max(0, s.gallons - fits) };
+        const fits = room !== null && wanted > room + REMAINDER_GALLONS ? room : wanted;
+        if (fits > 0) sized[t.id] = { gallons: fits, stays: Math.max(0, s.gallons - fits), ...(onto !== null ? { onto } : {}) };
         if (dest && ds) {
-          if (ds.state === "batch") {
+          if (ds.state === "batch" && onto === null) {
             // It can't go there: the batch stays where it is in the plan.
             warn(t, `${dest.name} still holds ${galWord(ds.gallons)} of ${ds.flavorName ?? "a batch"}.`);
             return;
           }
           if (ds.state === "needs_cleaning") warn(t, `${dest.name} needs cleaning first.`);
-          if (dest.capacityGal && wanted > dest.capacityGal + REMAINDER_GALLONS) {
-            warn(t, `${dest.name} holds ${galWord(dest.capacityGal)}; ${v.name} has ${galWord(wanted)}.`);
-            moved = dest.capacityGal;
+          if (room !== null && dest.capacityGal && wanted > room + REMAINDER_GALLONS) {
+            warn(t, onto !== null
+              ? `${dest.name} has ${galWord(onto)} of ${ds.flavorName} in it and holds ${galWord(dest.capacityGal)}, so ${room > REMAINDER_GALLONS ? `${galWord(room)} more fits` : "no more fits"}; ${v.name} has ${galWord(wanted)}.`
+              : `${dest.name} holds ${galWord(dest.capacityGal)}; ${v.name} has ${galWord(wanted)}.`);
+            moved = room;
           }
-          sim.set(dest.id, { state: "batch", flavorName: s.flavorName, gallons: moved, planned: true });
-        } else if (!tanks.some((b) => b.kind === "brite" && ["clean", "empty"].includes(sim.get(b.id)!.state))) {
+          // In with what is there, the brite stays the batch it holds, with more in it.
+          if (onto !== null) ds.gallons += moved;
+          else sim.set(dest.id, { state: "batch", flavorName: s.flavorName, gallons: moved, planned: true });
+        } else if (!tanks.some((b) => {
+          const bs = sim.get(b.id)!;
+          // Free, or already holding this flavor with room for all of this.
+          return b.kind === "brite" && (["clean", "empty"].includes(bs.state) || (joins(b, bs) && (!b.capacityGal || bs.gallons + wanted <= b.capacityGal + REMAINDER_GALLONS)));
+        })) {
           warn(t, "No brite is free that day.");
         }
         const left = s.gallons - moved;
