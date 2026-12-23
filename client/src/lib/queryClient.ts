@@ -1,4 +1,5 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import { noteServedBuild, whileOnItsWay } from "./page-build";
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
@@ -28,22 +29,27 @@ export async function apiRequest(
   url: string,
   data?: unknown | undefined,
 ): Promise<any> {
-  const res = await fetch(url, {
-    method,
-    headers: data ? { "Content-Type": "application/json" } : {},
-    body: data ? JSON.stringify(data) : undefined,
-    credentials: "include",
-  });
+  // A save is counted while it is on its way: an open page does not reload itself under one
+  // (lib/page-build.ts).
+  return whileOnItsWay(method.toUpperCase() !== "GET", async () => {
+    const res = await fetch(url, {
+      method,
+      headers: data ? { "Content-Type": "application/json" } : {},
+      body: data ? JSON.stringify(data) : undefined,
+      credentials: "include",
+    });
+    noteServedBuild(res);
 
-  await throwIfResNotOk(res);
-  
-  const contentType = res.headers.get("content-type");
-  if (contentType && contentType.includes("application/json")) {
-    return await res.json();
-  }
-  
-  const text = await res.text();
-  return text || undefined;
+    await throwIfResNotOk(res);
+
+    const contentType = res.headers.get("content-type");
+    if (contentType && contentType.includes("application/json")) {
+      return await res.json();
+    }
+
+    const text = await res.text();
+    return text || undefined;
+  });
 }
 
 type UnauthorizedBehavior = "returnNull" | "throw";
@@ -55,6 +61,7 @@ export const getQueryFn: <T>(options: {
     const res = await fetch(queryKey.join("/") as string, {
       credentials: "include",
     });
+    noteServedBuild(res);
 
     if (unauthorizedBehavior === "returnNull" && res.status === 401) {
       return null;

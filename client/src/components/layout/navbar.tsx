@@ -11,6 +11,7 @@ import { Menu, User, Shield, Building2, ShoppingBag, UserCircle, ChevronDown, Lo
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/hooks/use-auth";
 import { CartDrawer } from "@/components/cart/cart-drawer";
+import { OutOfDateNotice } from "@/components/layout/stays-current";
 import logo from "@assets/text-stacked-black_1762299663824.png";
 
 export function Navbar() {
@@ -275,6 +276,7 @@ export function Navbar() {
           </Sheet>
         </div>
       </div>
+      <OutOfDateNotice />
     </header>
   );
 }

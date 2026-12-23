@@ -10257,6 +10257,9 @@ If you have any questions, please don't hesitate to reach out!`,
         stock,
         catalog,
         flavorOrder,
+        // Read only by an Orders Board loaded before the pages kept themselves current
+        // (shared/page-build.ts): it reloads when this changes, which is how such a
+        // board gets onto the newer pages. Pages loaded since do not look at it.
         bootId: SERVER_BOOT_ID,
         counts: { retail: retail.length, wholesale: wholesale.length },
       });
@@ -14937,8 +14940,9 @@ If you have any questions, please don't hesitate to reach out!`,
       const visits = stops.filter((s) => s.type === 'visit');
       res.json({
         date,
-        // Which build of the pages is current, so a Driver Mode left open across a deploy
-        // reloads itself rather than run the day on old code (shared/page-build.ts).
+        // Read only by a Driver Mode loaded from the one build (59ebc04) that looked for
+        // the served build here. Every answer names it in a header now, for every staff
+        // page (shared/page-build.ts).
         pageBuild: servedPageBuild(),
         route: route
           ? {

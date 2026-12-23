@@ -1,4 +1,5 @@
 import express, { type Request, Response, NextFunction } from "express";
+import { createHash } from "crypto";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
 import { storage } from "./storage";
@@ -9,6 +10,8 @@ import { startOpsDigestCron } from "./ops-events";
 import { startMaterialStockAlertCron } from "./material-alerts";
 import { startInvoiceReminderCron } from "./invoice-reminders";
 import { startDriveExportCron } from "./drive-export";
+import { servedPageBuild } from "./page-build";
+import { PAGE_BUILD_HEADER } from "@shared/page-build";
 
 const app = express();
 
@@ -47,6 +50,26 @@ app.use((req, res, next) => {
   });
 
   next();
+});
+
+// Every answer from the API names the build of the pages this server is serving, so an
+// open staff page can tell that it is behind and reload itself (shared/page-build.ts).
+// It asks the server nothing extra: the name rides on answers the pages already read.
+app.use("/api", (_req, res, next) => {
+  const build = servedPageBuild();
+  if (build) res.setHeader(PAGE_BUILD_HEADER, build);
+  next();
+});
+
+// A browser that already holds an answer asks whether it has changed, and is told "not
+// modified" in a reply with no body. Whether the name on such a reply reaches the page is
+// the browser's business. So the tag an answer is compared by takes the build into it: the
+// first answer to every question after a deploy is a whole one, name and all. The tag has
+// the shape Express gives one by default.
+app.set("etag", (body: Buffer | string, encoding?: BufferEncoding) => {
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body, encoding);
+  const hash = createHash("sha1").update(bytes).update(servedPageBuild() ?? "").digest("base64").substring(0, 27);
+  return `W/"${bytes.length.toString(16)}-${hash}"`;
 });
 
 (async () => {

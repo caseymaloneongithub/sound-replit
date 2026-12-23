@@ -13,9 +13,20 @@
  * contents, so the name changes exactly when the pages' code does: a deploy that changes
  * only the server leaves it alone, and no page reloads for it.
  *
- *   server/page-build.ts            the build the server is serving
- *   client/src/lib/page-build.ts    the build a page is running, and the reload
+ * The server puts that name on every answer from the API (PAGE_BUILD_HEADER), so a page
+ * learns it from requests it makes anyway and asks nothing extra. Every staff page then
+ * keeps itself current; the pages customers use are left as they are, since a page that
+ * reloads under someone checking out is worse than one that is a few hours old.
+ *
+ *   server/page-build.ts                             the build the server is serving
+ *   client/src/lib/page-build.ts                     the build a page is running, what the
+ *                                                    server last named, what is in hand
+ *   client/src/components/layout/stays-current.tsx   when a staff page reloads, and what it
+ *                                                    says when it does not
  */
+
+/** The response header every answer from the API carries: the build being served. */
+export const PAGE_BUILD_HEADER = "X-Page-Build";
 
 /** The script a built index.html starts the page from. Null when it names none. */
 export function pageScriptIn(html: string): string | null {

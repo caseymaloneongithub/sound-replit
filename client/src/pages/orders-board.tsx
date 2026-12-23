@@ -61,7 +61,6 @@ type BoardData = {
   stock?: Record<string, { quantity: number; productId: string } | null>;
   catalog?: Record<string, Array<{ flavor: string; quantity: number; productId: string }>>;
   flavorOrder?: string[];
-  bootId?: string;
   counts: { retail: number; wholesale: number };
 };
 
@@ -222,18 +221,9 @@ export default function OrdersBoard() {
     },
   });
 
-  // A deploy restarts the server and changes bootId; a long-open tablet is running
-  // the OLD JavaScript at that point, so reload once to pick up the new build —
-  // no more hard-refreshing the board after deploys.
-  const bootIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!data?.bootId) return;
-    if (bootIdRef.current === null) {
-      bootIdRef.current = data.bootId;
-    } else if (bootIdRef.current !== data.bootId) {
-      window.location.reload();
-    }
-  }, [data?.bootId]);
+  // A board left open across a deploy gets onto the new pages by itself, as every staff
+  // page does (components/layout/stays-current.tsx). It used to do so here, by reloading
+  // whenever the server restarted, whether or not the pages had changed.
 
   // Monday batch (owner, 2026-10-05): buy every open label in the week's batch at once,
   // then print them as one 4x6 PDF on the Dymo and import the sticker CSV.

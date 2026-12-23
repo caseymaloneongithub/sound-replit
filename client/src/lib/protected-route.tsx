@@ -2,6 +2,22 @@ import { useAuth } from "@/hooks/use-auth";
 import { useQuery } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { Redirect, Route } from "wouter";
+import { StaysCurrent } from "@/components/layout/stays-current";
+
+/**
+ * A staff page, once the guard has let the person in. Every staff page comes through
+ * one of the three staff guards below, so this is where each of them is kept on the
+ * build the server is serving (components/layout/stays-current.tsx). The pages customers
+ * use come through the other guards, or none, and are left alone.
+ */
+function StaffPage({ path, component }: { path: string; component: () => React.JSX.Element }) {
+  return (
+    <>
+      <StaysCurrent route={path} />
+      <Route path={path} component={component} />
+    </>
+  );
+}
 
 /**
  * To the sign-in page, which then comes back to the page that was asked for. It
@@ -102,7 +118,7 @@ export function StaffProtectedRoute({
     );
   }
 
-  return <Route path={path} component={Component} />
+  return <StaffPage path={path} component={Component} />
 }
 
 /**
@@ -145,7 +161,7 @@ export function AdminProtectedRoute({
     );
   }
 
-  return <Route path={path} component={Component} />
+  return <StaffPage path={path} component={Component} />
 }
 
 /** Super admins only — operational pages nobody else should even see exist. */
@@ -184,7 +200,7 @@ export function SuperAdminProtectedRoute({
     );
   }
 
-  return <Route path={path} component={Component} />
+  return <StaffPage path={path} component={Component} />
 }
 
 export function WholesaleCustomerProtectedRoute({

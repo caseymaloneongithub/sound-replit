@@ -12,7 +12,6 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
 import { useSharedDeliveryDate } from "@/components/staff/deliveries-tabs";
-import { useStayCurrent } from "@/lib/page-build";
 import { mapsLink, type MapsLink } from "@/lib/maps-links";
 import {
   Navigation, Check, ChevronLeft, ChevronRight, Loader2, MapPinned, Undo2, LayoutDashboard, Route as RouteIcon,
@@ -71,8 +70,6 @@ interface DriverStop {
 
 interface DriverDay {
   date: string;
-  // The build of the pages the server is serving; null in development.
-  pageBuild?: string | null;
   route: {
     id: string;
     totalDistanceMeters: number | null;
@@ -286,15 +283,6 @@ export default function DriverMode() {
     },
   });
 
-  // A page opened before a deploy runs the code it was loaded with: on 2026-12-22 that
-  // was a Driver Mode with no Delivered button on retail stops. It reloads itself when
-  // the server names a newer build, but not under a prompt or a save.
-  const outOfDate = useStayCurrent(
-    day?.pageBuild,
-    dataUpdatedAt,
-    !!confirming || setStatus.isPending || setRetailDelivered.isPending || setVisited.isPending,
-  );
-
   const stops = day?.stops ?? [];
   const stopDone = (s: DriverStop) =>
     s.type === "order" || s.type === "retail" ? isDelivered(s) : s.type === "visit" ? !!s.visited : !!localDone[s.id];
@@ -328,14 +316,6 @@ export default function DriverMode() {
       </header>
 
       <main className="px-3 py-3 space-y-3 max-w-xl mx-auto">
-        {outOfDate && (
-          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950 dark:border-amber-800 px-3 py-2 text-sm flex items-center justify-between gap-3" data-testid="notice-out-of-date">
-            <span>A newer version of this page is ready.</span>
-            <Button variant="outline" className="h-11 shrink-0" onClick={() => window.location.reload()} data-testid="button-reload-page">
-              Reload
-            </Button>
-          </div>
-        )}
         {isLoading ? (
           <div className="flex items-center gap-2 p-6 text-muted-foreground"><Loader2 className="w-4 h-4 animate-spin" /> Loading the day…</div>
         ) : isError && !day ? (

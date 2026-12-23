@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import { insertUserSchema, User, InsertUser } from "@shared/schema";
 import { apiRequest, queryClient, resetCachesForIdentityChange } from "../lib/queryClient";
+import { noteServedBuild } from "../lib/page-build";
 import { useToast } from "@/hooks/use-toast";
 
 type AuthContextType = {
@@ -37,6 +38,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // lands on the Orders Board (found 2026-12-22).
     queryFn: async () => {
       const res = await fetch("/api/user", { credentials: "include" });
+      // Every page asks this again when someone comes back to it, so every page hears
+      // which build the server is serving (lib/page-build.ts).
+      noteServedBuild(res);
       if (res.status === 401) return null;
       if (!res.ok) throw new Error("Failed to fetch user");
       return await res.json();
