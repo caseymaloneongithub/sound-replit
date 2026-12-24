@@ -175,8 +175,11 @@ export default function DriverMode() {
   // puts the card back and says so.
   type StatusVars = { orderId: string; status: "delivered" | "packaged"; day: string };
   const setStatus = useMutation({
-    mutationFn: async ({ orderId, status }: StatusVars) =>
-      apiRequest("PATCH", `/api/wholesale/orders/${orderId}`, { status }),
+    // The day goes with the tap, as it does for a retail stop below. The server holds it to
+    // that day's list: an order moved to another day, changed to a pickup, deleted or taken
+    // off its day since this page last loaded is left as it is, and the message says which.
+    mutationFn: async ({ orderId, status, day }: StatusVars) =>
+      apiRequest("PATCH", `/api/wholesale/orders/${orderId}`, { status, deliveryDay: day }),
     onMutate: async ({ orderId, status, day }) => {
       const queryKey = ["/api/driver/day", day];
       await queryClient.cancelQueries({ queryKey });
@@ -193,7 +196,8 @@ export default function DriverMode() {
     },
     onError: (e: any, _vars, context) => {
       if (context?.before) queryClient.setQueryData(context.queryKey, context.before);
-      toast({ title: "Couldn't update the order", description: tapError(e, e.message), variant: "destructive" });
+      // The server's own words, not the raw answer ("409: {...}") the request fails with.
+      toast({ title: "Couldn't update the order", description: tapError(e, apiErrorMessage(e, "Try again in a moment.")), variant: "destructive" });
     },
     onSuccess: (data: any, { status }) => {
       const warnings: string[] = Array.isArray(data?.stockWarnings) ? data.stockWarnings : [];

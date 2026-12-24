@@ -4,7 +4,7 @@ import { createServer, type Server } from "http";
 import crypto from "crypto";
 import Stripe from "stripe";
 import { Configuration, PlaidApi, PlaidEnvironments, Products, CountryCode } from "plaid";
-import { storage, RetailStatusChangeRefused, RetailCancelRefused, RetailOrderBeingCancelled, type RetailOrderAsHeld } from "./storage";
+import { storage, RetailStatusChangeRefused, RetailCancelRefused, RetailOrderBeingCancelled, WholesaleStatusChangeRefused, type RetailOrderAsHeld, type WholesaleOrderAsHeld } from "./storage";
 import { insertWholesaleCustomerSchema, insertWholesaleLocationSchema, insertWholesaleOrderSchema, insertProductSchema, insertWholesalePricingSchema, insertProductTypeSchema, retailOrders, retailCheckoutSessions, products, retailOrderItems, retailOrderItemsV2, inventoryAdjustments, updateProfileSchema, users, insertFlavorSchema, insertRetailProductSchema, insertWholesaleUnitTypeSchema, insertMaterialSchema, insertSupplierSchema, insertProcessSchema, insertProductionSchema, insertMaterialOrderSchema, retailProducts, retailProductFlavors, retailSubscriptions, retailSubscriptionItems, retailCartItems, flavors, insertAccountingCategorySchema, insertAccountingTransactionSchema, siteSettings, wholesaleOrderItems, wholesaleUnitTypes, deliveryRoutes, deliveryRouteStops } from "@shared/schema";
 import { eq, sql, and, or, asc, desc, isNull, inArray, gte, lt, ne } from "drizzle-orm";
 import { db } from "./db";
@@ -10914,16 +10914,69 @@ If you have any questions, please don't hesitate to reach out!`,
     try {
       const { status, deliveryDate, notes, items, poNumber, fulfillmentMethod, locationId } = req.body;
 
+      // A tap in Driver Mode says which day's list it was made on (2026-12-24, as a retail
+      // stop's tap does). The driver's page can be a minute behind the office, and longer
+      // with no signal. An order moved to another day, changed to a pickup or taken off its
+      // day since was marked delivered all the same by a tap on its old card, and its stock
+      // taken off the shelf. The tap now holds only while the order is still on that day's
+      // list, by the rule the list itself is made by (GET /api/driver/day/:date): not
+      // deleted, not cancelled, not a pickup, its delivery date within the day. Asked under
+      // the order's lock, where the status is written. A request that names no day, from
+      // any other page or a Driver Mode loaded before this, works as it did.
+      const tapDay: unknown = req.body?.deliveryDay;
+      let tapDayBounds: [Date, Date] | null = null;
+      if (tapDay !== undefined && tapDay !== null) {
+        const aRealDay = typeof tapDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tapDay)
+          && !Number.isNaN(Date.parse(tapDay)) && new Date(tapDay).toISOString().slice(0, 10) === tapDay;
+        if (!aRealDay) return res.status(400).json({ message: "The delivery day has to be a date." });
+        tapDayBounds = routeDayBounds(tapDay as string);
+      }
+      const offThatDay = (current: WholesaleOrderAsHeld) =>
+        !!tapDayBounds && (
+          current.deleted
+          || current.status === 'cancelled'
+          || current.fulfillmentMethod === 'pickup'
+          || !isOnRouteDay(current.deliveryDate, tapDayBounds[0], tapDayBounds[1])
+        );
+      const offThatDayRefused = (current: WholesaleOrderAsHeld) => {
+        // The day is named as the list reads it: the UTC date of the stored moment.
+        const why = current.deleted
+          ? "This order has been deleted"
+          : current.status === 'cancelled'
+            ? "This order has been cancelled"
+            : current.fulfillmentMethod === 'pickup'
+              ? "This order is now a pickup"
+              : current.deliveryDate
+                ? `This order's delivery has been moved to ${dayInWords(new Date(current.deliveryDate).toISOString().slice(0, 10))}`
+                : "This order's delivery day has been taken off";
+        return { message: `${why}, so ${status === 'delivered' ? "it wasn't marked delivered" : "it was left as it is"}.`, offDeliveryDay: true };
+      };
+
       const order = await storage.getWholesaleOrder(req.params.id);
       if (!order) {
+        // A tap on the card of an order deleted since the driver's page loaded.
+        if (tapDayBounds && status) {
+          const [gone] = await db.select({ deletedAt: wholesaleOrdersTable.deletedAt }).from(wholesaleOrdersTable).where(eq(wholesaleOrdersTable.id, req.params.id));
+          if (gone?.deletedAt) {
+            return res.status(409).json(offThatDayRefused({ status: '', fulfillmentMethod: '', deliveryDate: null, deleted: true }));
+          }
+        }
         return res.status(404).json({ message: "Order not found" });
+      }
+      // Asked here for a quick answer, and so a driver is told what became of the order
+      // before anything about what a staff login may do. What decides is the same rule
+      // asked again under the order's lock (below).
+      if (tapDayBounds && status) {
+        const asRead: WholesaleOrderAsHeld = { status: order.status, fulfillmentMethod: order.fulfillmentMethod, deliveryDate: order.deliveryDate ?? null, deleted: false };
+        if (offThatDay(asRead)) return res.status(409).json(offThatDayRefused(asRead));
       }
 
       // A staff login sets an order's delivery day, or marks it packaged or delivered, and
       // changes nothing else (owner, 2026-12-10). Status only moves forward, except Driver
       // Mode's Undo, which takes a stray Delivered tap back to packaged.
       if (isStaffLogin(req)) {
-        const keys = Object.keys(req.body ?? {});
+        // The day a Driver Mode tap was made on goes with its status and changes nothing.
+        const keys = Object.keys(req.body ?? {}).filter((key) => key !== 'deliveryDay');
         const dayOnly = keys.length === 1 && keys[0] === 'deliveryDate';
         const step: Record<string, number> = { pending: 0, processing: 0, packaged: 1, shipped: 1, delivered: 2 };
         const from = order.status ?? '';
@@ -10978,7 +11031,22 @@ If you have any questions, please don't hesitate to reach out!`,
         if (!['pending', 'processing', 'packaged', 'shipped', 'delivered'].includes(status)) {
           return res.status(400).json({ message: "Invalid status" });
         }
-        updated = await storage.updateWholesaleOrderStatus(req.params.id, status);
+        if (tapDayBounds) {
+          // A Driver Mode tap: written only if the order is still on that day's list when
+          // its row is held. Nothing has been changed when it is refused.
+          try {
+            const held = await storage.updateWholesaleOrderStatusIf(req.params.id, status, (current) => !offThatDay(current));
+            if (!held) return res.status(404).json({ message: "Order not found" });
+            updated = held;
+          } catch (refused) {
+            if (refused instanceof WholesaleStatusChangeRefused) {
+              return res.status(409).json(offThatDayRefused(refused.current));
+            }
+            throw refused;
+          }
+        } else {
+          updated = await storage.updateWholesaleOrderStatus(req.params.id, status);
+        }
         // DELIVERED is when the cases physically leave the shelf (owner, 2026-08-31):
         // packaging materials were already consumed when the production was logged, so
         // the order's Packaged status is just staging. Walking back restores. Idempotent.

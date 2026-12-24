@@ -329,6 +329,7 @@ export interface IStorage {
   } | undefined>;
   createWholesaleOrder(order: InsertWholesaleOrder): Promise<WholesaleOrder>;
   updateWholesaleOrderStatus(id: string, status: string): Promise<WholesaleOrder | undefined>;
+  updateWholesaleOrderStatusIf(id: string, status: string, mayChange: WholesaleStatusRule): Promise<WholesaleOrder | undefined>;
   updateWholesaleOrderDeliveryDate(id: string, deliveryDate: Date | null): Promise<WholesaleOrder | undefined>;
   generateNextInvoiceNumber(): Promise<string>;
   
@@ -585,6 +586,26 @@ async function holdRetailOrderFor(client: { query: (text: string, values?: any[]
   };
   if (!mayChange(current)) throw new RetailStatusChangeRefused(current);
   return true;
+}
+
+/**
+ * A rule a wholesale order's status change has to pass, asked of the order as it stands
+ * under its row lock: the lock a delivery, a walk back, a line edit and a delete take
+ * (applyWholesaleOrderStock). Driver Mode's Delivered and Undo say which day's list they
+ * were tapped on, and the rule holds the tap to that list (2026-12-24). The driver's page
+ * can be a minute behind the office, and longer with no signal: an order moved to another
+ * day, changed to a pickup or taken off its day since was marked delivered all the same by
+ * a tap on its old card, and its stock taken off the shelf.
+ */
+export type WholesaleStatusRule = (current: WholesaleOrderAsHeld) => boolean;
+/** The order as a rule sees it under the lock. `deleted` is one in the Deleted tab. */
+export type WholesaleOrderAsHeld = { status: string; fulfillmentMethod: string; deliveryDate: Date | null; deleted: boolean };
+
+/** The rule said no: the order was left as it is. */
+export class WholesaleStatusChangeRefused extends Error {
+  constructor(public current: WholesaleOrderAsHeld) {
+    super(`A change of a wholesale order's status from ${current.status} was refused`);
+  }
 }
 
 /**
@@ -3680,6 +3701,43 @@ export class PostgresStorage implements IStorage {
       .where(eq(wholesaleOrders.id, id))
       .returning();
     return result[0];
+  }
+
+  /**
+   * The same change, made only if a rule holds: the order's row is locked, the rule is
+   * asked of the order as it stands there, and the status is written in that transaction.
+   * Undefined when there is no such order; throws WholesaleStatusChangeRefused when the
+   * rule says no, with nothing written. Moving the delivery day, changing an order to a
+   * pickup and deleting it all write this row, so each comes wholly before this or wholly
+   * after it.
+   */
+  async updateWholesaleOrderStatusIf(id: string, status: string, mayChange: WholesaleStatusRule): Promise<WholesaleOrder | undefined> {
+    return await db.transaction(async (tx) => {
+      const [held] = await tx
+        .select({
+          status: wholesaleOrders.status,
+          fulfillmentMethod: wholesaleOrders.fulfillmentMethod,
+          deliveryDate: wholesaleOrders.deliveryDate,
+          deletedAt: wholesaleOrders.deletedAt,
+        })
+        .from(wholesaleOrders)
+        .where(eq(wholesaleOrders.id, id))
+        .for('update');
+      if (!held) return undefined;
+      const current: WholesaleOrderAsHeld = {
+        status: held.status,
+        fulfillmentMethod: held.fulfillmentMethod,
+        deliveryDate: held.deliveryDate ?? null,
+        deleted: !!held.deletedAt,
+      };
+      if (!mayChange(current)) throw new WholesaleStatusChangeRefused(current);
+      const [row] = await tx
+        .update(wholesaleOrders)
+        .set({ status, updatedAt: new Date() })
+        .where(eq(wholesaleOrders.id, id))
+        .returning();
+      return row;
+    });
   }
 
   async updateWholesaleOrderDeliveryDate(id: string, deliveryDate: Date | null): Promise<WholesaleOrder | undefined> {
