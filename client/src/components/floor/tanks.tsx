@@ -488,7 +488,11 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
   const inTo = to && !toFridge ? to.fills[0] ?? null : null;
   const toRoom = to && !toFridge ? roomIn(to) : null;
   const defaultAmount = (dest: TankMapVessel | undefined) => (!dest || dest.kind === "fridge" ? "" : String(Math.min(have, roomIn(dest).room ?? have)));
-  const [amount, setAmount] = useState(defaultAmount(preferred));
+  // The gallons follow the tank picked, all of it or as much as there is room for, until a
+  // figure is typed. From then on picking another tank leaves the figure alone, as the
+  // check-off of a drain does, and the line under the tank says when it doesn't fit.
+  const [amountTyped, setAmountTyped] = useState<string | null>(null);
+  const amount = amountTyped ?? defaultAmount(to);
   // Into the fridge it goes as half-barrels, sixtels, or both. A small pot's batch is offered
   // in sixtels (owner, 2026-12-10: the pots brew "Hummingbrew for 1/6 barrels").
   const inSixtels = isSmallPot(vessel);
@@ -522,7 +526,7 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
     >
       <div className="space-y-1">
         <Label>Move {fill.flavorName} to</Label>
-        <Select value={toId} onValueChange={(id) => { setToId(id); setAmount(defaultAmount(options.find((v) => v.id === id))); }}>
+        <Select value={toId} onValueChange={setToId}>
           <SelectTrigger className={TOUCH} data-testid="select-destination"><SelectValue placeholder="Where it went" /></SelectTrigger>
           <SelectContent>
             {options.map((v) => (
@@ -557,7 +561,7 @@ function MoveForm({ fill, vessel, vessels, pending, onSubmit, onCancel }: {
         ) : (
           <div className="space-y-1">
             <Label htmlFor="move-amount">Gallons moved</Label>
-            <Input id="move-amount" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} data-testid="input-move-amount" />
+            <Input id="move-amount" className={TOUCH} type="number" inputMode="decimal" step="any" min="0" value={amount} onChange={(e) => setAmountTyped(e.target.value)} data-testid="input-move-amount" />
           </div>
         )}
         <div className="space-y-1">

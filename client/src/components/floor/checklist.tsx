@@ -511,6 +511,11 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     task.toVesselId && (brites.some((v) => v.id === task.toVesselId) || fridges.some((v) => v.id === task.toVesselId))
       ? task.toVesselId
       : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
+  // The gallons moved: the task's goal until another figure is typed. With no goal and
+  // nothing typed (null) the box follows the brite picked: all of the batch, or as much as
+  // the brite has room for. Picking where it went never changes a figure that is in the box
+  // by goal or by hand; until 2026-12-23 it put all that fits in its place, and a goal of
+  // 150 gal read 230 with no notice.
   const [movedTyped, setMovedTyped] = useState<string | null>(task.kind === "drain" && task.gallons !== null ? String(task.gallons) : null);
   // Can: the cases, and the gallons they took.
   const [cases, setCases] = useState(task.cases !== null ? String(task.cases) : "");
@@ -743,7 +748,8 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <Label>To</Label>
-                <Select value={toId} onValueChange={(id) => { setToId(id); setMovedTyped(null); }}>
+                {/* The gallons stay as they are: the lines below say when they don't fit the brite picked. */}
+                <Select value={toId} onValueChange={setToId}>
                   <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
                   <SelectContent>
                     {brites.map((v) => (
