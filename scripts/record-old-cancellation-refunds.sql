@@ -16,7 +16,8 @@
 -- Safe to run twice: a refund that has its row is skipped. An order that isn't there, isn't
 -- cancelled, was paid by another payment or doesn't come to the refund gets no row.
 --
--- Run it once the build that has 170f50e is live, the first build that lists these rows:
+-- Run on the live database on 2026-12-24, once the build that has 170f50e was live (the
+-- first build that lists these rows): four rows, $309.86. Running it again changes nothing.
 --   node --env-file=.env scripts/run-sql.mjs scripts/record-old-cancellation-refunds.sql --prod
 INSERT INTO retail_order_refunds (order_id, kind, amount, idempotency_key, stripe_refund_id, status, completed_at)
 SELECT o.id, 'cancellation', v.amount, 'cancel-refund:' || v.refund_id, v.refund_id, 'done', v.refunded_at
