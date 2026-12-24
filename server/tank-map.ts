@@ -287,8 +287,24 @@ async function carriedChain(tx: Tx, carried: VesselFill): Promise<VesselFill[] |
  * is the fill being taken off the map, or the gallons added to a brite that are being taken
  * back out of it. `cantGoBack` words the refusal when the batch's own tank has another
  * batch in it by now. A batch that has since been packaged or dumped takes nothing back.
+ *
+ * `noRoom` words the other refusal: the tank the gallons would go back into has no room
+ * for them (review, 2026-12-24). Kegs filled out of a brite and removed after more of the
+ * flavor had gone into it, or after its gallons had been corrected upwards, went back on top
+ * of a full tank: 340.7 gal on the map in a 310 gal brite. A tank takes back what fits, by
+ * the rule a move into it goes by (moveFill), and no more.
  */
-async function putBack(tx: Tx, part: VesselFill, cantGoBack: (homeName: string) => string): Promise<void> {
+type NoRoom = (homeName: string, a: { capacity: number; held: number; back: number }) => string;
+/** Refuse gallons going back into a tank that can't hold them with what it has. The fridge has no size. */
+async function mustFitBackIn(tx: Tx, vesselId: string, heldGal: number, backGal: number, noRoom: NoRoom): Promise<void> {
+  const [home] = await tx.select().from(vessels).where(eq(vessels.id, vesselId));
+  const capacity = home && home.kind !== "fridge" ? num(home.capacityGal) : null;
+  if (home && capacity && heldGal + backGal > capacity + REMAINDER_GALLONS) {
+    throw new HttpError(409, noRoom(home.name, { capacity, held: heldGal, back: backGal }));
+  }
+}
+
+async function putBack(tx: Tx, part: VesselFill, cantGoBack: (homeName: string) => string, noRoom: NoRoom): Promise<void> {
   if (!part.fromFillId) return;
   const [source] = await tx.select().from(vesselFills).where(eq(vesselFills.id, part.fromFillId));
   if (!source) return;
@@ -335,6 +351,7 @@ async function putBack(tx: Tx, part: VesselFill, cantGoBack: (homeName: string) 
       })
       .where(eq(vesselFills.id, source.id));
   } else if (!source.emptiedAt) {
+    await mustFitBackIn(tx, source.vesselId, fillGallons(source), back, noRoom);
     await tx.update(vesselFills)
       .set({ ...asSource(fillGallons(source) + back), updatedAt: now })
       .where(eq(vesselFills.id, source.id));
@@ -344,7 +361,11 @@ async function putBack(tx: Tx, part: VesselFill, cantGoBack: (homeName: string) 
     // fill on the way to it held, so taking an addition back out afterwards leaves them in
     // the brite. They were part of what went into the fill they came out of, and of none
     // after it: those take them onto that figure as well.
-    for (const f of (await carriedChain(tx, source)) ?? []) {
+    const chain = (await carriedChain(tx, source)) ?? [];
+    // What is in the tank now is the last of them, and it has to have the room.
+    const inTank = chain[chain.length - 1];
+    if (inTank) await mustFitBackIn(tx, inTank.vesselId, fillGallons(inTank), back, noRoom);
+    for (const f of chain) {
       await tx.update(vesselFills)
         .set({ volumeGal: galText(fillGallons(f) + back), ...(f.id === source.id ? {} : { volumeGalIn: galText(gallonsIn(f) + back) }), updatedAt: now })
         .where(eq(vesselFills.id, f.id));
@@ -884,7 +905,9 @@ export function registerTankMapRoutes(
           if (!held) throw new HttpError(409, "The record of what this tank held before more was added is missing, so the addition can't be taken back out here. Correct the gallons with Edit instead.");
           const [tank] = await tx.select({ name: vessels.name }).from(vessels).where(eq(vessels.id, fill.vesselId));
           await putBack(tx, added, (home) =>
-            `${home} has another batch in it now, so the ${fmtGal(fillGallons(added))} gal added to ${tank?.name ?? "this tank"} can't go back there. Move what is in ${home} first.`);
+            `${home} has another batch in it now, so the ${fmtGal(fillGallons(added))} gal added to ${tank?.name ?? "this tank"} can't go back there. Move what is in ${home} first.`,
+          (home, a) =>
+            `${home} holds ${fmtGal(a.capacity)} gal and has ${fmtGal(a.held)} gal in it, so the ${fmtGal(a.back)} gal added to ${tank?.name ?? "this tank"} can't go back into it. Correct the gallons in ${home} first.`);
           // Readings taken since are of what the brite holds, and that is still in it: they
           // stay with it (a reading goes when its fill does, which this one does).
           await tx.update(vesselFillReadings).set({ fillId: held.id }).where(eq(vesselFillReadings.fillId, fill.id));
@@ -894,7 +917,8 @@ export function registerTankMapRoutes(
           await tx.update(vesselFills).set({ emptiedAt: null, outcome: null, updatedAt: new Date() }).where(eq(vesselFills.id, held.id));
           return;
         }
-        await putBack(tx, fill, (home) => `${home} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home} first.`);
+        await putBack(tx, fill, (home) => `${home} has another batch in it now, so this one can't go back there. Empty it here instead, or move what is in ${home} first.`,
+          (home, a) => `${home} holds ${fmtGal(a.capacity)} gal and has ${fmtGal(a.held)} gal in it, so the ${fmtGal(a.back)} gal here can't go back into it. Empty this here instead, or correct the gallons in ${home} first.`);
         await tx.delete(vesselFills).where(eq(vesselFills.id, fill.id));
       });
       res.json({ ok: true });
