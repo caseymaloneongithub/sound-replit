@@ -501,16 +501,26 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     : ontoPicked ?? (brewStartsNewBatch({ since: inputDate(brewInto.filledAt), gallons: brewInto.volumeGal ?? 0, gallonsIn: brewInto.volumeGalIn }, date || todayInput()) ? "starter" : "batch");
   // Drain: where to, and how much. Into a brite that is empty or already holds this flavor
   // (owner, 2026-12-23: "We should be able to add the same flavor to a brite that contains
-  // kombucha already"), or into kegs in the fridge. A brite named by the task is the one
-  // offered first; with none named, or that one holding another flavor, an empty one is, and
-  // going in with what a brite holds is left for the staff to pick.
+  // kombucha already"), or into kegs in the fridge.
+  //
+  // Where it went is the brite the task names, until the staff pick another. When that brite
+  // can't take the batch, because it holds another flavor, nothing is picked in its place:
+  // "To" is left for the staff and the line under it says why. The title above still names
+  // the task's brite, and a record must never go to a tank nobody chose. Until 2026-12-24 an
+  // empty brite was picked instead without a word (owner, that day, of a drain listed "to
+  // BT1" that the screen as it was before 2026-12-23 recorded into the empty BT2: "it put
+  // it in BT2"). Only a task that names no brite gets an empty one offered first; going in
+  // with what a brite holds is then left for the staff to pick.
   const brites = map.vessels.filter((v) => v.kind === "brite" && briteTakes(v, batch?.flavorId));
   const emptyBrites = brites.filter((v) => v.fills.length === 0);
   const fridges = map.vessels.filter((v) => v.kind === "fridge");
-  const [toId, setToId] = useState(() =>
-    task.toVesselId && (brites.some((v) => v.id === task.toVesselId) || fridges.some((v) => v.id === task.toVesselId))
-      ? task.toVesselId
-      : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? "");
+  const named = task.toVesselId ? map.vessels.find((v) => v.id === task.toVesselId) ?? null : null;
+  const namedTakes = !!named && (brites.some((v) => v.id === named.id) || fridges.some((v) => v.id === named.id));
+  const [toPicked, setToPicked] = useState<string | null>(() =>
+    task.toVesselId ? null : emptyBrites.find((v) => v.status === "clean")?.id ?? emptyBrites[0]?.id ?? null);
+  const toId = toPicked ?? (named && namedTakes ? named.id : "");
+  // What the task's brite holds, while it is the reason nothing is picked.
+  const namedHolds = toPicked === null && named && !namedTakes ? named.fills[0] ?? null : null;
   // The gallons moved: the task's goal until another figure is typed. With no goal and
   // nothing typed (null) the box follows the brite picked: all of the batch, or as much as
   // the brite has room for. Picking where it went never changes a figure that is in the box
@@ -599,7 +609,9 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
     remaining = have - movedN;
     needsLeaves = true;
     if (!batch) problem = `${vessel.name} has nothing in it.`;
-    else if (!dest) problem = brites.length ? "Pick the brite it went to." : "Every brite is holding another flavor.";
+    else if (!dest) problem = !brites.length ? "Every brite is holding another flavor."
+      : named && namedHolds ? `${named.name} still holds ${namedHolds.flavorName}, so this can't go in with it. Pick where it went, or record what left ${named.name} first.`
+      : "Pick the brite it went to.";
     else if (inDest && !takes) problem = `${dest.name} holds ${inDest.flavorName}. Only more ${inDest.flavorName} can go in with it.`;
     else if (!(movedN > 0)) problem = inDest && room !== null && !(room > 0) ? `${dest.name} is full: it has ${gal(destHeld)} in it.` : "How many gallons moved?";
     else if (movedN > have + REMAINDER_GALLONS) problem = `${vessel.name} only has ${gal(have)}.`;
@@ -749,7 +761,7 @@ function CompleteDialog({ task, data, map, pending, onRecord, onClose }: {
               <div className="space-y-1">
                 <Label>To</Label>
                 {/* The gallons stay as they are: the lines below say when they don't fit the brite picked. */}
-                <Select value={toId} onValueChange={setToId}>
+                <Select value={toId} onValueChange={setToPicked}>
                   <SelectTrigger className={TOUCH} data-testid="select-done-to"><SelectValue placeholder="Brite" /></SelectTrigger>
                   <SelectContent>
                     {brites.map((v) => (
