@@ -216,8 +216,11 @@ export default function DriverMode() {
   // the customer either way. The same optimistic pattern as a wholesale delivery.
   type RetailVars = { orderId: string; delivered: boolean; day: string };
   const setRetailDelivered = useMutation({
-    mutationFn: async ({ orderId, delivered }: RetailVars) =>
-      apiRequest("PATCH", `/api/retail/orders/${orderId}/status`, { status: delivered ? "fulfilled" : "pending" }),
+    // The day goes with the tap. The server holds it to that day's list: an order moved to
+    // another day, taken off deliveries or cancelled since this page last loaded is left
+    // as it is, and the message says which (review, 2026-12-24).
+    mutationFn: async ({ orderId, delivered, day }: RetailVars) =>
+      apiRequest("PATCH", `/api/retail/orders/${orderId}/status`, { status: delivered ? "fulfilled" : "pending", deliveryDay: day }),
     onMutate: async ({ orderId, delivered, day }) => {
       const queryKey = ["/api/driver/day", day];
       await queryClient.cancelQueries({ queryKey });

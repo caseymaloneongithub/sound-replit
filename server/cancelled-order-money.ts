@@ -34,9 +34,10 @@
  * ('overpayment_paid_back'). recordPaidBack does both.
  */
 import type { Express, RequestHandler } from "express";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "./db";
+import { CANCEL_MONEY_LOCK, gotCancelMoneyLock } from "./cancel-money-lock";
 import { retailOrders, retailOrderRefunds } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 import { recordEvent } from "./ops-events";
@@ -159,7 +160,8 @@ export type PaidBack = {
  * `amount` null means all of it.
  *
  * Refused while a refund is still on its way, the app's own or one made in Stripe: either
- * can still go through, and the customer would have the money twice.
+ * can still go through, and the customer would have the money twice. Refused as well while
+ * the order is in the middle of being cancelled with a refund (server/cancel-money-lock.ts).
  */
 export async function recordPaidBack(orderId: string, amount: number | null, key: string, byUserId: string | null): Promise<PaidBack> {
   const idempotencyKey = `paid-back:${orderId}:${key}`;
@@ -180,6 +182,15 @@ export async function recordPaidBack(orderId: string, amount: number | null, key
     const held = cancelled ? notRefundedOnCancelled(order, ops) : Math.max(0, overpaidAmount(order));
     const mine = ops.find((op) => op.idempotencyKey === idempotencyKey);
     if (mine) return { orderNumber: order.orderNumber, amount: Number(mine.amount), left: held, cancelled: mine.kind === PAID_BACK_KIND, already: true };
+
+    // A cancellation with a refund is in the middle of its work on this order: the refund
+    // it is making is not on the record yet, so what reads as held may be on its way to
+    // the card (server/cancel-money-lock.ts). Asked without waiting, and kept until this
+    // record is written, so a cancellation that starts now reads it.
+    const asked = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext(${CANCEL_MONEY_LOCK}), hashtext(${orderId})) AS free`);
+    if (!gotCancelMoneyLock((asked.rows[0] as { free?: unknown } | undefined)?.free)) {
+      throw new OrderEditError(409, "This order is being cancelled with a refund right now, so the money may be on its way to the card. Nothing was recorded. Look at the order again in a moment.");
+    }
 
     if (ops.some((op) => op.status === "pending")) {
       throw new OrderEditError(409, "A refund is still on its way on this order, and it can still go through. Record this once that refund has gone through or failed.");

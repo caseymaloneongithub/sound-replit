@@ -115,6 +115,7 @@ import {
 import { wasteMultiplier } from "@shared/material-waste";
 import { WHOLESALE_STOCK_OUT_STATUSES } from "@shared/wholesale-deleted-orders";
 import { createPool } from "./db-pool";
+import { cancellationMoneyIsFree } from "./cancel-money-lock";
 import type { Pool as PgPool } from "pg";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
@@ -513,13 +514,54 @@ export interface IStorage {
  * by the time the change is written: two requests both saw "pending", and the slower one
  * moved an order back out of fulfilled (review, 2026-12-15).
  */
-export type RetailStatusRule = (current: { status: string; fulfillmentMethod: string }) => boolean;
+export type RetailStatusRule = (current: RetailOrderAsHeld) => boolean;
+/**
+ * The order as a rule sees it under the lock. `scheduledFor` is the stored moment of the
+ * day it is set for, pickup or delivery: Driver Mode's tap says which day's list it was
+ * made on, and the rule holds it to that (review, 2026-12-24).
+ */
+export type RetailOrderAsHeld = { status: string; fulfillmentMethod: string; scheduledFor: Date | null };
 
 /** The rule said no: the order was left as it is. */
 export class RetailStatusChangeRefused extends Error {
-  constructor(public current: { status: string; fulfillmentMethod: string }) {
+  constructor(public current: RetailOrderAsHeld) {
     super(`A change of status from ${current.status} was refused`);
   }
+}
+
+/**
+ * "Cancel order with refund" found the order closed to it under its lock: fulfilled or
+ * cancelled since the page and the route last read it, or gone. Nothing was changed, and
+ * the route asks Stripe for nothing.
+ */
+export class RetailCancelRefused extends Error {
+  constructor(public reason: "not_found" | "cancelled" | "fulfilled") {
+    super(`A cancellation was refused: the order is ${reason === "not_found" ? "not there" : reason}`);
+  }
+}
+
+/**
+ * A change of status found the order in the middle of "Cancel order with refund":
+ * cancelled, with its refund not back from Stripe yet. The order was left as it is. The
+ * message is for the person who asked.
+ */
+export class RetailOrderBeingCancelled extends Error {
+  constructor() {
+    super("This order is being cancelled with a refund right now, so it was left as it is. Look at it again in a moment.");
+  }
+}
+
+/**
+ * No change of status while an order's cancellation is waiting for its refund (review,
+ * 2026-12-24; server/cancel-money-lock.ts). A page still showing the order as open could
+ * mark it fulfilled in those seconds: the refund then went to the card and was never put on
+ * the record, since the order was no longer cancelled, and it read fulfilled and paid in
+ * full. The order's row is locked here first, so two changes at once wait for each other on
+ * the row and not on the cancellation's lock, which is asked for without waiting.
+ */
+async function mustNotBeMidCancellation(client: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> }, id: string): Promise<void> {
+  await client.query(`SELECT 1 FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [id]);
+  if (!(await cancellationMoneyIsFree(client, id))) throw new RetailOrderBeingCancelled();
 }
 
 /**
@@ -528,11 +570,19 @@ export class RetailStatusChangeRefused extends Error {
  */
 async function holdRetailOrderFor(client: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> }, id: string, mayChange: RetailStatusRule): Promise<boolean> {
   const { rows } = await client.query(
-    `SELECT status, fulfillment_method FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+    // pickup_date holds UTC with no zone. It is read as text that says so, so the moment
+    // is the same whichever driver, and whatever time zone the server, reads it.
+    `SELECT status, fulfillment_method, to_char(pickup_date, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS scheduled_utc
+       FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
     [id],
   );
   if (!rows[0]) return false;
-  const current = { status: rows[0].status as string, fulfillmentMethod: rows[0].fulfillment_method as string };
+  const scheduledFor = rows[0].scheduled_utc ? new Date(rows[0].scheduled_utc as string) : null;
+  const current: RetailOrderAsHeld = {
+    status: rows[0].status as string,
+    fulfillmentMethod: rows[0].fulfillment_method as string,
+    scheduledFor: scheduledFor && !Number.isNaN(scheduledFor.getTime()) ? scheduledFor : null,
+  };
   if (!mayChange(current)) throw new RetailStatusChangeRefused(current);
   return true;
 }
@@ -5318,6 +5368,7 @@ export class PostgresStorage implements IStorage {
           await client.query('COMMIT');
           return undefined;
         }
+        await mustNotBeMidCancellation(client, id);
 
         // Claim the transition FIRST, atomically: only the request that actually
         // flips the order to fulfilled deducts stock. A double-tap, a retry, or two
@@ -5481,6 +5532,7 @@ export class PostgresStorage implements IStorage {
           await client.query('COMMIT');
           return undefined;
         }
+        await mustNotBeMidCancellation(client, id);
         const result = await client.query(
           `UPDATE retail_orders ro
            SET status = $1, updated_at = now(),
@@ -5538,6 +5590,23 @@ export class PostgresStorage implements IStorage {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+
+      // The order's row first, held until this commits, and the rule asked of the order as
+      // it stands under that lock (review, 2026-12-24). The route's own check is made on
+      // an earlier read. An order being marked fulfilled at that moment had its stock taken
+      // off after the ledger below was read, and was then set to cancelled and refunded
+      // with the stock still off the shelf. Fulfilment takes this lock before it touches
+      // stock (updateRetailOrderStatus), so one of the two now waits for the other. A
+      // cancellation that comes second is refused here: a fulfilled order isn't cancelled
+      // from here, and an order already cancelled is not cancelled, or refunded, a second
+      // time. A change of status that comes second is refused while the cancellation is
+      // still waiting for its refund (mustNotBeMidCancellation).
+      const { rows: [current] } = await client.query(
+        `SELECT status FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+        [id],
+      );
+      if (!current) throw new RetailCancelRefused("not_found");
+      if (current.status === "cancelled" || current.status === "fulfilled") throw new RetailCancelRefused(current.status);
 
       // Give back exactly what this order still holds, by its ledger: every
       // inventory_adjustments row tied to the order, netted per product. Fulfilment

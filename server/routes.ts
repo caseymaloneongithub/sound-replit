@@ -4,7 +4,7 @@ import { createServer, type Server } from "http";
 import crypto from "crypto";
 import Stripe from "stripe";
 import { Configuration, PlaidApi, PlaidEnvironments, Products, CountryCode } from "plaid";
-import { storage, RetailStatusChangeRefused } from "./storage";
+import { storage, RetailStatusChangeRefused, RetailCancelRefused, RetailOrderBeingCancelled, type RetailOrderAsHeld } from "./storage";
 import { insertWholesaleCustomerSchema, insertWholesaleLocationSchema, insertWholesaleOrderSchema, insertProductSchema, insertWholesalePricingSchema, insertProductTypeSchema, retailOrders, retailCheckoutSessions, products, retailOrderItems, retailOrderItemsV2, inventoryAdjustments, updateProfileSchema, users, insertFlavorSchema, insertRetailProductSchema, insertWholesaleUnitTypeSchema, insertMaterialSchema, insertSupplierSchema, insertProcessSchema, insertProductionSchema, insertMaterialOrderSchema, retailProducts, retailProductFlavors, retailSubscriptions, retailSubscriptionItems, retailCartItems, flavors, insertAccountingCategorySchema, insertAccountingTransactionSchema, siteSettings, wholesaleOrderItems, wholesaleUnitTypes, deliveryRoutes, deliveryRouteStops } from "@shared/schema";
 import { eq, sql, and, or, asc, desc, isNull, inArray, gte, lt, ne } from "drizzle-orm";
 import { db } from "./db";
@@ -37,11 +37,12 @@ import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
 import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund, refundedInStripeOnOverpaid } from "./cancelled-order-money";
+import { holdCancellationMoney } from "./cancel-money-lock";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
-import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
+import { registerRetailDeliveryRoutes, retailDeliveriesForDay, retailDeliveriesByIds, retailDeliveryDayBounds, retailShelfDemand, withoutDeliveryRecord, receiptDeliveryFor } from "./retail-deliveries";
 import { servedPageBuild } from "./page-build";
-import { RETAIL_DELIVERY, deliveryAddressFull } from "@shared/retail-delivery";
+import { RETAIL_DELIVERY, dayInWords, deliveryAddressFull, retailScheduledDay } from "@shared/retail-delivery";
 import { breweryToday } from "@shared/material-health";
 import { dueDayInWords } from "@shared/invoice-due";
 import {
@@ -11828,6 +11829,8 @@ If you have any questions, please don't hesitate to reach out!`,
       const statusSchema = z.object({
         // 'packed' is the shipped-order middle step (owner, 2026-10-05).
         status: z.enum(['pending', 'ready_for_pickup', 'packed', 'fulfilled', 'cancelled']),
+        // Driver Mode's Delivered and Undo say which day's list they were tapped on.
+        deliveryDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       });
       
       const parsed = statusSchema.safeParse(req.body);
@@ -11856,11 +11859,44 @@ If you have any questions, please don't hesitate to reach out!`,
         return to === 'packed' ? ships : to === 'ready_for_pickup' ? !ships : true;
       };
       const staffRefused = { message: "A staff login can only mark an order ready or fulfilled." };
+      // A tap in Driver Mode says which day's list it was made on (review, 2026-12-24). The
+      // driver's page can be a minute behind the office, and longer with no signal. An
+      // order moved to another day, taken off deliveries or cancelled since was marked
+      // delivered all the same by a tap on its old card, and its stock taken off the
+      // shelf. The tap now holds only while the order is still on that day's list, by the
+      // rule the list itself is made by (retailDeliveriesForDay): a delivery, not
+      // cancelled, set for that day. Asked under the order's lock with the rest.
+      const tapDay = parsed.data.deliveryDay;
+      const tapDayBounds = tapDay ? retailDeliveryDayBounds(tapDay) : null;
+      if (tapDay && !tapDayBounds) {
+        return res.status(400).json({ message: "The delivery day has to be a date." });
+      }
+      const offThatDay = (current: RetailOrderAsHeld) =>
+        !!tapDayBounds && (
+          current.status === 'cancelled'
+          || current.fulfillmentMethod !== RETAIL_DELIVERY
+          || !current.scheduledFor
+          || current.scheduledFor < tapDayBounds[0]
+          || current.scheduledFor >= tapDayBounds[1]
+        );
+      const offThatDayRefused = (current: RetailOrderAsHeld) => {
+        const movedTo = retailScheduledDay(current.scheduledFor);
+        const why = current.status === 'cancelled'
+          ? "This order has been cancelled"
+          : current.fulfillmentMethod !== RETAIL_DELIVERY
+            ? "This order has been taken off deliveries"
+            : movedTo
+              ? `This order's delivery has been moved to ${dayInWords(movedTo)}`
+              : "This order's delivery day has been taken off";
+        return { message: `${why}, so ${to === 'fulfilled' ? "it wasn't marked delivered" : "it was left as it is"}.`, offDeliveryDay: true };
+      };
       if (isStaffLogin(req)) {
         // Asked here for a quick answer. What decides is the same rule asked again under
         // the order's lock, where the change is written (below).
         const current = await storage.getRetailOrder(req.params.id);
         if (!current) return res.status(404).json({ message: "Order not found" });
+        const asRead: RetailOrderAsHeld = { status: current.status, fulfillmentMethod: current.fulfillmentMethod, scheduledFor: current.pickupDate ?? null };
+        if (offThatDay(asRead)) return res.status(409).json(offThatDayRefused(asRead));
         if (notForADelivery(current)) return res.status(409).json(deliveryRefused);
         if (!staffMayMove(current)) return res.status(403).json(staffRefused);
       }
@@ -11891,11 +11927,17 @@ If you have any questions, please don't hesitate to reach out!`,
           req.params.id,
           parsed.data.status,
           userId,
-          (current) => !notForADelivery(current) && (!staff || staffMayMove(current)),
+          (current) => !offThatDay(current) && !notForADelivery(current) && (!staff || staffMayMove(current)),
         );
       } catch (refused) {
         if (refused instanceof RetailStatusChangeRefused) {
+          if (offThatDay(refused.current)) return res.status(409).json(offThatDayRefused(refused.current));
           return notForADelivery(refused.current) ? res.status(409).json(deliveryRefused) : res.status(403).json(staffRefused);
+        }
+        // "Cancel order with refund" is in the middle of its work on this order, on another
+        // page: cancelled, its refund not back from Stripe yet. The order is left as it is.
+        if (refused instanceof RetailOrderBeingCancelled) {
+          return res.status(409).json({ message: refused.message, beingCancelled: true });
         }
         throw refused;
       }
@@ -12007,6 +12049,8 @@ If you have any questions, please don't hesitate to reach out!`,
     // Whether the order has been cancelled yet. An answer that isn't a success says which
     // (orderCancelled), since the page has to tell the admin that before anything else.
     let orderCancelled = false;
+    // Lets go of the order's cancellation money (holdCancellationMoney), once it is held.
+    let letGoOfTheMoney: (() => Promise<void>) | null = null;
     try {
       if (!stripe) {
         return res.status(500).json({ message: "Stripe is not configured", orderCancelled: false });
@@ -12039,6 +12083,14 @@ If you have any questions, please don't hesitate to reach out!`,
       // The same goes for a cancelled order's money recorded as paid back outside Stripe
       // (server/cancelled-order-money.ts), on an order opened again since: it is part of
       // the figure, and the answers then name it as what it is, not as a keg deposit.
+      //
+      // From here until the refund is on the order's record, or answered as not made,
+      // nothing can be recorded as paid back on this order and its status can't be changed
+      // (server/cancel-money-lock.ts; review, 2026-12-24: for the seconds Stripe took, the
+      // cancelled order read as holding its whole payment, and $80 was recorded as paid
+      // back by hand while the same $80 went to the card). If the lock can't be had,
+      // nothing has changed yet and the answer below says so.
+      letGoOfTheMoney = await holdCancellationMoney(pool, order.id);
       let outside = await handedBackOutsideStripe(order.id);
       let handedBack = outside.total;
       let handedBackIsDeposit = outside.paidBack <= 0;
@@ -12058,6 +12110,19 @@ If you have any questions, please don't hesitate to reach out!`,
         orderCancelled = true;
         console.log('[CANCEL ORDER] Order cancelled and inventory restored for order:', order.orderNumber);
       } catch (dbError: any) {
+        // Under its lock the order was no longer open to this: marked fulfilled or cancelled
+        // since it was read above, or gone (review, 2026-12-24). Nothing was changed, and
+        // Stripe is not asked for anything.
+        if (dbError instanceof RetailCancelRefused) {
+          console.log('[CANCEL ORDER] Refused, the order is', dbError.reason, 'by now:', order.orderNumber);
+          if (dbError.reason === 'not_found') return res.status(404).json({ message: "Order not found", orderCancelled: false });
+          return res.status(409).json({
+            message: dbError.reason === 'fulfilled'
+              ? "This order was marked fulfilled a moment ago, so it wasn't cancelled and nothing was refunded."
+              : "This order has just been cancelled, so nothing more was done here. Look at the order to see how its refund stands.",
+            orderCancelled: false,
+          });
+        }
         // Database transaction failed - order is NOT cancelled
         console.error('[CANCEL ORDER] Database transaction failed:', dbError);
         return res.status(500).json({
@@ -12087,8 +12152,9 @@ If you have any questions, please don't hesitate to reach out!`,
       try {
         // Marked as the app's own, so the refund.created webhook doesn't record it a second time.
         const { CANCEL_REFUND_METADATA_KEY, emailRetailRefund } = await import('./refund-notices');
-        // Read again now the order is cancelled: nothing more can be recorded as handed
-        // back on it, so this figure is final.
+        // Read again now the order is cancelled. A keg deposit can't be handed back on a
+        // cancelled order, and nothing can be recorded as paid back on this one while its
+        // cancellation's money is held (above), so this figure is final.
         outside = await handedBackOutsideStripe(order.id);
         handedBack = outside.total;
         handedBackIsDeposit = outside.paidBack <= 0;
@@ -12253,6 +12319,8 @@ If you have any questions, please don't hesitate to reach out!`,
             refund: "unconfirmed",
           }
         : { message: "The order couldn't be cancelled, and nothing was refunded. Try again.", orderCancelled: false });
+    } finally {
+      if (letGoOfTheMoney) await letGoOfTheMoney();
     }
   });
 
