@@ -43,6 +43,10 @@
  * (failOperationRefund, or failCancellationRefund for a cancellation) and reports the
  * refund as not made. Whichever gets here first does the work; the other finds it done.
  *
+ * A cancellation's refund has one more row, before either of those: 'unconfirmed', written
+ * with the cancellation and taken off when the refund goes on the record here, as made or
+ * as failed. While it is there the order is held as it is (server/cancel-money-lock.ts).
+ *
  * Not done here: the customer is not emailed that the refund failed (staff contact them,
  * the alert says so), and nothing is refunded again by itself.
  *
@@ -51,8 +55,9 @@
  * went through (heldOrSent; server/refund-pending.ts).
  */
 import type Stripe from "stripe";
-import { and, eq } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { db } from "./db";
+import { CANCEL_REFUND_UNCONFIRMED } from "./cancel-money-lock";
 import { refundedOutsideBooks } from "./keg-deposits";
 import { retailOrderRefunds, retailOrders } from "@shared/schema";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
@@ -64,6 +69,8 @@ import { heldForBalance, heldRefundWentThrough, refundHeldPending } from "./refu
 /**
  * A cancellation's refund on its order's record: 'done' from the moment Stripe accepts it,
  * 'failed' if Stripe fails it, then or later. Never pending. One row per Stripe refund.
+ * Before Stripe's word is on the record there is a row with no refund id, 'unconfirmed'
+ * (refundUnconfirmedOn, below).
  *
  * Until 2026-12-22 only a failed one had a row, so a refund that went through was nowhere
  * in the books: the customer's page listed no refund for a cancelled order and left it out
@@ -76,6 +83,58 @@ export const CANCELLATION_KIND = "cancellation";
  * which both have.
  */
 const cancellationKey = (refundId: string) => `cancel-refund:${refundId}`;
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * The row on an order that says its cancellation's refund was asked for and is not
+ * confirmed (server/cancel-money-lock.ts, which says why it is there and what it holds).
+ */
+export const refundUnconfirmedOn = (orderId: string) => and(
+  eq(retailOrderRefunds.orderId, orderId),
+  eq(retailOrderRefunds.kind, CANCELLATION_KIND),
+  eq(retailOrderRefunds.status, CANCEL_REFUND_UNCONFIRMED),
+);
+
+/**
+ * A refund Stripe tells of by itself, in a notice or in its list, can be the refund of a
+ * cancellation that asked for one no later than the refund was made, give or take the two
+ * clocks. One order can be cancelled with a refund twice: its first refund failed, it was
+ * opened again, and it was cancelled again a day or more later (inside a day Stripe hands
+ * the first refund back to the same request, and makes no second). A late notice of the
+ * first refund says nothing about the second.
+ */
+const CLOCKS_APART_MS = 5 * 60 * 1000;
+export const canBeTheRefundOf = (askedAt: Date, refund: { created?: number | null }): boolean =>
+  !refund.created || askedAt.getTime() <= refund.created * 1000 + CLOCKS_APART_MS;
+
+/**
+ * The refund's fate is on the order's record, so the row that said it wasn't known comes
+ * off: in the transaction that put it there, under the order's lock.
+ *
+ * `reported` is a refund Stripe told of by itself, which settles only a cancellation it can
+ * be the refund of (canBeTheRefundOf). Left out, the caller has Stripe's own answer to the
+ * cancellation's request: whatever that says, nothing more is on its way.
+ */
+async function cancellationSettled(tx: Tx, orderId: string, reported?: { created?: number | null }): Promise<void> {
+  await tx.delete(retailOrderRefunds).where(reported?.created
+    ? and(refundUnconfirmedOn(orderId), lte(retailOrderRefunds.createdAt, new Date(reported.created * 1000 + CLOCKS_APART_MS)))
+    : refundUnconfirmedOn(orderId));
+}
+
+/**
+ * The cancel-with-refund route has Stripe's word that the cancellation made no refund:
+ * Stripe turned it down, nothing was left to refund, or Stripe was never asked. Nothing is
+ * on its way, so the order is no longer held for it. Never throws: where this can't be
+ * written the row stays and the order stays held, which "Check refund" then ends.
+ */
+export async function noCancellationRefundMade(orderId: string): Promise<void> {
+  try {
+    await db.delete(retailOrderRefunds).where(refundUnconfirmedOn(orderId));
+  } catch (e: any) {
+    console.error(`[CANCEL ORDER] No refund was made for order ${orderId}, but its record still says one isn't confirmed: ${e?.message}`);
+  }
+}
 
 export type RefundFollowUp =
   /** Not one of the app's refunds, or Stripe hasn't failed it: nothing to do. */
@@ -275,6 +334,16 @@ export async function failCancellationRefund(orderId: string, refund: Stripe.Ref
   return cancellationRefundFailed(orderId, refund, { atOnce: true });
 }
 
+/**
+ * The same for "Check refund" (checkCancellationRefund, server/cancelled-order-money.ts),
+ * which reads the refund in Stripe's list of the payment's refunds. Where the site had no
+ * record of it, nobody was emailed that it went through, and the alert says so.
+ */
+export async function failCancellationRefundFound(orderId: string, refund: CancellationRefund): Promise<RefundFollowUp> {
+  if (!neverArrived(refund.status)) return "nothing";
+  return cancellationRefundFailed(orderId, refund, { byCheck: true });
+}
+
 async function operationRefundFailed(operationId: string, refund: FailedRefund): Promise<RefundFollowUp> {
   const outcome = await db.transaction(async (tx): Promise<Outcome> => {
     const [found] = await tx
@@ -399,11 +468,16 @@ export type CancellationRefundRecorded =
  *
  * `byUserId` is the admin who cancelled the order, where the caller knows. Stripe's notice
  * doesn't: if that wrote the row first, the route adds who it was.
+ *
+ * With the row, the word that the refund wasn't confirmed comes off the order
+ * (cancellationSettled): the order is no longer held for it. `ownAnswer` is the route,
+ * with Stripe's own answer to the cancellation's request.
  */
 export async function cancellationRefundMade(
   orderId: string,
   refund: Pick<Stripe.Refund, "id" | "amount" | "payment_intent" | "created">,
   byUserId: string | null = null,
+  o: { ownAnswer?: boolean } = {},
 ): Promise<CancellationRefundRecorded> {
   return db.transaction(async (tx): Promise<CancellationRefundRecorded> => {
     const [order] = await tx.select().from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
@@ -426,6 +500,10 @@ export async function cancellationRefundMade(
       .where(eq(retailOrderRefunds.orderId, orderId));
     const row = ops.find((op) => op.kind === CANCELLATION_KIND && op.stripeRefundId === refund.id);
     if (row) {
+      // On the record already. Where this is Stripe's own answer to the cancellation, it
+      // still settles it: Stripe can hand an earlier refund back to the same request, and
+      // then makes no other.
+      if (o.ownAnswer) await cancellationSettled(tx, orderId);
       if (row.status === "done" && byUserId && !row.createdByUserId) {
         await tx.update(retailOrderRefunds).set({ createdByUserId: byUserId }).where(eq(retailOrderRefunds.id, row.id));
       }
@@ -447,6 +525,7 @@ export async function cancellationRefundMade(
       .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
       .returning({ id: retailOrderRefunds.id });
     if (!written) return "already";
+    await cancellationSettled(tx, orderId, o.ownAnswer ? undefined : refund);
     if (order.amountPaid != null) {
       await tx
         .update(retailOrders)
@@ -457,7 +536,10 @@ export async function cancellationRefundMade(
   });
 }
 
-async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, o: { atOnce?: boolean } = {}): Promise<RefundFollowUp> {
+/** What following a cancellation's failed refund up reads of it: Stripe's own object, or its line in Stripe's list. */
+export type CancellationRefund = Pick<Stripe.Refund, "id" | "amount" | "payment_intent" | "created" | "status"> & { failure_reason?: string | null };
+
+async function cancellationRefundFailed(orderId: string, refund: CancellationRefund, o: { atOnce?: boolean; byCheck?: boolean } = {}): Promise<RefundFollowUp> {
   const outcome = await db.transaction(async (tx): Promise<Outcome> => {
     const [order] = await tx.select().from(retailOrders).where(eq(retailOrders.id, orderId)).for("update");
     // Another copy of the site (a test database) cancelled an order with this id, or a
@@ -481,6 +563,10 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
         eq(retailOrderRefunds.kind, CANCELLATION_KIND),
         eq(retailOrderRefunds.stripeRefundId, refund.id),
       ));
+    // The word that the refund wasn't confirmed comes off the order with this
+    // (cancellationSettled). The route has Stripe's own answer to its request (atOnce):
+    // whatever is on the record already, nothing more is on its way.
+    if (o.atOnce) await cancellationSettled(tx, order.id);
     if (row?.status === "failed") return { result: "already" };
     if (row) {
       await tx.update(retailOrderRefunds).set({ status: "failed", completedAt: now }).where(eq(retailOrderRefunds.id, row.id));
@@ -499,6 +585,7 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
         .onConflictDoNothing({ target: retailOrderRefunds.idempotencyKey })
         .returning({ id: retailOrderRefunds.id });
       if (!recorded) return { result: "already" };
+      if (!o.atOnce) await cancellationSettled(tx, order.id, refund);
     }
 
     const how = howItEnded(refund);
@@ -528,15 +615,19 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
 
     // The cancel-with-refund route emails the customer as soon as Stripe accepts the refund.
     // One that Stripe hands back already failed was never accepted: the route follows it up
-    // from there (atOnce) and emails nobody.
-    const emailed = !o.atOnce && !!order.customerEmail;
+    // from there (atOnce) and emails nobody. Nor was anybody emailed about one the site
+    // had no record of until "Check refund" read it in Stripe's list (byCheck): the route
+    // never had Stripe's answer.
+    const unrecorded = !!o.byCheck && !row;
+    const emailed = !o.atOnce && !unrecorded && !!order.customerEmail;
     const emailAlert = await recordEventInTransaction(tx, {
       severity: "alert",
       kind: "refund.app_failed",
       message:
         `The ${dollars(amount)} refund for cancelling ${order.orderNumber} ${how}` +
         (o.atOnce ? " as soon as it was asked for, so the customer wasn't emailed that it went through."
-          : emailed ? " after the customer was emailed that it went through." : ".") +
+          : unrecorded ? ". The site had no record of this refund until Check refund asked Stripe, so the customer wasn't emailed that it went through."
+            : emailed ? " after the customer was emailed that it went through." : ".") +
         " The customer has not had the money back." +
         payCancelledOrder(amount, refund.failure_reason, "The order stays cancelled") +
         (emailed ? " Contact the customer." : ""),
@@ -551,6 +642,7 @@ async function cancellationRefundFailed(orderId: string, refund: Stripe.Refund, 
         // Whether the refund had been on the order's record as made.
         wasRecordedAsMade: !!row,
         ...(o.atOnce ? { failedAtOnce: true } : {}),
+        ...(o.byCheck ? { foundByCheck: true } : {}),
       },
       ref: { type: "retail_order", id: order.id },
     });

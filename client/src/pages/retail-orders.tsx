@@ -13,9 +13,9 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
-import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, HandCoins, Pencil, Mail, Trash2, Plus } from "lucide-react";
+import { Loader2, XCircle, ArrowUpDown, DollarSign, ChevronDown, ChevronRight, HandCoins, Pencil, Mail, Trash2, Plus, SearchCheck } from "lucide-react";
 import { apiErrorMessage, apiRequest, queryClient } from "@/lib/queryClient";
-import { cancelledNotRefundedToast, cancelWithRefundErrorToast, refundErrorToast } from "@/lib/refund-errors";
+import { cancelledNotRefundedToast, cancelWithRefundErrorToast, checkRefundToast, refundErrorToast } from "@/lib/refund-errors";
 import { flavorOptionLabel } from "@/lib/flavor-display";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
@@ -69,6 +69,13 @@ interface RetailOrderWithItems extends RetailOrder {
    * where money is recorded as paid back, so that refund isn't recorded a second time.
    */
   refundedInStripe?: string;
+  /**
+   * On a cancelled order only: it was cancelled with a refund, and whether the refund was
+   * made never reached the order's record. The order is held as it is until "Check refund"
+   * has asked Stripe (server/cancel-money-lock.ts), so that is offered in place of
+   * "Record as paid back".
+   */
+  refundUnconfirmed?: boolean;
 }
 
 /** What an order that isn't cancelled shows as overpaid: what it has been paid, less what it owes. */
@@ -284,6 +291,26 @@ export default function RetailOrders() {
       // Whether the order was cancelled, how its refund stands and what to do next
       // (cancelWithRefundErrorToast). The server keeps the same as an alert in Site Events.
       toast({ ...cancelWithRefundErrorToast(error), variant: "destructive" });
+    },
+  });
+
+  // How a cancellation's unconfirmed refund stands at Stripe. The server's sentence says
+  // what it found and what, if anything, is left to do; the order is shown as it is now.
+  const checkRefundMutation = useMutation({
+    mutationFn: async (orderId: string) => {
+      return await apiRequest('POST', `/api/retail/orders/${orderId}/cancel-refund/check`);
+    },
+    onSuccess: (data: any) => {
+      refreshAfterCancel();
+      toast(checkRefundToast(data));
+    },
+    onError: (error: unknown) => {
+      refreshAfterCancel();
+      toast({
+        title: "Refund not checked",
+        description: apiErrorMessage(error, "The refund couldn't be checked just now, and the order is as it was. Try again in a moment."),
+        variant: "destructive",
+      });
     },
   });
 
@@ -533,7 +560,11 @@ export default function RetailOrders() {
                                 )}
                               </div>
                             )}
-                            {order.notRefunded && (
+                            {order.refundUnconfirmed ? (
+                              <div className="text-xs font-medium text-cedar whitespace-nowrap" data-testid={`text-refund-unconfirmed-${order.id}`}>
+                                Refund not confirmed
+                              </div>
+                            ) : order.notRefunded && (
                               <div className="text-xs font-medium text-cedar whitespace-nowrap" data-testid={`text-not-refunded-${order.id}`}>
                                 ${Number(order.notRefunded).toFixed(2)} not refunded
                               </div>
@@ -679,7 +710,24 @@ export default function RetailOrders() {
                               )}
                               {/* Money on a cancelled order that went back outside Stripe is
                                   recorded here. Recording it is money, so an admin's. */}
-                              {isAdmin && order.notRefunded && (
+                              {/* Cancelled with a refund that was never confirmed: nothing
+                                  can be recorded as paid back until Stripe has been asked. */}
+                              {isAdmin && order.refundUnconfirmed && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  title="Ask Stripe whether this order's refund was made"
+                                  disabled={checkRefundMutation.isPending}
+                                  onClick={() => checkRefundMutation.mutate(order.id)}
+                                  data-testid={`button-check-refund-${order.id}`}
+                                >
+                                  {checkRefundMutation.isPending && checkRefundMutation.variables === order.id
+                                    ? <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                    : <SearchCheck className="w-3 h-3 mr-1" />}
+                                  Check refund
+                                </Button>
+                              )}
+                              {isAdmin && order.notRefunded && !order.refundUnconfirmed && (
                                 <Button
                                   variant="outline"
                                   size="sm"
@@ -772,7 +820,17 @@ export default function RetailOrders() {
                                         <span>${Number(order.totalAmount).toFixed(2)}</span>
                                       </div>
                                       <PaymentBalance order={order} canRefund={isAdmin} onRecordPaidBack={() => setPayingBack(order)} />
-                                      {order.notRefunded && (
+                                      {order.refundUnconfirmed ? (
+                                        <div className="pt-1 space-y-0.5" data-testid={`summary-refund-unconfirmed-${order.id}`}>
+                                          <div className="flex justify-between font-medium text-cedar">
+                                            <span>Refund not confirmed</span>
+                                            {order.notRefunded && <span>${Number(order.notRefunded).toFixed(2)}</span>}
+                                          </div>
+                                          <p className="text-xs text-muted-foreground">
+                                            This order was cancelled with a refund, and the site never heard whether it was made. Check refund asks Stripe. Until then the order can't be changed and nothing can be recorded as paid back.
+                                          </p>
+                                        </div>
+                                      ) : order.notRefunded && (
                                         <div className="pt-1 space-y-0.5" data-testid={`summary-not-refunded-${order.id}`}>
                                           <div className="flex justify-between font-medium text-cedar">
                                             <span>Not refunded</span>

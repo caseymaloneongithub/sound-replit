@@ -36,7 +36,7 @@ export function refundErrorToast(error: unknown): { title: string; description: 
 
 /** Said when "Cancel order with refund" got no answer of the server's at all. */
 const CANCEL_NOT_CONFIRMED =
-  "The page got no answer, so it isn't known whether the order was cancelled or refunded. Look at the order. If it isn't cancelled, try again. If it is, check its payment in Stripe: anything still left on it, beyond any keg deposit already handed back, has not been refunded and can be refunded there.";
+  "The page got no answer, so it isn't known whether the order was cancelled or refunded. Look at the order. If it isn't cancelled, try again. If it is cancelled and reads \"Refund not confirmed\", use Check refund on it, which asks Stripe whether the refund was made. If it reads \"not refunded\", Site Events says why.";
 
 /**
  * Said when the status box has cancelled an order that was paid for (owner's task,
@@ -87,4 +87,28 @@ export function cancelWithRefundErrorToast(error: unknown): { title: string; des
     return { title: "Nothing changed", description, duration: timeToRead(description) };
   }
   return { title: "Cancellation not confirmed", description: CANCEL_NOT_CONFIRMED, duration: timeToRead(CANCEL_NOT_CONFIRMED) };
+}
+
+/**
+ * What "Check refund" found (a second review, 2026-12-24). An order cancelled with a refund
+ * that was never confirmed is held as it is until Stripe has been asked, and this is the
+ * answer: the server's own sentence, under a heading that says how the refund stands. Only
+ * a refund Stripe failed is an error. That none was made is a finding the admin acts on, so
+ * it stays up to be read and isn't red; "not known yet" changes nothing.
+ */
+export function checkRefundToast(answer: { outcome?: string; message?: string } | null | undefined): { title: string; description: string; duration: number; variant?: "destructive" } {
+  const titles: Record<string, string> = {
+    refunded: "Refund confirmed",
+    failed: "Refund failed",
+    not_made: "No refund was made",
+    too_soon: "Not known yet",
+    nothing_to_check: "Nothing to check",
+  };
+  const description = answer?.message || "The refund was checked.";
+  return {
+    title: titles[answer?.outcome ?? ""] ?? "Refund checked",
+    description,
+    duration: timeToRead(description),
+    ...(answer?.outcome === "failed" ? { variant: "destructive" as const } : {}),
+  };
 }

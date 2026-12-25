@@ -28,3 +28,12 @@ export const RECORD_PAID_BACK = "Then record it on the order, under Retail Order
  */
 export const RECORD_OVERPAYMENT_PAID_BACK =
   "Then record it on the order: under Retail Orders, open the order and use Record as paid back, under Overpaid.";
+
+/**
+ * Said wherever the site says a cancellation's refund was not confirmed: in the answer to
+ * the admin, in the alert kept in Site Events, and where recording a pay-back or changing
+ * the order is refused meanwhile. Until Stripe has been asked, the site doesn't know
+ * whether the money went back, so the order is held as it is (server/cancel-money-lock.ts)
+ * and this is the way on.
+ */
+export const CHECK_REFUND = 'Use "Check refund" on the order, under Retail Orders, Cancelled: it asks Stripe whether the refund was made.';

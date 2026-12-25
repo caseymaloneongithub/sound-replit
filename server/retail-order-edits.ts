@@ -32,7 +32,7 @@ import { recordEvent, recordEventInTransaction } from "./ops-events";
 import { emailRetailRefund } from "./refund-notices";
 import { heldForBalance, refundHeldPending } from "./refund-pending";
 import { couponDiscountCents, couponEligibleCents } from "@shared/retail-coupons";
-import { RECORD_PAID_BACK, REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
+import { CHECK_REFUND, RECORD_PAID_BACK, REFUND_NOT_CONFIRMED } from "@shared/refund-wording";
 import { PICKUP_POLICY } from "@shared/pickup-policy";
 
 /** Washington sales tax applied at checkout (10.35%). Mirrors the rate in the
@@ -307,7 +307,7 @@ const asOpRefund = (r: { id: string; status?: string | null; failure_reason?: st
 /** Every refund Stripe has against the charge. The list is the authoritative
  *  record — idempotency keys are only kept ~24 hours, so a key alone can't
  *  answer "did this already go through?" for an operation that stalled. */
-async function listRefunds(stripe: RefundGateway, paymentIntentId: string): Promise<StripeRefundSummary[]> {
+export async function listRefunds(stripe: RefundGateway, paymentIntentId: string): Promise<StripeRefundSummary[]> {
   const out: StripeRefundSummary[] = [];
   let startingAfter: string | undefined;
   for (let page = 0; page < 10; page++) {
@@ -714,9 +714,11 @@ export type CancelRefundAnswer =
  *   way. The answer says how much where Stripe will say what is left.
  * - A payment already refunded in full (a refund made in Stripe before the order was
  *   cancelled here) leaves nothing to do, and was reported as a failed refund.
- * - A refund that wasn't confirmed may have been made. What is still left on the payment in
- *   Stripe is what has not gone back, whether or not it was: the route asks for all that is
- *   left, less a keg deposit already handed back. So that is the rule the answer gives.
+ * - A refund that wasn't confirmed may have been made. The order is then held as it is,
+ *   with nothing recorded as paid back on it, until that is known (2026-12-24;
+ *   server/cancel-money-lock.ts): Stripe's own notice of the refund settles it, and so does
+ *   "Check refund" on the order, which asks Stripe. So that is where the answer sends the
+ *   admin. It used to send them to look at the payment in Stripe, and held nothing.
  *
  * Nothing in the app can finish a cancelled order's refund, so where one is still to make
  * the answer sends the admin to Stripe. A refund made there comes back by webhook as one
@@ -785,13 +787,14 @@ export function cancelRefundAnswer(
     };
   }
 
-  const next = `Check the payment in Stripe: anything still left on it${keg ? `, beyond ${keg},` : ""} has not been refunded and can be refunded there.`;
+  // The order is held as it is until the refund's fate is known (server/cancel-money-lock.ts).
+  const held = "Until that is known the order can't be changed, and nothing can be recorded as paid back on it.";
   return {
     outcome: "unconfirmed",
     status: 500,
-    message: `${cancelled}, but the refund wasn't confirmed, so it may or may not have gone through. ${next}`,
-    alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${next} If nothing ${keg ? (isDeposit ? "more than the deposit " : "more than that ") : ""}is left, the customer has the money back, though the app sent them no email about it.`,
-    note: `Cancelled, but the refund wasn't confirmed: check the payment in Stripe (${day})`,
+    message: `${cancelled}, but the refund wasn't confirmed, so it may or may not have gone through. ${CHECK_REFUND}`,
+    alert: `The refund for cancelling ${o.orderNumber} wasn't confirmed, so it may or may not have gone through. The order stays cancelled. ${CHECK_REFUND} ${held} If the refund was made, the customer has the money back, though the app sent them no email about it.`,
+    note: `Cancelled, but the refund wasn't confirmed: use Check refund on the order (${day})`,
   };
 }
 

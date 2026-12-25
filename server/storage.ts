@@ -115,7 +115,8 @@ import {
 import { wasteMultiplier } from "@shared/material-waste";
 import { WHOLESALE_STOCK_OUT_STATUSES } from "@shared/wholesale-deleted-orders";
 import { createPool } from "./db-pool";
-import { cancellationMoneyIsFree } from "./cancel-money-lock";
+import { cancellationMoneyIsFree, cancelRefundAskedFor, cancelRefundIsUnconfirmed } from "./cancel-money-lock";
+import { CHECK_REFUND } from "@shared/refund-wording";
 import type { Pool as PgPool } from "pg";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
@@ -551,16 +552,33 @@ export class RetailOrderBeingCancelled extends Error {
 }
 
 /**
+ * A change of status found the order cancelled with a refund whose fate was never put on
+ * its record: the request that cancelled it ended without Stripe's answer, or the server
+ * stopped under it (server/cancel-money-lock.ts). The order was left as it is. The message
+ * is for the person who asked.
+ */
+export class RetailOrderRefundUnconfirmed extends Error {
+  constructor() {
+    super(`This order was cancelled with a refund that hasn't been confirmed, so it was left as it is. ${CHECK_REFUND}`);
+  }
+}
+
+/**
  * No change of status while an order's cancellation is waiting for its refund (review,
  * 2026-12-24; server/cancel-money-lock.ts). A page still showing the order as open could
  * mark it fulfilled in those seconds: the refund then went to the card and was never put on
  * the record, since the order was no longer cancelled, and it read fulfilled and paid in
  * full. The order's row is locked here first, so two changes at once wait for each other on
  * the row and not on the cancellation's lock, which is asked for without waiting.
+ *
+ * Nor afterwards, for as long as the refund's fate is not on the order's record (a second
+ * review, that day): moved out of Cancelled then, the order read as open and paid, and
+ * Stripe's notice of the refund found no cancelled order to put it on.
  */
 async function mustNotBeMidCancellation(client: { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> }, id: string): Promise<void> {
   await client.query(`SELECT 1 FROM retail_orders WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [id]);
   if (!(await cancellationMoneyIsFree(client, id))) throw new RetailOrderBeingCancelled();
+  if (await cancelRefundIsUnconfirmed(client, id)) throw new RetailOrderRefundUnconfirmed();
 }
 
 /**
@@ -5720,6 +5738,12 @@ export class PostgresStorage implements IStorage {
         `UPDATE retail_orders SET status = $1, updated_at = $2, amount_paid = ${PAID_AS_CANCELLED('retail_orders')} WHERE id = $3 AND deleted_at IS NULL`,
         ['cancelled', new Date(), id]
       );
+
+      // This is the cancellation with a refund to follow, and nothing else calls it. With
+      // the order goes the word that its refund was asked for and is not confirmed, in this
+      // transaction: it holds the order as it is until the refund's fate is on its record,
+      // whatever becomes of the request that is cancelling it (server/cancel-money-lock.ts).
+      await cancelRefundAskedFor(client, id);
 
       await client.query('COMMIT');
     } catch (error) {

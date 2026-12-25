@@ -48,8 +48,12 @@ function statusBadge(o: RetailHistoryOrder) {
   return { label: "Pending", cls: QUIET };
 }
 
-/** Whether an order is paid, in a word or two. */
-function paymentBadge(o: RetailHistoryOrder): { label: string; cls: string } {
+/**
+ * Whether an order is paid, in a word or two. `refundUnconfirmed`: it was cancelled with a
+ * refund, and whether the refund was made isn't on its record yet (the refund's row reads
+ * "Not confirmed"). Retail Orders says the same of it, and has "Check refund".
+ */
+function paymentBadge(o: RetailHistoryOrder, refundUnconfirmed = false): { label: string; cls: string } {
   if (o.paidHow === "no_charge") return { label: "No charge", cls: QUIET };
   if (o.paidHow === "at_pickup") {
     if (cancelled(o)) return { label: "Nothing taken", cls: QUIET };
@@ -59,6 +63,7 @@ function paymentBadge(o: RetailHistoryOrder): { label: string; cls: string } {
   }
   // A cancelled order with money still here: taken, and not refunded or paid back since
   // (2026-12-22; server/cancelled-order-money.ts). Retail Orders says the same of it.
+  if (cancelled(o) && refundUnconfirmed) return { label: "Refund not confirmed", cls: AMBER };
   if (cancelled(o) && o.kept > 0.005) return { label: `${dollars(o.kept)} not refunded`, cls: AMBER };
   // A refund made in the Stripe dashboard leaves the order's books alone, so it still
   // reads as paid: say where the money went.
@@ -94,6 +99,8 @@ const REFUND_STATUS: Record<string, { label: string; cls: string }> = {
   done: { label: "Done", cls: GOOD },
   pending: { label: "On its way", cls: AMBER },
   failed: { label: "Failed", cls: "bg-destructive text-destructive-foreground border-0" },
+  // A cancellation's refund that was asked for, with no word yet on whether it was made.
+  unconfirmed: { label: "Not confirmed", cls: AMBER },
 };
 const CHARGE_STATUS: Record<string, string> = {
   failed: "Did not go through",
@@ -324,7 +331,7 @@ export default function RetailCustomerHistoryPage() {
                     {orders.map((o) => {
                       const isOpen = open.has(o.id);
                       const status = statusBadge(o);
-                      const payment = paymentBadge(o);
+                      const payment = paymentBadge(o, refunds.some((r) => r.orderId === o.id && r.status === "unconfirmed"));
                       return (
                         <Fragment key={o.id}>
                           <TableRow data-testid={`row-order-${o.id}`}>

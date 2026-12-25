@@ -30,10 +30,34 @@
  * wait for each other on the row, as they always have, and neither finds the other's hold
  * here and reads it as a cancellation.
  *
- * Not covered, as before: a refund Stripe never answered about. The order is then
- * cancelled and reads as not refunded, the admin is told the refund isn't confirmed and
- * to look at the payment in Stripe, and the lock is let go with that answer.
+ * The lock is gone when the request that holds it ends, however it ends. That is right
+ * when it ends with the refund on the order's record, or answered as not made. It is not
+ * when it ends without knowing (a second review, 2026-12-24): Stripe made the refund and
+ * its answer never got here; the refund was made and couldn't be written down; the server
+ * stopped in between, as a deploy stops it. The order was then cancelled, read as holding
+ * its whole payment, and nothing held it any more. The $80 could be recorded as paid back
+ * by hand, and Stripe's notice of the refund then put the same $80 on the record again. Or
+ * the order was moved out of Cancelled, and the notice found no cancelled order to put the
+ * refund on. Both reproduced on a copy of the test database.
+ *
+ * So the cancellation also leaves a row on the order's refund record, written in the
+ * transaction that cancels the order: kind 'cancellation', status 'unconfirmed'
+ * (CANCEL_REFUND_UNCONFIRMED). It says a refund was asked for and what became of it is not
+ * on the record yet. While it is there the same two things are refused as under the lock,
+ * with nothing written. It comes off in the transaction that settles the question:
+ *
+ * - the refund goes on the order's record, as made or as failed, from the route's own
+ *   answer from Stripe or from Stripe's notice of the refund (server/refund-failures.ts);
+ * - the route has Stripe's word that no refund was made: refused, nothing left to refund,
+ *   or never asked for (noCancellationRefundMade, there);
+ * - an admin asks Stripe how it stands, with "Check refund" on the order
+ *   (checkCancellationRefund, server/cancelled-order-money.ts).
+ *
+ * It is not a 'pending' row. A pending row is a refund operation, which runRetailRefund
+ * finishes under its own Stripe key, and an order has at most one of those. Nothing adds
+ * this one up: every reader of the record counts 'done' rows, or names the status it wants.
  */
+import { randomUUID } from "node:crypto";
 import type { createPool } from "./db-pool";
 
 /** The first of the lock's two keys. The second is the order's id. */
@@ -84,4 +108,32 @@ export async function cancellationMoneyIsFree(
 ): Promise<boolean> {
   const { rows } = await client.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS free", [CANCEL_MONEY_LOCK, orderId]);
   return gotCancelMoneyLock(rows[0]?.free);
+}
+
+/** A cancellation's refund whose fate is not on the order's record yet: the status of its row (see the top of this file). */
+export const CANCEL_REFUND_UNCONFIRMED = "unconfirmed";
+
+type HeldTransaction = { query: (text: string, values?: any[]) => Promise<{ rows: any[] }> };
+
+/**
+ * For the transaction that cancels an order with a refund to follow: the row that says the
+ * refund was asked for and isn't confirmed. Its amount is what the order had been paid, as
+ * cancelling wrote it down, for whoever reads the row; nothing adds it up. The kind is
+ * CANCELLATION_KIND (server/refund-failures.ts).
+ */
+export async function cancelRefundAskedFor(client: HeldTransaction, orderId: string): Promise<void> {
+  await client.query(
+    `INSERT INTO retail_order_refunds (order_id, kind, amount, idempotency_key, status)
+     SELECT id, 'cancellation', COALESCE(amount_paid, 0), $2, $3 FROM retail_orders WHERE id = $1`,
+    [orderId, `cancel-refund-asked:${orderId}:${randomUUID()}`, CANCEL_REFUND_UNCONFIRMED],
+  );
+}
+
+/** For a transaction that holds the order's row: whether its cancellation's refund is still unconfirmed. */
+export async function cancelRefundIsUnconfirmed(client: HeldTransaction, orderId: string): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT 1 FROM retail_order_refunds WHERE order_id = $1 AND kind = 'cancellation' AND status = $2 LIMIT 1`,
+    [orderId, CANCEL_REFUND_UNCONFIRMED],
+  );
+  return rows.length > 0;
 }

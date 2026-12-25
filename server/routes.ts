@@ -4,7 +4,7 @@ import { createServer, type Server } from "http";
 import crypto from "crypto";
 import Stripe from "stripe";
 import { Configuration, PlaidApi, PlaidEnvironments, Products, CountryCode } from "plaid";
-import { storage, RetailStatusChangeRefused, RetailCancelRefused, RetailOrderBeingCancelled, WholesaleStatusChangeRefused, type RetailOrderAsHeld, type WholesaleOrderAsHeld } from "./storage";
+import { storage, RetailStatusChangeRefused, RetailCancelRefused, RetailOrderBeingCancelled, RetailOrderRefundUnconfirmed, WholesaleStatusChangeRefused, type RetailOrderAsHeld, type WholesaleOrderAsHeld } from "./storage";
 import { insertWholesaleCustomerSchema, insertWholesaleLocationSchema, insertWholesaleOrderSchema, insertProductSchema, insertWholesalePricingSchema, insertProductTypeSchema, retailOrders, retailCheckoutSessions, products, retailOrderItems, retailOrderItemsV2, inventoryAdjustments, updateProfileSchema, users, insertFlavorSchema, insertRetailProductSchema, insertWholesaleUnitTypeSchema, insertMaterialSchema, insertSupplierSchema, insertProcessSchema, insertProductionSchema, insertMaterialOrderSchema, retailProducts, retailProductFlavors, retailSubscriptions, retailSubscriptionItems, retailCartItems, flavors, insertAccountingCategorySchema, insertAccountingTransactionSchema, siteSettings, wholesaleOrderItems, wholesaleUnitTypes, deliveryRoutes, deliveryRouteStops } from "@shared/schema";
 import { eq, sql, and, or, asc, desc, isNull, inArray, gte, lt, ne } from "drizzle-orm";
 import { db } from "./db";
@@ -36,7 +36,7 @@ import { registerRetailCouponRoutes, applyCoupon, CouponError, receiptDiscountFo
 import { couponDiscountCents, couponEligibleCents, firstSubscriptionCharge, MIN_CARD_CHARGE_CENTS, type CouponLine } from "@shared/retail-coupons";
 import { registerDriveExportRoutes } from "./drive-export";
 import { registerKegDepositRoutes, countHeldDeposits, handedBackOutsideStripe } from "./keg-deposits";
-import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund, refundedInStripeOnOverpaid } from "./cancelled-order-money";
+import { registerCancelledOrderMoneyRoutes, notRefundedByOrder, notRefundedOnOrder, nothingLeftToRefund, refundedInStripeOnOverpaid, refundUnconfirmedAmong } from "./cancelled-order-money";
 import { holdCancellationMoney } from "./cancel-money-lock";
 import { registerDeletedWholesaleOrderRoutes, deleteWholesaleOrder } from "./wholesale-deleted-orders";
 import { registerCustomerHistoryRoutes } from "./customer-history";
@@ -45,6 +45,7 @@ import { servedPageBuild } from "./page-build";
 import { RETAIL_DELIVERY, dayInWords, deliveryAddressFull, retailScheduledDay } from "@shared/retail-delivery";
 import { breweryToday } from "@shared/material-health";
 import { dueDayInWords } from "@shared/invoice-due";
+import { CHECK_REFUND } from "@shared/refund-wording";
 import {
   frequencyToDays,
   frequencyToStripeInterval,
@@ -11642,6 +11643,10 @@ If you have any questions, please don't hesitate to reach out!`,
       // its books haven't taken in: "Record as paid back" warns against recording that one
       // (server/cancelled-order-money.ts). Sent only for the orders that have some.
       const refundedInStripe = await refundedInStripeOnOverpaid(orders);
+      // A cancelled order whose refund was asked for and never confirmed: held as it is
+      // until Stripe has been asked (server/cancel-money-lock.ts). The page shows that in
+      // place of "not refunded", with "Check refund" in place of "Record as paid back".
+      const refundUnconfirmed = await refundUnconfirmedAmong(orders);
       const ordersWithItems = orders.map(order => ({
         ...order,
         amountPaid: effectiveAmountPaid(order).toFixed(2),
@@ -11649,6 +11654,7 @@ If you have any questions, please don't hesitate to reach out!`,
         amountOwed: amountOwed(order).toFixed(2),
         ...(notRefunded.has(order.id) ? { notRefunded: notRefunded.get(order.id)!.toFixed(2) } : {}),
         ...(refundedInStripe.has(order.id) ? { refundedInStripe: refundedInStripe.get(order.id)!.toFixed(2) } : {}),
+        ...(refundUnconfirmed.has(order.id) ? { refundUnconfirmed: true } : {}),
         items: itemsByOrderId[order.id] || [],
         lineCount: (itemsByOrderId[order.id]?.length ?? 0) + (legacyByOrder.get(order.id) ?? 0),
       }));
@@ -12002,6 +12008,11 @@ If you have any questions, please don't hesitate to reach out!`,
         if (refused instanceof RetailOrderBeingCancelled) {
           return res.status(409).json({ message: refused.message, beingCancelled: true });
         }
+        // It was cancelled with a refund whose fate never reached its record: held as it
+        // is until "Check refund" has asked Stripe (server/cancel-money-lock.ts).
+        if (refused instanceof RetailOrderRefundUnconfirmed) {
+          return res.status(409).json({ message: refused.message, refundUnconfirmed: true });
+        }
         throw refused;
       }
       if (!order) {
@@ -12153,6 +12164,14 @@ If you have any questions, please don't hesitate to reach out!`,
       // cancelled order read as holding its whole payment, and $80 was recorded as paid
       // back by hand while the same $80 went to the card). If the lock can't be had,
       // nothing has changed yet and the answer below says so.
+      //
+      // The lock goes with this request. What holds the order after it, should it end
+      // without the refund's fate on the record, is a row cancelling writes with the order
+      // (a second review, 2026-12-24; server/cancel-money-lock.ts). It comes off below
+      // wherever this has Stripe's word: with the refund put on the record, as made or as
+      // failed, or by noCancellationRefundMade where Stripe made none. It stays where
+      // Stripe's answer never came, where the record couldn't be written, and if the
+      // server stops: "Check refund" on the order, or Stripe's notice, settles it then.
       letGoOfTheMoney = await holdCancellationMoney(pool, order.id);
       let outside = await handedBackOutsideStripe(order.id);
       let handedBack = outside.total;
@@ -12161,6 +12180,7 @@ If you have any questions, please don't hesitate to reach out!`,
       // What the admin is told if the refund can't be made (cancelRefundAnswer). Loaded
       // before anything changes, so nothing can come between a cancelled order and its answer.
       const { cancelRefundAnswer, cancelRefundFailedAnswer, handedBackInWords, recordCancelRefundProblem } = await import('./retail-order-edits');
+      const { noCancellationRefundMade } = await import('./refund-failures');
 
       // Cancel order and restore inventory in a transaction FIRST
       // This ensures database consistency even if Stripe refund fails
@@ -12231,6 +12251,8 @@ If you have any questions, please don't hesitate to reach out!`,
           if (amountCents <= 0) {
             console.log('[CANCEL ORDER] Nothing left to refund after what was handed back, order:', order.orderNumber);
             await nothingIsHeld();
+            // Stripe was asked for nothing.
+            await noCancellationRefundMade(order.id);
             return res.json({
               success: true,
               refundId: null,
@@ -12295,8 +12317,10 @@ If you have any questions, please don't hesitate to reach out!`,
         // never answered as an error: Stripe's own notice of the refund writes it then.
         try {
           const { cancellationRefundMade } = await import('./refund-failures');
-          await cancellationRefundMade(order.id, refund, req.user?.id ?? null);
+          await cancellationRefundMade(order.id, refund, req.user?.id ?? null, { ownAnswer: true });
         } catch (booksError: any) {
+          // The order's record still says the refund isn't confirmed, so the order stays
+          // held until the notice, or "Check refund", has written it.
           console.error('[CANCEL ORDER] Refund made, but it could not be put on the record of', order.orderNumber, 'yet:', booksError?.message);
         }
         // The customer hears about it (owner, 2026-12-04: "Add a refund email to the customer").
@@ -12329,6 +12353,7 @@ If you have any questions, please don't hesitate to reach out!`,
         if (first.outcome === 'nothing_left') {
           console.log('[CANCEL ORDER] Nothing left to refund, Stripe shows the payment as refunded in full, order:', order.orderNumber);
           await nothingIsHeld();
+          await noCancellationRefundMade(order.id);
           return res.json({ success: true, refundId: null, refunded: 0, handedBack, message: first.message });
         }
         let problem = first;
@@ -12351,6 +12376,9 @@ If you have any questions, please don't hesitate to reach out!`,
           }
         }
         console.error('[CANCEL ORDER] Refund not made for cancelled order:', order.orderNumber, problem.outcome, refundError);
+        // Stripe said no, or was never asked: no refund is on its way, and the order is
+        // not held for one. Unconfirmed, it stays held.
+        if (problem.outcome !== 'unconfirmed') await noCancellationRefundMade(order.id);
         // Kept where it stays: the page's pop-up is gone in half a minute.
         await recordCancelRefundProblem(order.id, problem, {
           refundKind: 'cancellation',
@@ -12377,7 +12405,7 @@ If you have any questions, please don't hesitate to reach out!`,
       console.error("Unexpected error in cancel-with-refund:", error);
       res.status(500).json(orderCancelled
         ? {
-            message: "The order is cancelled, but its refund wasn't confirmed, so it may or may not have gone through. Check the payment in Stripe: anything still left on it, beyond any keg deposit already handed back, has not been refunded and can be refunded there.",
+            message: `The order is cancelled, but its refund wasn't confirmed, so it may or may not have gone through. ${CHECK_REFUND}`,
             orderCancelled: true,
             refund: "unconfirmed",
           }
@@ -15401,7 +15429,7 @@ If you have any questions, please don't hesitate to reach out!`,
   registerProductionPlanRoutes(app, { isAuthenticated, isAdmin });
   registerRetailCouponRoutes(app, { isAuthenticated, isAdmin });
   registerKegDepositRoutes(app, { isAuthenticated, isStaffOrAdmin, isAdmin });
-  registerCancelledOrderMoneyRoutes(app, { isAuthenticated, isAdmin });
+  registerCancelledOrderMoneyRoutes(app, { isAuthenticated, isAdmin, stripe });
   registerDeletedWholesaleOrderRoutes(app, { isAuthenticated, isAdmin });
   // A customer's own page: orders, deliveries, invoices and payments in one answer. Admins only.
   registerCustomerHistoryRoutes(app, { isAuthenticated, isAdmin });

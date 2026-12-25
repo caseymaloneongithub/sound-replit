@@ -308,7 +308,7 @@ export type RetailRefund = {
   /** 'overpayment' | 'deposit' | 'stripe' | 'cash' | 'cancellation' | 'paid_back' | 'overpayment_paid_back' */
   kind: string;
   amount: number;
-  /** 'pending' | 'done' | 'failed' */
+  /** 'pending' | 'done' | 'failed', or 'unconfirmed': a cancellation's refund that was asked for and whose fate isn't known yet. */
   status: string;
 };
 

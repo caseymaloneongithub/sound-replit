@@ -333,6 +333,9 @@ export const retailOrderRefunds = pgTable("retail_order_refunds", {
   // 'pending' | 'done' | 'failed': Stripe turned it down, or accepted it and failed it later.
   // A 'deposit' or 'overpayment' that failed later carries its Stripe refund id, and the order
   // was put back as it stood before the refund (server/refund-failures.ts).
+  // 'unconfirmed', on a 'cancellation' row with no refund id: the refund was asked for as the
+  // order was cancelled and its fate isn't on the record yet. The order is held as it is
+  // until it is, and the row then comes off (server/cancel-money-lock.ts).
   status: text("status").notNull().default('pending'),
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
