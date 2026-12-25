@@ -11031,37 +11031,32 @@ If you have any questions, please don't hesitate to reach out!`,
         if (!['pending', 'processing', 'packaged', 'shipped', 'delivered'].includes(status)) {
           return res.status(400).json({ message: "Invalid status" });
         }
-        if (tapDayBounds) {
-          // A Driver Mode tap: written only if the order is still on that day's list when
-          // its row is held. Nothing has been changed when it is refused.
-          try {
-            const held = await storage.updateWholesaleOrderStatusIf(req.params.id, status, (current) => !offThatDay(current));
-            if (!held) return res.status(404).json({ message: "Order not found" });
-            updated = held;
-          } catch (refused) {
-            if (refused instanceof WholesaleStatusChangeRefused) {
-              return res.status(409).json(offThatDayRefused(refused.current));
-            }
-            throw refused;
-          }
-        } else {
-          updated = await storage.updateWholesaleOrderStatus(req.params.id, status);
-        }
         // DELIVERED is when the cases physically leave the shelf (owner, 2026-08-31):
         // packaging materials were already consumed when the production was logged, so
         // the order's Packaged status is just staging. Walking back restores. Idempotent.
-        const stock = await storage.applyWholesaleOrderStock(
-          req.params.id,
-          ['delivered', 'fulfilled'].includes(status) ? 'apply' : 'restore',
-          (req as any).user?.id
-        );
-        stockWarnings = stock.warnings;
-        // Delivered with no delivery date on file (orders-board tap): today IS the
-        // delivery date, and net-30 runs from it.
-        if (status === 'delivered' && !updated.deliveryDate) {
-          const now = new Date();
-          updated = await storage.updateWholesaleOrderDeliveryDate(req.params.id, now) || updated;
-          updated = await storage.updateWholesaleOrder(req.params.id, { dueDate: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000) }) || updated;
+        //
+        // The status and the stock are one transaction (review, 2026-12-24;
+        // storage.setWholesaleOrderStatus): they were two, and a failure between them left
+        // an order delivered with its stock still on the shelf. Delivered with no delivery
+        // date on file (orders-board tap) makes today the delivery date, with net-30 from
+        // it, in that transaction too. A Driver Mode tap is written only if the order is
+        // still on that day's list when its row is held. Nothing has been changed when the
+        // change is refused, or when it fails.
+        try {
+          const changed = await storage.setWholesaleOrderStatus(
+            req.params.id,
+            status,
+            (req as any).user?.id,
+            tapDayBounds ? (current) => !offThatDay(current) : undefined,
+          );
+          if (!changed) return res.status(404).json({ message: "Order not found" });
+          updated = changed.order;
+          stockWarnings = changed.stockWarnings;
+        } catch (refused) {
+          if (refused instanceof WholesaleStatusChangeRefused) {
+            return res.status(409).json(offThatDayRefused(refused.current));
+          }
+          throw refused;
         }
       }
 
@@ -12946,34 +12941,15 @@ If you have any questions, please don't hesitate to reach out!`,
         return res.status(400).json({ message: "Invalid status value" });
       }
       
-      // If setting to fulfilled, call special fulfillment method
-      if (parsed.data.status === 'fulfilled' && req.user?.id) {
-        const order = await storage.updateWholesaleOrderFulfillment(req.params.id, req.user.id);
-        if (!order) {
-          return res.status(404).json({ message: "Order not found" });
-        }
-        return res.json(order);
-      }
-      
-      let order = await storage.updateWholesaleOrderStatus(req.params.id, parsed.data.status);
-      if (!order) {
+      // The status, the stock that goes with it (taken at delivered and fulfilled, put
+      // back at any other), who fulfilled it and when, and today as the delivery date of
+      // an order delivered with none on file: one transaction, as on the orders-board
+      // path (storage.setWholesaleOrderStatus).
+      const changed = await storage.setWholesaleOrderStatus(req.params.id, parsed.data.status, req.user?.id);
+      if (!changed) {
         return res.status(404).json({ message: "Order not found" });
       }
-      const stock = await storage.applyWholesaleOrderStock(
-        req.params.id,
-        ['delivered'].includes(parsed.data.status) ? 'apply' : 'restore',
-        req.user?.id
-      );
-
-      // Same rule as the orders-board path: delivered with no delivery date on
-      // file means today IS the delivery date, and net-30 runs from it.
-      if (parsed.data.status === 'delivered' && !order.deliveryDate) {
-        const now = new Date();
-        order = await storage.updateWholesaleOrderDeliveryDate(req.params.id, now) || order;
-        order = await storage.updateWholesaleOrder(req.params.id, { dueDate: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000) }) || order;
-      }
-
-      res.json({ ...order, stockWarnings: stock.warnings });
+      res.json({ ...changed.order, stockWarnings: changed.stockWarnings });
     } catch (error: any) {
       console.error("Error updating order status:", error);
       res.status(500).json({ message: "Failed to update order status" });

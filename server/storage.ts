@@ -328,8 +328,7 @@ export interface IStorage {
     items: Array<WholesaleOrderItem & { product: { name: string; flavor: string } }>;
   } | undefined>;
   createWholesaleOrder(order: InsertWholesaleOrder): Promise<WholesaleOrder>;
-  updateWholesaleOrderStatus(id: string, status: string): Promise<WholesaleOrder | undefined>;
-  updateWholesaleOrderStatusIf(id: string, status: string, mayChange: WholesaleStatusRule): Promise<WholesaleOrder | undefined>;
+  setWholesaleOrderStatus(id: string, status: string, userId?: string, mayChange?: WholesaleStatusRule): Promise<{ order: WholesaleOrder; stockWarnings: string[] } | undefined>;
   updateWholesaleOrderDeliveryDate(id: string, deliveryDate: Date | null): Promise<WholesaleOrder | undefined>;
   generateNextInvoiceNumber(): Promise<string>;
   
@@ -405,8 +404,7 @@ export interface IStorage {
   updateRetailOrderStatus(id: string, status: string, userId?: string, mayChange?: RetailStatusRule): Promise<RetailOrder | undefined>;
   cancelRetailOrderWithInventoryRestore(id: string, staffUserId: string, reason: string): Promise<void>;
   generateNextOrderNumber(): Promise<string>;
-  updateWholesaleOrderFulfillment(id: string, userId: string): Promise<WholesaleOrder | undefined>;
-  applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }>;
+  applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>, onceHeld?: (client: StockTransactionClient, held: WholesaleOrderRowHeld | undefined) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }>;
   
   createPasswordResetToken(userId: string, token: string, expiresAt: Date): Promise<void>;
   getPasswordResetToken(token: string): Promise<{ id: string; userId: string; expiresAt: Date; used: boolean } | undefined>;
@@ -591,7 +589,8 @@ async function holdRetailOrderFor(client: { query: (text: string, values?: any[]
 /**
  * A rule a wholesale order's status change has to pass, asked of the order as it stands
  * under its row lock: the lock a delivery, a walk back, a line edit and a delete take
- * (applyWholesaleOrderStock). Driver Mode's Delivered and Undo say which day's list they
+ * (applyWholesaleOrderStock), in the transaction that writes the status and moves the
+ * stock (setWholesaleOrderStatus). Driver Mode's Delivered and Undo say which day's list they
  * were tapped on, and the rule holds the tap to that list (2026-12-24). The driver's page
  * can be a minute behind the office, and longer with no signal: an order moved to another
  * day, changed to a pickup or taken off its day since was marked delivered all the same by
@@ -634,6 +633,8 @@ const PAID_AS_CANCELLED = (o: string) => `
 
 /** The connection applyWholesaleOrderStock holds its transaction on, as its `inSameTransaction` sees it. */
 export type StockTransactionClient = { query: (text: string, params?: any[]) => Promise<unknown> };
+/** The order's row as applyWholesaleOrderStock reads it when it takes the lock, for its `onceHeld`. */
+export type WholesaleOrderRowHeld = { status: string; fulfillment_method: string; delivery_date: Date | null; deleted_at: Date | null };
 
 export class PostgresStorage implements IStorage {
   sessionStore: any;
@@ -3694,50 +3695,65 @@ export class PostgresStorage implements IStorage {
     }
   }
 
-  async updateWholesaleOrderStatus(id: string, status: string): Promise<WholesaleOrder> {
-    const result = await db
-      .update(wholesaleOrders)
-      .set({ status, updatedAt: new Date() })
-      .where(eq(wholesaleOrders.id, id))
-      .returning();
-    return result[0];
-  }
-
   /**
-   * The same change, made only if a rule holds: the order's row is locked, the rule is
-   * asked of the order as it stands there, and the status is written in that transaction.
-   * Undefined when there is no such order; throws WholesaleStatusChangeRefused when the
-   * rule says no, with nothing written. Moving the delivery day, changing an order to a
-   * pickup and deleting it all write this row, so each comes wholly before this or wholly
-   * after it.
+   * A wholesale order's status, and the finished-goods stock that goes with it, changed
+   * together (review, 2026-12-24).
+   *
+   * They were two steps. The status was written and committed, and then the stock was
+   * moved in a transaction of its own, by the status the request had asked for. A failure
+   * between the two (a dropped database connection, a restart for a deploy) left an order
+   * delivered with its cases still counted on the shelf, or walked back with them still
+   * off it, and nothing came back to it: the request had answered with an error, and a
+   * delivered stop with no saved route has already left the driver's list. Two opposite
+   * taps could also write their statuses in one order and move the stock in the other.
+   *
+   * Now it is one transaction under the order's row lock (applyWholesaleOrderStock's): the
+   * rule is asked of the order as it stands there, the status is written, and the stock is
+   * taken (delivered, fulfilled) or put back (any other status) by that same status. All
+   * of it is done or none of it. An order marked delivered with no delivery date on file
+   * gets now as its date, and net-30 from it, in the same transaction (the Orders Board's
+   * tap: today is the delivery date); one marked fulfilled gets who and when.
+   *
+   * This is the only way a status is written on a live order. Undefined when there is no
+   * such order, and for one in the Deleted tab, whose status only putting it back changes;
+   * a rule is asked first, so Driver Mode's can refuse a deleted order in its own words.
+   * Throws WholesaleStatusChangeRefused when the rule says no, with nothing written.
    */
-  async updateWholesaleOrderStatusIf(id: string, status: string, mayChange: WholesaleStatusRule): Promise<WholesaleOrder | undefined> {
-    return await db.transaction(async (tx) => {
-      const [held] = await tx
-        .select({
-          status: wholesaleOrders.status,
-          fulfillmentMethod: wholesaleOrders.fulfillmentMethod,
-          deliveryDate: wholesaleOrders.deliveryDate,
-          deletedAt: wholesaleOrders.deletedAt,
-        })
-        .from(wholesaleOrders)
-        .where(eq(wholesaleOrders.id, id))
-        .for('update');
-      if (!held) return undefined;
-      const current: WholesaleOrderAsHeld = {
-        status: held.status,
-        fulfillmentMethod: held.fulfillmentMethod,
-        deliveryDate: held.deliveryDate ?? null,
-        deleted: !!held.deletedAt,
-      };
-      if (!mayChange(current)) throw new WholesaleStatusChangeRefused(current);
-      const [row] = await tx
-        .update(wholesaleOrders)
-        .set({ status, updatedAt: new Date() })
-        .where(eq(wholesaleOrders.id, id))
-        .returning();
-      return row;
-    });
+  async setWholesaleOrderStatus(id: string, status: string, userId?: string, mayChange?: WholesaleStatusRule): Promise<{ order: WholesaleOrder; stockWarnings: string[] } | undefined> {
+    const noSuchOrder = new Error("no such wholesale order");
+    try {
+      const { warnings } = await this.applyWholesaleOrderStock(
+        id,
+        WHOLESALE_STOCK_OUT_STATUSES.includes(status) ? 'apply' : 'restore',
+        userId,
+        undefined,
+        async (client, held) => {
+          if (!held) throw noSuchOrder;
+          const current: WholesaleOrderAsHeld = {
+            status: held.status,
+            fulfillmentMethod: held.fulfillment_method,
+            deliveryDate: held.delivery_date ?? null,
+            deleted: !!held.deleted_at,
+          };
+          if (mayChange && !mayChange(current)) throw new WholesaleStatusChangeRefused(current);
+          if (current.deleted) throw noSuchOrder;
+          // The time as drizzle writes a Date into these columns: the UTC wall time.
+          const at = new Date().toISOString();
+          await client.query('UPDATE wholesale_orders SET status = $2, updated_at = $3::timestamp WHERE id = $1', [id, status, at]);
+          if (status === 'fulfilled') {
+            await client.query('UPDATE wholesale_orders SET fulfilled_at = $2::timestamp, fulfilled_by_user_id = $3 WHERE id = $1', [id, at, userId ?? null]);
+          }
+          if (status === 'delivered' && !held.delivery_date) {
+            await client.query("UPDATE wholesale_orders SET delivery_date = $2::timestamp, due_date = $2::timestamp + interval '30 days' WHERE id = $1", [id, at]);
+          }
+        },
+      );
+      const [order] = await db.select().from(wholesaleOrders).where(eq(wholesaleOrders.id, id));
+      return order ? { order, stockWarnings: warnings } : undefined;
+    } catch (error) {
+      if (error === noSuchOrder) return undefined;
+      throw error;
+    }
   }
 
   async updateWholesaleOrderDeliveryDate(id: string, deliveryDate: Date | null): Promise<WholesaleOrder | undefined> {
@@ -5785,8 +5801,13 @@ export class PostgresStorage implements IStorage {
    * lock, just before the commit; if it throws, the stock move is rolled back with it.
    *
    * Stock is never taken for a deleted order: 'apply' on one does nothing and says so.
+   *
+   * `onceHeld` is for what decides whether the stock moves at all: a change of the order's
+   * status asks its rule and writes the status there (setWholesaleOrderStatus). It runs as
+   * soon as the row is held, with the row as it stands, before the ledger is read; if it
+   * throws, nothing is written.
    */
-  async applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }> {
+  async applyWholesaleOrderStock(orderId: string, action: 'apply' | 'restore', userId?: string, inSameTransaction?: (client: StockTransactionClient) => Promise<void>, onceHeld?: (client: StockTransactionClient, held: WholesaleOrderRowHeld | undefined) => Promise<void>): Promise<{ changed: boolean; warnings: string[] }> {
     const warnings: string[] = [];
     const client = await pool.connect();
     const commit = async () => {
@@ -5799,7 +5820,8 @@ export class PostgresStorage implements IStorage {
       // both see a zero net (neither had inserted yet), pass the idempotency
       // check, and each deduct. Serializing on the order row makes the second
       // caller wait, re-read the ledger the first one committed, and no-op.
-      const locked = await client.query('SELECT deleted_at FROM wholesale_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const locked = await client.query('SELECT status, fulfillment_method, delivery_date, deleted_at FROM wholesale_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      if (onceHeld) await onceHeld(client, locked.rows[0]);
       if (action === 'apply' && locked.rows[0]?.deleted_at) {
         await commit();
         return { changed: false, warnings: ['This order has been deleted, so no stock was taken for it.'] };
@@ -5877,18 +5899,6 @@ export class PostgresStorage implements IStorage {
     } finally {
       client.release();
     }
-  }
-
-  async updateWholesaleOrderFulfillment(id: string, userId: string): Promise<WholesaleOrder | undefined> {
-    const { warnings } = await this.applyWholesaleOrderStock(id, 'apply', userId);
-    const result = await db
-      .update(wholesaleOrders)
-      .set({ status: 'fulfilled', fulfilledAt: new Date(), fulfilledByUserId: userId, updatedAt: new Date() })
-      .where(eq(wholesaleOrders.id, id))
-      .returning();
-    const order: any = result[0];
-    if (order && warnings.length) order.stockWarnings = warnings;
-    return order;
   }
 
   // Migration: Backfill existing subscriptions into subscription_items table
